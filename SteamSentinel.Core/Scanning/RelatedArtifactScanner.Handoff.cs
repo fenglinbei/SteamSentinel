@@ -32,6 +32,19 @@ public sealed partial class RelatedArtifactScanner
         { Note(report, MessageText.Create("SteamAlert.Handoff.Incomplete")); return []; }
     }
 
+    /// <summary>非递归发现临时目录下可能残留的 dm_*.tmp 落地核心载荷候选路径（仅作内容哈希扫描输入，绝不无证据隔离）。</summary>
+    internal static IReadOnlyList<string> DiscoverTempPayloadCandidates(string directory)
+    {
+        try
+        {
+            if ((File.GetAttributes(directory) & FileAttributes.Directory) == 0) return [];
+            if (!ContentDiscovery.IsLocalSafePath(directory) || Validation.ContainsReparsePoint(directory)) return [];
+            return Directory.EnumerateFiles(directory, "dm_*.tmp", SearchOption.TopDirectoryOnly)
+                .Take(MaximumHandoffs).ToArray();
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { return []; }
+    }
+
     private async Task CollectUpdateHandoffFilesAsync(HashSet<string> candidates, ScanReport report, CancellationToken token)
     {
         IEnumerable<string> scripts = candidates.Where(path => path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)).ToArray();

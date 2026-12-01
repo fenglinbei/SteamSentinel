@@ -108,6 +108,12 @@ public static class SteamConfigurationRepairTarget
         key is @"Software\Microsoft\Windows\CurrentVersion\Run" or @"Software\Microsoft\Windows\CurrentVersion\RunOnce" &&
         name is { Length: > 0 and <= 16383 } && !name.Contains('\0');
 
+    /// <summary>校验目标是否严格指向 HKLM 下 steam.exe 的 IFEO Debugger 劫持值。</summary>
+    public static bool IsIfeoTarget(string? hive, string? view, string? key, string? name) =>
+        hive == "HKLM" && view is "Registry32" or "Registry64" &&
+        string.Equals(key, SteamConfigurationRepair.IfeoKeyPath, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(name, SteamConfigurationRepair.IfeoValueName, StringComparison.OrdinalIgnoreCase);
+
     public static Task<RemediationAction> CaptureAsync(Finding finding, SteamLayout layout, CancellationToken token = default) =>
         CaptureAsync(finding, layout, allowPackageDownload: true, packageHttpMessageHandler: null, verifyExecutableSignature: null, token);
 
@@ -157,6 +163,8 @@ public static class SteamConfigurationRepairTarget
                 ConfidenceScore = finding.Score
             };
         }
+        if (finding.ConfigurationKind == SteamConfigurationRepair.Ifeo)
+            return CaptureIfeoAction(finding);
         if (!IsFileTarget(finding.Target, finding.ConfigurationKind, layout) || !FileScopeSafety.EvaluatePath(finding.Target).Allowed ||
             !Validation.IsHexSha256(finding.Sha256)) throw Denied();
 
@@ -395,6 +403,56 @@ public static class SteamConfigurationRepairTarget
         return hash;
     }
 
+    /// <summary>捕获 steam.exe IFEO Debugger 当前快照并构造可撤回修复动作（支持离线测试注入隔离注册表键）。</summary>
+    internal static RemediationAction CaptureIfeoAction(Finding finding, Func<RegistryKey?>? openKeyForTest = null)
+    {
+        if (!IsIfeoTarget(finding.RegistryHive, finding.RegistryView, finding.RegistryKey, finding.RegistryValueName)) throw Denied();
+        SteamConfigurationSnapshot observed = ReadSnapshot(finding.ConfigurationSnapshot);
+        if (observed.Kind != SteamConfigurationRepair.Ifeo || observed.SteamExecutable is not null || observed.RepairedValue is not null ||
+            observed.PackageName is not null || observed.PackageRelativePath is not null || observed.PackageArchiveFile is not null ||
+            observed.PackageArchiveSha256 is not null || observed.PackageIsVz ||
+            observed.RegistryValueKind is not ((int)RegistryValueKind.String or (int)RegistryValueKind.ExpandString) ||
+            !SteamConfigurationRepair.IsValidIfeoDebuggerValue(observed.OriginalValue)) throw Denied();
+        using RegistryKey? baseKey = openKeyForTest is null
+            ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, Enum.Parse<RegistryView>(finding.RegistryView!))
+            : null;
+        using RegistryKey? key = openKeyForTest is not null ? openKeyForTest() : baseKey!.OpenSubKey(finding.RegistryKey!);
+        if (key is null ||
+            key.GetValue(finding.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string value ||
+            value != observed.OriginalValue || (int)key.GetValueKind(finding.RegistryValueName!) != observed.RegistryValueKind)
+            throw Denied("SteamConfig.Changed");
+        return new()
+        {
+            Type = RemediationActionType.RepairSteamConfiguration,
+            Target = finding.Target,
+            DisplayName = finding.Title,
+            ConfigurationKind = SteamConfigurationRepair.Ifeo,
+            ConfigurationSnapshot = JsonSerializer.Serialize(observed),
+            RegistryHive = finding.RegistryHive,
+            RegistryView = finding.RegistryView,
+            RegistryKey = finding.RegistryKey,
+            RegistryValueName = finding.RegistryValueName,
+            ExpectedValueData = value,
+            IsKnownMalware = false,
+            ConfidenceScore = finding.Score
+        };
+    }
+
+    /// <summary>复核 steam.exe IFEO Debugger 劫持值是否已被彻底移除（支持离线测试注入隔离注册表键）。</summary>
+    internal static bool IsIfeoRepaired(RemediationAction action, Func<RegistryKey?>? openKeyForTest = null)
+    {
+        if (!IsIfeoTarget(action.RegistryHive, action.RegistryView, action.RegistryKey, action.RegistryValueName)) return false;
+        SteamConfigurationSnapshot snapshot = ReadSnapshot(action.ConfigurationSnapshot);
+        if (snapshot.Kind != SteamConfigurationRepair.Ifeo || snapshot.SteamExecutable is not null || snapshot.RepairedValue is not null ||
+            snapshot.RegistryValueKind is not ((int)RegistryValueKind.String or (int)RegistryValueKind.ExpandString) ||
+            !SteamConfigurationRepair.IsValidIfeoDebuggerValue(snapshot.OriginalValue)) return false;
+        using RegistryKey? baseKey = openKeyForTest is null
+            ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, Enum.Parse<RegistryView>(action.RegistryView!))
+            : null;
+        using RegistryKey? key = openKeyForTest is not null ? openKeyForTest() : baseKey!.OpenSubKey(action.RegistryKey!);
+        return key is null || key.GetValue(action.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is null;
+    }
+
     public static async Task<bool> IsRepairedAsync(RemediationAction action, SteamLayout layout, CancellationToken token = default)
     {
         if (action.Type != RemediationActionType.RepairSteamConfiguration) return false;
@@ -410,6 +468,8 @@ public static class SteamConfigurationRepairTarget
                 key is not null && key.GetValue(action.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is string current &&
                 current == repaired && (int)key.GetValueKind(action.RegistryValueName!) == snapshot.RegistryValueKind;
         }
+        if (action.ConfigurationKind == SteamConfigurationRepair.Ifeo)
+            return IsIfeoRepaired(action);
         if (!IsFileTarget(action.Target, action.ConfigurationKind, layout) ||
             FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(action.Target)!, true) != action.ExpectedParentIdentity) return false;
         if (SteamConfigurationRepair.IsRemovedOnRepair(action.ConfigurationKind))

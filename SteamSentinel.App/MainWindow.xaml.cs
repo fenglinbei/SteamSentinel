@@ -596,8 +596,14 @@ public partial class MainWindow : Window
             Findings.Add(item);
             if (item.IsReference) ReferenceFindings.Add(item);
         }
-        foreach (FindingItemViewModel item in Findings.Where(item => !item.IsReference)
-            .OrderByDescending(item => item.Finding.IsKnownMalware)
+        List<FindingItemViewModel> priorityCandidates = Findings.Where(item => !item.IsReference).ToList();
+        FindingTargetCoverageIndex targetCoverage = FindingHandlingPresentation.BuildTargetCoverageIndex(
+            priorityCandidates.Select(item => (item.Finding, item.Handling)), CurrentRemediationMode);
+        foreach (FindingItemViewModel item in priorityCandidates)
+            item.ApplyTargetCoverage(targetCoverage.Resolve(item.Finding, item.Handling));
+        foreach (FindingItemViewModel item in priorityCandidates
+            .OrderByDescending(item => item.CanSelect)
+            .ThenByDescending(item => item.Finding.IsKnownMalware)
             .ThenByDescending(item => item.Finding.Severity).ThenByDescending(item => item.Score))
             PriorityFindings.Add(item);
         _findingHandlingReport = report;

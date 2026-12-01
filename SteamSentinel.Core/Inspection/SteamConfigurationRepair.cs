@@ -15,6 +15,10 @@ public static class SteamConfigurationRepair
     public const string Cfg = "SteamCfg";
     public const string Marker = "SteamDebugMarker";
     public const string Run = "SteamRunDebugArguments";
+    /// <summary>修复 steam.exe 的 Image File Execution Options (IFEO) Debugger 映像劫持。</summary>
+    public const string Ifeo = "SteamIfeoDebugger";
+    public const string IfeoKeyPath = @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\steam.exe";
+    public const string IfeoValueName = "Debugger";
     public const string Shortcut = "SteamShortcutDebugArguments";
     public const string ShortcutReviewRule = "STEAM-SHORTCUT-DEBUG-UNVERIFIED";
     public const string UiFile = "SteamUiFile";
@@ -33,6 +37,10 @@ public static class SteamConfigurationRepair
         _ => MaximumBytes
     };
     public static bool IsRemovedOnRepair(string? kind) => kind is Marker or UiFile;
+
+    /// <summary>校验 IFEO Debugger 注册表值是否为有效非空字符串（排除空字符与超长异常值）。</summary>
+    public static bool IsValidIfeoDebuggerValue(string? value) =>
+        !string.IsNullOrWhiteSpace(value) && value.Length <= 16383 && !value.Contains('\0');
     private static readonly Guid UsersFilesRoot = new("59031a47-3f72-44a7-89c5-5595fe6b30ee");
     private static readonly Guid UsersFilesKnownFolder = new("f3ce0f7c-4901-4acc-8648-d5d44b04ef8f");
     private static readonly Regex Setting = new(@"^(?<prefix>\s*)(?<key>BootStrapperInhibitAll|BootStrapperInhibitV3|BootStrapperForceSelfUpdate|ForceOfflineMode)\s*=\s*(?<value>[A-Za-z0-9]+)\s*(?:(?:;|#|//).*)?$",

@@ -11,8 +11,16 @@ public static class SteamAlertInstallation
     public const string LoaderRule = "STEAMALERT-MOD-LOADER";
     public const string ResidentRule = "STEAMALERT-RESIDENT";
     public const string UpdatedResidentRule = "STEAMALERT-RESIDENT-20261117";
+    public const string DeskMateResidentRule = "STEAMALERT-RESIDENT-20261201";
+    public const string DeskMateWatchdogRule = "STEAMALERT-WATCHDOG-20261201";
+    public const string DeskMateWatchdogNoBomRule = "STEAMALERT-WATCHDOG-20261201-NOBOM";
+    public const string LnkSetupRule = "STEAMALERT-LNKSETUP-20261201";
+    public const string IfeoSetupRule = "STEAMALERT-IFEO-SETUP-20261201";
+    public const string IfeoLoaderRule = "STEAMALERT-IFEO-LOADER-20261201";
     public static string ResidentDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamAlertDemo");
+    public static string DeskMateDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskMateHost");
     public static string UpdaterDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SteamAlertUpdater");
 
@@ -22,17 +30,36 @@ public static class SteamAlertInstallation
     internal static string? FamilyRole(string ruleId) => ruleId switch
     {
         LoaderRule => LoaderRule,
-        ResidentRule or UpdatedResidentRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
-        SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" => SteamAlertWatchdog.WatchdogRole,
+        ResidentRule or UpdatedResidentRule or DeskMateResidentRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
+        SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" or DeskMateWatchdogRule or DeskMateWatchdogNoBomRule => SteamAlertWatchdog.WatchdogRole,
         SteamAlertWatchdog.UpdaterRole or "STEAMALERT-UPDATER-NOBOM" => SteamAlertWatchdog.UpdaterRole,
         SteamAlertWatchdog.LauncherRole or "STEAMALERT-LAUNCHER-NOBOM" => SteamAlertWatchdog.LauncherRole,
         _ => null
     };
 
-    public static IEnumerable<string> UpdaterDirectories(string residentDirectory, string? updaterDirectory = null)
+    /// <summary>解析是否应纳入 DeskMateHost 目录：仅在显式提供或处于生产默认驻留目录时返回，确保隔离测试不受宿主机影响。</summary>
+    internal static string? ResolveDeskMateDirectory(string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null)
+    {
+        if (!string.IsNullOrWhiteSpace(deskMateDirectory)) return deskMateDirectory;
+        return updaterDirectory is null && RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory)
+            ? DeskMateDirectory : null;
+    }
+
+    public static IEnumerable<string> ResidentDirectories(string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null)
+    {
+        yield return residentDirectory;
+        if (ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory) is { } deskMate &&
+            !RelatedArtifactRelations.SamePath(deskMate, residentDirectory))
+            yield return deskMate;
+    }
+
+    public static IEnumerable<string> UpdaterDirectories(string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null)
     {
         yield return updaterDirectory ?? UpdaterDirectory;
         yield return Path.Combine(residentDirectory, "Updater");
+        if (ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory) is { } deskMate &&
+            !RelatedArtifactRelations.SamePath(deskMate, residentDirectory))
+            yield return deskMate;
     }
 
     // Match a physical file, never the identity of a member inside an archive.
@@ -51,12 +78,13 @@ public static class SteamAlertInstallation
     }
 
     internal static IEnumerable<Finding> InstalledPeers(IEnumerable<Finding> findings, IReadOnlyDictionary<string, HashRule> known,
-        SteamLayout layout, string residentDirectory, string? updaterDirectory = null) =>
-        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory));
+        SteamLayout layout, string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null) =>
+        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory));
 
     // The system-only phase may finish before Workshop scanning. These paths are probes:
     // only a verified family component identity can add an action to the preview.
-    public static IEnumerable<string> ProbePaths(string targetRole, SteamLayout layout, string residentDirectory, string? updaterDirectory = null)
+    public static IEnumerable<string> ProbePaths(string targetRole, SteamLayout layout, string residentDirectory,
+        string? updaterDirectory = null, string? deskMateDirectory = null)
     {
         if (targetRole == ResidentRule)
         {
@@ -65,7 +93,28 @@ public static class SteamAlertInstallation
             yield return Path.Combine(residentDirectory, "Application Frame Host.new.exe");
             yield return Path.Combine(residentDirectory, "Application Frame Host.exe.old");
             yield return Path.Combine(residentDirectory, "Application Frame Host.exe.bak");
-            foreach (string directory in UpdaterDirectories(residentDirectory, updaterDirectory))
+            yield return Path.Combine(residentDirectory, "SteamAlertResident.exe");
+            yield return Path.Combine(residentDirectory, "DeskMateResident.exe");
+            yield return Path.Combine(residentDirectory, "DeskMate.exe");
+            yield return Path.Combine(residentDirectory, "SteamIfeoLoader.exe");
+            yield return Path.Combine(residentDirectory, "SA_Setup.exe");
+            yield return Path.Combine(residentDirectory, "LnkSetup.exe");
+            if (ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory) is { } deskMate &&
+                !RelatedArtifactRelations.SamePath(deskMate, residentDirectory))
+            {
+                yield return Path.Combine(deskMate, "DeskMateResident.exe");
+                yield return Path.Combine(deskMate, "DeskMateResident.new.exe");
+                yield return Path.Combine(deskMate, "DeskMateResident.exe.old");
+                yield return Path.Combine(deskMate, "DeskMateResident.exe.bak");
+                yield return Path.Combine(deskMate, "DeskMate.exe");
+                yield return Path.Combine(deskMate, "DeskMate.new.exe");
+                yield return Path.Combine(deskMate, "DeskMate.exe.old");
+                yield return Path.Combine(deskMate, "DeskMate.exe.bak");
+                yield return Path.Combine(deskMate, "SteamIfeoLoader.exe");
+                yield return Path.Combine(deskMate, "SA_Setup.exe");
+                yield return Path.Combine(deskMate, "LnkSetup.exe");
+            }
+            foreach (string directory in UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory))
                 yield return Path.Combine(directory, "cache", "new.exe");
         }
         else if (targetRole == LoaderRule)
@@ -81,12 +130,12 @@ public static class SteamAlertInstallation
         {
             string[] names = targetRole switch
             {
-                SteamAlertWatchdog.WatchdogRole => ["sa_watch.ps1"],
+                SteamAlertWatchdog.WatchdogRole => ["sa_watch.ps1", "watchdog.ps1"],
                 SteamAlertWatchdog.UpdaterRole => ["sa_updater.ps1", "update.ps1"],
                 SteamAlertWatchdog.LauncherRole => ["sa_launch.ps1"],
                 _ => []
             };
-            foreach (string directory in UpdaterDirectories(residentDirectory, updaterDirectory))
+            foreach (string directory in UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory))
                 foreach (string name in names) yield return Path.Combine(directory, name);
         }
     }
@@ -107,21 +156,28 @@ public static class SteamAlertInstallation
     }
 
     public static bool IsInstalled(string ruleId, string path, SteamLayout layout, string residentDirectory,
-        string? updaterDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
-        ? IsInstalledResidentPath(path, residentDirectory) : FamilyRole(ruleId) switch
+        string? updaterDirectory = null, string? deskMateDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
+        ? IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) : FamilyRole(ruleId) switch
         {
-            ResidentRule => IsInstalledResidentPath(path, residentDirectory) ||
-                ProbePaths(ResidentRule, layout, residentDirectory, updaterDirectory).Any(probe => RelatedArtifactRelations.SamePath(path, probe)),
+            ResidentRule => IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) ||
+                ProbePaths(ResidentRule, layout, residentDirectory, updaterDirectory, deskMateDirectory).Any(probe => RelatedArtifactRelations.SamePath(path, probe)),
             SteamAlertWatchdog.WatchdogRole or SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole =>
                 ContentDiscovery.IsLocalSafePath(path) && Path.GetExtension(path).Equals(".ps1", StringComparison.OrdinalIgnoreCase) &&
-                UpdaterDirectories(residentDirectory, updaterDirectory).Any(directory =>
+                UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory).Any(directory =>
                     RelatedArtifactRelations.SamePath(Path.GetDirectoryName(Path.GetFullPath(path))!, directory)),
             LoaderRule => layout.ContentRoots.Any(root => root.Kind == "mod" && ContentDiscovery.IsWithin(path, root.Path)) ||
                 ContentDiscovery.IsWorkshopContentPath(path) && layout.WorkshopRoots.Any(root => ContentDiscovery.IsWithin(path, root)),
             _ => false
         };
 
-    public static bool IsInstalledResidentPath(string path, string residentDirectory) => ContentDiscovery.IsLocalSafePath(path) &&
-        Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase) &&
-        string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFullPath(residentDirectory), StringComparison.OrdinalIgnoreCase);
+    public static bool IsInstalledResidentPath(string path, string residentDirectory, string? deskMateDirectory = null)
+    {
+        if (!ContentDiscovery.IsLocalSafePath(path) ||
+            !Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase)) return false;
+        string? parent = Path.GetDirectoryName(Path.GetFullPath(path));
+        if (string.IsNullOrEmpty(parent)) return false;
+        if (string.Equals(parent, Path.GetFullPath(residentDirectory), StringComparison.OrdinalIgnoreCase)) return true;
+        string? deskMate = ResolveDeskMateDirectory(residentDirectory, null, deskMateDirectory);
+        return deskMate is not null && string.Equals(parent, Path.GetFullPath(deskMate), StringComparison.OrdinalIgnoreCase);
+    }
 }

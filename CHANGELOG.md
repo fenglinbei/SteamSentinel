@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.4.3 DeskMateHost 新变种查杀与 IFEO 映像劫持修复 — 自签名预发布 - 2026-12-01
+
+- **规则集升级至 `2026.12.01.1`**：
+  - 新增 8 条精确 SHA-256 恶意规则：`DeskMateResident.exe` 驻留宿主、`SteamAlertCore.dll`（v1.9.66，XOR 还原后载荷）、`DeskMateHost\watchdog.ps1`（含/无 UTF-8 BOM 双变体），以及内嵌辅助组件 `steamwrap.exe`、`LnkSetup.exe`、`SA_Setup.exe`、`SteamIfeoLoader.exe`；同步新增 C2 域名 `dfdsfsdfsd.top` 与 `dash.dfdsfsdfsd.top`，并补齐中英双语显示资源。
+- **托管内嵌核心静态证明与深层行为检测升级（`SteamAlertEmbeddedEvidence` / `ManagedSteamAlertInspector`）**：
+  - 支持从入口类型静态构造函数 `.cctor` 解析经 `RuntimeHelpers.InitializeArray`（`FieldRVA`）初始化的只读字节密钥，静态归约原位循环 XOR 解密基本块，并追踪受控 `File.WriteAllBytes` → `Assembly.LoadFrom`（含无害同类辅助调用与异常回退）数据流，即使外层壳重编译换哈希仍可实锤归因并联动清除自启动项与进程；
+  - 深层行为检查器同步支持 `Assembly.LoadFrom` 与 `.cctor` `FieldRVA` 密钥静态异或还原后的 PE 检出。
+- **`DeskMateHost` 家族目录、守护脚本、交接脚本与 Broker 闭包贯通**：
+  - 全链路扩展 `%LOCALAPPDATA%\DeskMateHost` 目录、`watchdog.ps1`、`%TEMP%\dm_*.tmp` 候选载荷发现、Loopback 归因及 Broker 守护闭包，保留 `steamwrap.exe` 交由 Steam 官方分包原位恢复，不误删正版客户端路径；
+  - `SteamAlertUpdateHandoff` 在保留旧版 23 行 `tasklist` 模板的同时，支持新版 19 行 `taskkill /IM "<TargetExe>" /F >nul 2>&1` + `<TargetStem>.new.exe` 更新交接脚本模板。
+- **新增 `steam.exe` IFEO `Debugger` 映像劫持检测与可逆修复（`STEAM-IFEO-DEBUGGER-HIJACK`）**：
+  - 扫描 `HKLM` 64/32 位视图下 `Image File Execution Options\steam.exe\Debugger`，自动将指向的本地劫持程序纳入候选扫描范围；
+  - Broker 严格限定目标范围，在持久化原始快照后事务删除 `Debugger` 值，支持复核验证与不覆盖外部新值的可逆回滚。
+- **扫描结果处置状态与同物理目标联动展示优化（纯展示层升级，零放宽执行权限）**：
+  - 同物理文件或压缩包已有可勾选修复项时，同一目标上的不可勾选伴随证据行自动呈现温和灰蓝色的「随压缩包一并处理 / 随同文件一并处理 / 随同文件一并修复」联动说明（并在悬停提示与导出报告中保留原始单条原因），同时主表默认将可勾选修复项置顶排在只读项之前；当外层路径被范围策略阻断时绝不误标联动覆盖；
+  - 彻底修正高危/专属指引/信息级观察项误套“未确认为病毒，普通软件或游戏 Mod 常见，一般无需处理”兜底文案的问题：独立压缩包内确认恶意载荷明确提示「需手动清理」与勿解压删除建议，自带结构化指引（如 `STEAM-CLIENT-BINARY-MISSING`）直接展示专属修复指引，说明/日志文档（`Information` 级）归入「信息提示」，托管行为/家族特征/窃密目录/客户端篡改/启动项关联线索分别提供准确通俗的大白话双语说明，自检门禁基线更新至 **4069** 项。
+
 ## 0.4.2 Steam 全链路安全自动恢复（三层体系） — 自签名预发布 - 2026-11-27
 
 - **Tier 1 官方分包清单与离线/按需 CDN 校验引擎（`SteamPackageCatalog` / `SteamPackageArchive`）**：

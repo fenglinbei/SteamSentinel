@@ -25,6 +25,13 @@ internal sealed partial class BrokerEngine
             ValidateSteamRunSnapshot(snapshot, action.RegistryHive, action.RegistryView, action.RegistryKey, action.RegistryValueName, layout);
             if (action.ExpectedValueData != snapshot.OriginalValue) throw ConfigDenied("SteamConfig.InvalidTarget");
         }
+        else if (snapshot.Kind == SteamConfigurationRepair.Ifeo)
+        {
+            ValidateSteamIfeoSnapshot(snapshot, action.RegistryHive, action.RegistryView, action.RegistryKey, action.RegistryValueName);
+            if (action.ExpectedValueData != snapshot.OriginalValue || action.RelatedFilePath is not null ||
+                action.RelatedFileSha256 is not null || action.RepairedSha256 is not null)
+                throw ConfigDenied("SteamConfig.InvalidTarget");
+        }
         else if (!SteamConfigurationRepairTarget.IsFileTarget(action.Target, action.ConfigurationKind, layout) ||
             !FileScopeSafety.EvaluatePath(action.Target).Allowed || !Validation.IsHexSha256(action.ExpectedSha256) ||
             !FileScopeSafety.IsValidIdentity(action.ExpectedFileIdentity) || !FileScopeSafety.IsValidIdentity(action.ExpectedParentIdentity) ||
@@ -35,6 +42,11 @@ internal sealed partial class BrokerEngine
         {
             if (!SteamConfigurationRepair.IsSteamExecutable(snapshot.SteamExecutable, layout) ||
                 !PathsEquivalent(snapshot.SteamExecutable!, action.RelatedFilePath ?? "") || !Validation.IsHexSha256(action.RelatedFileSha256))
+                throw ConfigDenied("SteamConfig.InvalidTarget");
+        }
+        else if (snapshot.Kind == SteamConfigurationRepair.Ifeo)
+        {
+            if (snapshot.SteamExecutable is not null || snapshot.RepairedValue is not null)
                 throw ConfigDenied("SteamConfig.InvalidTarget");
         }
         else if (snapshot.SteamExecutable is not null || snapshot.OriginalValue is not null || snapshot.RepairedValue is not null || snapshot.RegistryValueKind is not null)
@@ -89,6 +101,17 @@ internal sealed partial class BrokerEngine
             throw ConfigDenied("SteamConfig.InvalidTarget");
     }
 
+    /// <summary>校验 steam.exe IFEO Debugger 快照及目标路径边界。</summary>
+    private static void ValidateSteamIfeoSnapshot(SteamConfigurationSnapshot snapshot, string? hive, string? view,
+        string? key, string? name)
+    {
+        if (!SteamConfigurationRepairTarget.IsIfeoTarget(hive, view, key, name) ||
+            snapshot.RegistryValueKind is not ((int)RegistryValueKind.String or (int)RegistryValueKind.ExpandString) ||
+            !SteamConfigurationRepair.IsValidIfeoDebuggerValue(snapshot.OriginalValue) ||
+            snapshot.RepairedValue is not null || snapshot.SteamExecutable is not null)
+            throw ConfigDenied("SteamConfig.InvalidTarget");
+    }
+
     private async Task EnsureSteamClosedForConfigurationAsync(CancellationToken token)
     {
         try
@@ -116,6 +139,8 @@ internal sealed partial class BrokerEngine
         }
         if (action.ConfigurationKind == SteamConfigurationRepair.Run)
             await RepairSteamRunValueAsync(action, _steamLayout, Persist, token);
+        else if (action.ConfigurationKind == SteamConfigurationRepair.Ifeo)
+            await RepairSteamIfeoValueAsync(action, _steamLayout, Persist, token);
         else
         {
             string itemRoot = Path.Combine(_incidentRoot, "items", action.ActionId.ToString("N"));
@@ -422,6 +447,64 @@ internal sealed partial class BrokerEngine
         return record;
     }
 
+    /// <summary>记录原始快照后事务删除 steam.exe 的 IFEO Debugger 劫持值，支持异常自动回写与离线自测注入。</summary>
+    internal static async Task<QuarantineRecord> RepairSteamIfeoValueAsync(RemediationAction action, SteamLayout layout,
+        Func<QuarantineRecord, CancellationToken, Task> persist, CancellationToken token,
+        Func<bool, RegistryKey?>? openKeyForTest = null)
+    {
+        ValidateSteamConfigurationAction(action, layout);
+        if (action.ConfigurationKind != SteamConfigurationRepair.Ifeo) throw ConfigDenied("SteamConfig.InvalidTarget");
+        SteamConfigurationSnapshot snapshot = SteamConfigurationRepairTarget.ReadSnapshot(action.ConfigurationSnapshot);
+        using RegistryKey? baseKey = openKeyForTest is null
+            ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, Enum.Parse<RegistryView>(action.RegistryView!))
+            : null;
+        using RegistryKey key = (openKeyForTest is not null
+            ? openKeyForTest(true)
+            : baseKey!.OpenSubKey(action.RegistryKey!, writable: true)) ?? throw ConfigDenied();
+        RequireRegistryImage(key, action.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind!.Value);
+        QuarantineRecord record = new()
+        {
+            ActionId = action.ActionId,
+            Type = action.Type,
+            OriginalTarget = action.Target,
+            RegistryHive = action.RegistryHive,
+            RegistryView = action.RegistryView,
+            RegistryKey = action.RegistryKey,
+            RegistryValueName = action.RegistryValueName,
+            RegistryValueData = snapshot.OriginalValue,
+            RegistryValueKind = snapshot.RegistryValueKind,
+            ConfigurationKind = action.ConfigurationKind,
+            ConfigurationSnapshot = action.ConfigurationSnapshot,
+            VerifiedContentRuleId = SteamConfigurationRepair.RuleId
+        };
+        await persist(record, token);
+        token.ThrowIfCancellationRequested();
+        RequireRegistryImage(key, action.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind.Value);
+        record.ConfigurationMutationAttempted = true;
+        await persist(record, token);
+        try
+        {
+            RequireRegistryImage(key, action.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind.Value);
+            key.DeleteValue(action.RegistryValueName!, throwOnMissingValue: true);
+            key.Flush();
+            if (key.GetValue(action.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not null)
+                throw ConfigDenied("SteamConfig.RepairFailed");
+        }
+        catch
+        {
+            if (key.GetValue(action.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is null)
+            {
+                key.SetValue(action.RegistryValueName!, snapshot.OriginalValue!, (RegistryValueKind)snapshot.RegistryValueKind.Value);
+                key.Flush();
+                RequireRegistryImage(key, action.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind.Value);
+            }
+            throw;
+        }
+        record.MutationConfirmed = true;
+        await persist(record, CancellationToken.None);
+        return record;
+    }
+
     private static void RequireRegistryImage(RegistryKey key, string name, string expected, int kind)
     {
         if (key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string value || value != expected || (int)key.GetValueKind(name) != kind)
@@ -438,6 +521,13 @@ internal sealed partial class BrokerEngine
         {
             ValidateSteamRunSnapshot(snapshot, record.RegistryHive, record.RegistryView, record.RegistryKey, record.RegistryValueName, layout);
             if (record.RegistryValueData != snapshot.OriginalValue || record.RegistryValueKind != snapshot.RegistryValueKind) throw ConfigDenied("SteamConfig.InvalidTarget");
+        }
+        else if (snapshot.Kind == SteamConfigurationRepair.Ifeo)
+        {
+            ValidateSteamIfeoSnapshot(snapshot, record.RegistryHive, record.RegistryView, record.RegistryKey, record.RegistryValueName);
+            if (record.RegistryValueData != snapshot.OriginalValue || record.RegistryValueKind != snapshot.RegistryValueKind ||
+                record.RelatedFilePath is not null || record.RelatedFileSha256 is not null || record.RepairedSha256 is not null)
+                throw ConfigDenied("SteamConfig.InvalidTarget");
         }
         else
         {
@@ -461,9 +551,10 @@ internal sealed partial class BrokerEngine
         {
             throw ConfigDenied("SteamConfig.InvalidTarget");
         }
-        if (snapshot.Kind != SteamConfigurationRepair.Run &&
+        if (snapshot.Kind is not (SteamConfigurationRepair.Run or SteamConfigurationRepair.Ifeo) &&
             (snapshot.OriginalValue is not null || snapshot.RepairedValue is not null || snapshot.RegistryValueKind is not null) ||
-            snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.Marker or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore && snapshot.SteamExecutable is not null ||
+            snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.Marker or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore or SteamConfigurationRepair.Ifeo && snapshot.SteamExecutable is not null ||
+            snapshot.Kind == SteamConfigurationRepair.Ifeo && snapshot.RepairedValue is not null ||
             SteamConfigurationRepair.IsRemovedOnRepair(snapshot.Kind) && record.RepairedSha256 is not null)
             throw ConfigDenied("SteamConfig.InvalidTarget");
     }
@@ -471,7 +562,7 @@ internal sealed partial class BrokerEngine
     internal async Task VerifySteamConfigurationRecordedContentAsync(QuarantineRecord record, CancellationToken token)
     {
         ValidateSteamConfigurationRecord(record, _steamLayout);
-        if (record.ConfigurationKind == SteamConfigurationRepair.Run) return;
+        if (record.ConfigurationKind is SteamConfigurationRepair.Run or SteamConfigurationRepair.Ifeo) return;
         // A journal may precede a failed backup; no mutation means no backup is needed to undo it.
         if (!record.FileMutationAttempted && !File.Exists(record.QuarantinedPath)) return;
         _ = await ReadVerifiedSteamConfigurationBackupAsync(record, _steamLayout, token);
@@ -501,6 +592,8 @@ internal sealed partial class BrokerEngine
         ValidateSteamConfigurationRecord(record, _steamLayout);
         if (record.ConfigurationKind == SteamConfigurationRepair.Run)
             RestoreSteamRunValue(record, _steamLayout);
+        else if (record.ConfigurationKind == SteamConfigurationRepair.Ifeo)
+            RestoreSteamIfeoValue(record, _steamLayout);
         else if (SteamConfigurationRepair.IsRemovedOnRepair(record.ConfigurationKind))
             await RestoreSteamMarkerAsync(record, _steamLayout, token);
         else await RestoreSteamConfigurationFileAsync(record, _steamLayout, token, persistBeforeWrite);
@@ -602,6 +695,32 @@ internal sealed partial class BrokerEngine
         if (current != snapshot.RepairedValue) throw ConfigDenied("SteamConfig.RestoreChanged");
         RequireRegistryImage(key, record.RegistryValueName!, snapshot.RepairedValue!, snapshot.RegistryValueKind!.Value);
         key.SetValue(record.RegistryValueName!, snapshot.OriginalValue!, (RegistryValueKind)snapshot.RegistryValueKind.Value);
+        key.Flush();
+        RequireRegistryImage(key, record.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind.Value);
+    }
+
+    /// <summary>按事务记录回滚恢复 steam.exe 的 IFEO Debugger 原始值（若外部已写入不同值则拒绝覆盖）。</summary>
+    internal static void RestoreSteamIfeoValue(QuarantineRecord record, SteamLayout layout,
+        Func<bool, RegistryKey?>? openKeyForTest = null)
+    {
+        ValidateSteamConfigurationRecord(record, layout);
+        if (!record.ConfigurationMutationAttempted) return;
+        SteamConfigurationSnapshot snapshot = SteamConfigurationRepairTarget.ReadSnapshot(record.ConfigurationSnapshot);
+        using RegistryKey? baseKey = openKeyForTest is null
+            ? RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, Enum.Parse<RegistryView>(record.RegistryView!))
+            : null;
+        using RegistryKey key = (openKeyForTest is not null
+            ? openKeyForTest(true)
+            : baseKey!.CreateSubKey(record.RegistryKey!, writable: true)) ?? throw ConfigDenied("SteamConfig.RestoreChanged");
+        object? current = key.GetValue(record.RegistryValueName!, null, RegistryValueOptions.DoNotExpandEnvironmentNames);
+        if (current is not null)
+        {
+            if (current is string existing && existing == snapshot.OriginalValue &&
+                (int)key.GetValueKind(record.RegistryValueName!) == snapshot.RegistryValueKind)
+                return;
+            throw ConfigDenied("SteamConfig.RestoreChanged");
+        }
+        key.SetValue(record.RegistryValueName!, snapshot.OriginalValue!, (RegistryValueKind)snapshot.RegistryValueKind!.Value);
         key.Flush();
         RequireRegistryImage(key, record.RegistryValueName!, snapshot.OriginalValue!, snapshot.RegistryValueKind.Value);
     }

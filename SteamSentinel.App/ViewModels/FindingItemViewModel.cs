@@ -42,11 +42,21 @@ public sealed class FindingItemViewModel : INotifyPropertyChanged
     }
     public bool UserSelectedRisk { get; }
     public FindingHandlingInfo Handling { get; private set; }
+    public FindingTargetCoverageKind TargetCoverage { get; private set; }
+    public bool IsCoveredByActionableTarget => TargetCoverage != FindingTargetCoverageKind.None;
     public bool CanSelect => Handling.CanSelect;
-    public string HandlingLabel => Handling.Label;
-    public string HandlingReason => Handling.Reason;
+    public string HandlingLabel => FindingHandlingPresentation.FormatCovered(Handling, TargetCoverage).Label;
+    public string HandlingReason => FindingHandlingPresentation.FormatCovered(Handling, TargetCoverage).Reason;
 
-    /// <summary>按当前显示语言重算文本描述并通知列表绑定刷新，保留选中与勾选状态。</summary>
+    /// <summary>应用同物理目标已被可修复项覆盖的联动展示状态，不改变底层处置资格或计数口径。</summary>
+    internal void ApplyTargetCoverage(FindingTargetCoverageKind coverage)
+    {
+        if (TargetCoverage == coverage) return;
+        TargetCoverage = coverage;
+        OnPropertyChanged(string.Empty);
+    }
+
+    /// <summary>按当前显示语言重算文本描述并通知列表绑定刷新，保留选中、勾选与同目标覆盖状态。</summary>
     internal void RefreshLocalizedText()
     {
         Handling = FindingHandlingPresentation.Get(Finding, _scope, _mode);
@@ -58,13 +68,14 @@ public sealed class FindingItemViewModel : INotifyPropertyChanged
     {
         get
         {
-            int nl = Handling.Reason.IndexOfAny(['\r', '\n']);
-            return nl >= 0 ? Handling.Reason[..nl].Trim() : Handling.Reason;
+            string reason = HandlingReason;
+            int nl = reason.IndexOfAny(['\r', '\n']);
+            return nl >= 0 ? reason[..nl].Trim() : reason;
         }
     }
 
-    public string HandlingNextStep => Handling.NextStep;
-    public string HandlingDetails => DisplayText.Format("Common.LabelValue", Handling.Label, Handling.Reason) + "\n" + Handling.NextStep;
+    public string HandlingNextStep => FindingHandlingPresentation.FormatCovered(Handling, TargetCoverage).NextStep;
+    public string HandlingDetails => DisplayText.Format("Common.LabelValue", HandlingLabel, HandlingReason) + "\n" + HandlingNextStep;
     public bool IsTrustProxyFinding => FindingHandlingPresentation.IsTrustProxyFinding(Finding);
     public string Severity => ReportExporter.SeverityLabel(Finding.Severity);
     public string Category => ReportExporter.CategoryLabel(Finding.Category);

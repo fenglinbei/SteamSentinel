@@ -151,11 +151,11 @@ internal sealed partial class BrokerEngine
         SteamAlertInstallation.IsInstalledResidentPath(finalPath, SteamAlertInstallation.ResidentDirectory);
 
     // This is an additional scope gate after independent byte proof, never authority on its own.
-    internal static bool SupportsEmbeddedBoundAction(RemediationAction action, string? command, string? residentDirectory = null)
+    internal static bool SupportsEmbeddedBoundAction(RemediationAction action, string? command, string? residentDirectory = null, string? deskMateDirectory = null)
     {
         if (action.UserSelectedRisk || action.IsKnownMalware || action.ConfidenceScore != 100 ||
             action.RelatedFilePath is not { } path || !Validation.IsSafeExactTarget(path) ||
-            !SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory) ||
+            !SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory) ||
             !Validation.IsHexSha256(action.RelatedFileSha256)) return false;
         return action.Type switch
         {
@@ -171,11 +171,11 @@ internal sealed partial class BrokerEngine
     private static bool IsEmbeddedRunKey(string? hive, string? view, string? key) => hive == "HKCU" &&
         view is "Default" or "Registry32" or "Registry64" && key == @"Software\Microsoft\Windows\CurrentVersion\Run";
 
-    internal static bool SupportsEmbeddedRegistryRecord(QuarantineRecord record, string? residentDirectory = null) =>
+    internal static bool SupportsEmbeddedRegistryRecord(QuarantineRecord record, string? residentDirectory = null, string? deskMateDirectory = null) =>
         !record.UserSelectedRisk && record.Type == RemediationActionType.RemoveRegistryValue &&
         record.VerifiedContentRuleId == SteamAlertEmbeddedEvidence.RuleId &&
         record.RelatedFilePath is { } path && Validation.IsSafeExactTarget(path) &&
-        SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory) &&
+        SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory) &&
         Validation.IsHexSha256(record.RelatedFileSha256) && IsEmbeddedRunKey(record.RegistryHive, record.RegistryView, record.RegistryKey) &&
         !string.IsNullOrWhiteSpace(record.RegistryValueName) &&
         record.RegistryValueKind is (int)RegistryValueKind.String or (int)RegistryValueKind.ExpandString &&

@@ -1,8 +1,88 @@
 {
   "schemaVersion": "1",
-  "version": "2026.11.17.1",
-  "publishedAtUtc": "2026-11-17T00:00:00Z",
+  "version": "2026.12.01.1",
+  "publishedAtUtc": "2026-12-01T00:00:00Z",
   "knownHashes": [
+    {
+      "id": "STEAMALERT-RESIDENT-20261201",
+      "sha256": "9E97E5464CC047C7E99620C577C676331213F9536CD2E8D6B09B99D52752E05F",
+      "label": "DeskMateHost 假红信驻留宿主（2026-12-01 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中已审查的 DeskMateResident.exe 宿主：从自身资源读取加密载荷，按静态密钥 XOR 还原并调用 SteamAlertCore.Core.Run。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-CORE-20261201",
+      "sha256": "3CD90289C6C3366CE6933E7688755434C8F570961FBA0C6407B9765C6178FBC6",
+      "label": "SteamAlert 假红信核心载荷（2026-12-01 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中从 DeskMateResident.exe 静态 XOR 还原后的 SteamAlertCore.dll（v1.9.66），含假客服页面、Steam 调试持久化与 IFEO 劫持组件。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-WATCHDOG-20261201",
+      "sha256": "C539EB8BBCEFF7C58B8F42F5F81D55F4BF9569361ED023DABA6D2A64DC8A3817",
+      "label": "DeskMateHost PowerShell 守护脚本（2026-12-01 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中已核验的 DeskMateHost 守护脚本（含 UTF-8 BOM），持有互斥体并定时检测拉起 DeskMateResident.exe。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-WATCHDOG-20261201-NOBOM",
+      "sha256": "CA8C0D8722793F841CDDD9CE94973D3AB67C73A0CD38D0C488A917C9991DF541",
+      "label": "DeskMateHost PowerShell 守护脚本（无 BOM 变体）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中无 UTF-8 BOM 的 DeskMateHost 守护脚本变体；添加 UTF-8 BOM 后与已核验落地脚本逐字节一致。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-STEAMWRAP-20261201",
+      "sha256": "35E1BB1CC322D90E6A98D6697564996162876C14A57A882033D680FE3B6322BB",
+      "label": "SteamAlert 客户端替换包装器（steamwrap.exe）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中内嵌的 steamwrap.exe，用于备份并替换 steam.exe 以强制携带远程调试参数启动。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-STEAMWRAP-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-STEAMWRAP-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-LNKSETUP-20261201",
+      "sha256": "260D4B8024BF847DDC12AEF30030CC8631E0BBB977E06911870B6323A6A3DE41",
+      "label": "SteamAlert 快捷方式篡改工具（LnkSetup.exe）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中内嵌的 LnkSetup.exe，用于篡改桌面与开始菜单中的 Steam 快捷方式并注入调试参数。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-LNKSETUP-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-LNKSETUP-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-IFEO-SETUP-20261201",
+      "sha256": "93782B92BD3DDE097CDCAAABD4F4BF4118151A0989E4500B1855784951B0E0BA",
+      "label": "SteamAlert IFEO 映像劫持安装器（SA_Setup.exe）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中内嵌的 SA_Setup.exe 安装器，负责释放 SteamIfeoLoader.exe 并写入 steam.exe 的 IFEO Debugger 注册表劫持项。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-IFEO-SETUP-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-IFEO-SETUP-20261201.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-IFEO-LOADER-20261201",
+      "sha256": "E72629FEDDC97E6CD145FC5D6788E43E548BD60F0768B43BC05E80B30E722F8C",
+      "label": "SteamAlert IFEO 调试器劫持加载器（SteamIfeoLoader.exe）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中 SteamIfeoLoader.exe，通过 Image File Execution Options Debugger 劫持 steam.exe 启动并强制注入远程调试参数。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-IFEO-LOADER-20261201.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-IFEO-LOADER-20261201.evidence", "Arguments": [] }
+    },
     {
       "id": "STEAMALERT-CORE-20261117",
       "sha256": "CDE5643722DBD6487625D5CF592E445FFA3C771FB8A5197EC9A97D249C19C7B7",
@@ -978,7 +1058,9 @@
     "torionexa.org",
     "nexustechsolution.top",
     "verifyni.cfd",
-    "luminovastella.top"
+    "luminovastella.top",
+    "dfdsfsdfsd.top",
+    "dash.dfdsfsdfsd.top"
   ],
   "knownProcessNames": [
     "WindowsUpdatem.exe",

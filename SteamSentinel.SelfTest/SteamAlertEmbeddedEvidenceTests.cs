@@ -2,6 +2,7 @@ using System.IO;
 using System.IO.Compression;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
@@ -158,6 +159,192 @@ internal static partial class Program
             !(await Expand(Source(path))).Findings.Any(f => f.Target == loaderPath));
         await TestEmbeddedBrokerBoundariesAsync(directory, host);
         await TestEmbeddedQuarantineRequestAsync(directory, host);
+        TestXorLoadFromEmbeddedEvidence(core, coreHash);
+    }
+
+    private enum XorHostCase { ValidLoadFrom, ValidWithReaper, WrongKey, SkipXor, MutateAfterXor, DeleteBeforeLoadFrom, LeakBytesToHelper }
+
+    private static void TestXorLoadFromEmbeddedEvidence(byte[] core, string coreHash)
+    {
+        RuleSet rules = new()
+        {
+            KnownHashes = [new() { Id = "STEAMALERT-CORE-20261201", Sha256 = coreHash, Malware = true, Severity = FindingSeverity.Critical }]
+        };
+        byte[] key = [0x5A, 0x3C, 0x91, 0xE7, 0x24, 0xB8, 0x6D, 0x13];
+        SteamAlertEmbeddedProof? Inspect(byte[] bytes)
+        {
+            using MemoryStream stream = new(bytes);
+            return SteamAlertEmbeddedEvidence.Inspect(stream, rules);
+        }
+
+        foreach (XorHostCase mode in new[] { XorHostCase.ValidLoadFrom, XorHostCase.ValidWithReaper })
+        {
+            byte[] fixture = XorEmbeddedHostFixture(core, key, mode);
+            SteamAlertEmbeddedProof? proof = Inspect(fixture);
+            Check("Embedded Core XOR: 静态还原 FieldRVA 密钥并追踪 WriteAllBytes->LoadFrom " + mode,
+                proof is { RuleId: SteamAlertEmbeddedEvidence.RuleId, ResourceName: "SteamAlertCore.dat" } && proof.PayloadSha256 == coreHash);
+        }
+        foreach (XorHostCase mode in new[] { XorHostCase.WrongKey, XorHostCase.SkipXor, XorHostCase.MutateAfterXor, XorHostCase.DeleteBeforeLoadFrom, XorHostCase.LeakBytesToHelper })
+            Check("Embedded Core XOR: 拒绝错密钥/未解密/篡改/提前删除/泄露 " + mode,
+                Inspect(XorEmbeddedHostFixture(core, key, mode)) is null);
+
+        // 同时核验深层托管行为检查器也能对 XOR 加密内嵌核心识别出 ResidentHost。
+        byte[] debugCore = InnerFixture(true, true);
+        byte[] xorBehaviorHost = XorEmbeddedHostFixture(debugCore, key, XorHostCase.ValidLoadFrom);
+        using MemoryStream behaviorStream = new(xorBehaviorHost);
+        Check("Managed Inspector XOR: 能静态异或还原并检出加密内嵌核心宿主",
+            ManagedSteamAlertInspector.Inspect(behaviorStream, CancellationToken.None) == ManagedSteamAlertMatch.ResidentHost);
+    }
+
+    private static byte[] XorEmbeddedHostFixture(byte[] core, byte[] key, XorHostCase mode)
+    {
+        byte[] encoded = new byte[core.Length];
+        for (int i = 0; i < core.Length; i++)
+            encoded[i] = (byte)(core[i] ^ key[i % key.Length]);
+        byte[] cctorKey = mode == XorHostCase.WrongKey ? [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88] : key;
+
+        ManagedModFixture fixture = new("inert-xor-host-" + Guid.NewGuid().ToString("N"));
+        TypeBuilder type = fixture.Module.DefineType("DeskMateXorHost", TypeAttributes.Public);
+        FieldBuilder keyField = type.DefineField("PayloadKey", typeof(byte[]), FieldAttributes.Private | FieldAttributes.Static);
+        FieldBuilder keyData = type.DefineInitializedData("PayloadKeyData", cctorKey, FieldAttributes.Assembly | FieldAttributes.Static);
+        ILGenerator cctor = type.DefineTypeInitializer().GetILGenerator();
+        cctor.Emit(OpCodes.Ldc_I4, cctorKey.Length);
+        cctor.Emit(OpCodes.Newarr, typeof(byte));
+        cctor.Emit(OpCodes.Dup);
+        cctor.Emit(OpCodes.Ldtoken, keyData);
+        cctor.Emit(OpCodes.Call, typeof(RuntimeHelpers).GetMethod("InitializeArray", [typeof(Array), typeof(RuntimeFieldHandle)])!);
+        cctor.Emit(OpCodes.Stsfld, keyField);
+        cctor.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor(Type.EmptyTypes)!);
+        cctor.Emit(OpCodes.Throw);
+
+        MethodBuilder reaper = type.DefineMethod("StartPayloadReaper", MethodAttributes.Private | MethodAttributes.Static, typeof(void), [typeof(string)]);
+        reaper.GetILGenerator().Emit(OpCodes.Ret);
+        MethodBuilder leakHelper = type.DefineMethod("LeakBytes", MethodAttributes.Private | MethodAttributes.Static, typeof(void), [typeof(byte[])]);
+        leakHelper.GetILGenerator().Emit(OpCodes.Ret);
+
+        MethodBuilder entry = type.DefineMethod("Main", MethodAttributes.Public | MethodAttributes.Static, typeof(void), Type.EmptyTypes);
+        ILGenerator il = entry.GetILGenerator();
+        LocalBuilder tempPath = il.DeclareLocal(typeof(string));
+        LocalBuilder bytes = il.DeclareLocal(typeof(byte[]));
+        LocalBuilder loaded = il.DeclareLocal(typeof(Assembly));
+        LocalBuilder input = il.DeclareLocal(typeof(Stream));
+        LocalBuilder output = il.DeclareLocal(typeof(MemoryStream));
+        LocalBuilder index = il.DeclareLocal(typeof(int));
+        LocalBuilder guid = il.DeclareLocal(typeof(Guid));
+
+        il.Emit(OpCodes.Call, typeof(Assembly).GetMethod("GetExecutingAssembly")!);
+        il.Emit(OpCodes.Ldstr, "SteamAlertCore.dat");
+        il.Emit(OpCodes.Callvirt, typeof(Assembly).GetMethod("GetManifestResourceStream", [typeof(string)])!);
+        il.Emit(OpCodes.Stloc, input);
+        il.Emit(OpCodes.Newobj, typeof(MemoryStream).GetConstructor(Type.EmptyTypes)!);
+        il.Emit(OpCodes.Stloc, output);
+        il.Emit(OpCodes.Ldloc, input);
+        il.Emit(OpCodes.Ldloc, output);
+        il.Emit(OpCodes.Callvirt, typeof(Stream).GetMethod("CopyTo", [typeof(Stream)])!);
+        il.Emit(OpCodes.Ldloc, output);
+        il.Emit(OpCodes.Callvirt, typeof(MemoryStream).GetMethod("ToArray")!);
+        il.Emit(OpCodes.Stloc, bytes);
+
+        if (mode != XorHostCase.SkipXor)
+        {
+            Label loopBody = il.DefineLabel(), loopCond = il.DefineLabel();
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stloc, index);
+            il.Emit(OpCodes.Br_S, loopCond);
+            il.MarkLabel(loopBody);
+            il.Emit(OpCodes.Ldloc, bytes);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldloc, bytes);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldelem_U1);
+            il.Emit(OpCodes.Ldsfld, keyField);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldsfld, keyField);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Rem);
+            il.Emit(OpCodes.Ldelem_U1);
+            il.Emit(OpCodes.Xor);
+            il.Emit(OpCodes.Conv_U1);
+            il.Emit(OpCodes.Stelem_I1);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldc_I4_1);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, index);
+            il.MarkLabel(loopCond);
+            il.Emit(OpCodes.Ldloc, index);
+            il.Emit(OpCodes.Ldloc, bytes);
+            il.Emit(OpCodes.Ldlen);
+            il.Emit(OpCodes.Conv_I4);
+            il.Emit(OpCodes.Blt_S, loopBody);
+        }
+
+        if (mode == XorHostCase.MutateAfterXor)
+        {
+            il.Emit(OpCodes.Ldloc, bytes);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Stelem_I1);
+        }
+        if (mode == XorHostCase.LeakBytesToHelper)
+        {
+            il.Emit(OpCodes.Ldloc, bytes);
+            il.Emit(OpCodes.Call, leakHelper);
+        }
+
+        il.Emit(OpCodes.Call, typeof(Path).GetMethod("GetTempPath", Type.EmptyTypes)!);
+        il.Emit(OpCodes.Ldstr, "dm_");
+        il.Emit(OpCodes.Call, typeof(Guid).GetMethod("NewGuid", Type.EmptyTypes)!);
+        il.Emit(OpCodes.Stloc, guid);
+        il.Emit(OpCodes.Ldloca_S, guid);
+        il.Emit(OpCodes.Ldstr, "N");
+        il.Emit(OpCodes.Call, typeof(Guid).GetMethod("ToString", [typeof(string)])!);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Ldc_I4_S, (sbyte)10);
+        il.Emit(OpCodes.Callvirt, typeof(string).GetMethod("Substring", [typeof(int), typeof(int)])!);
+        il.Emit(OpCodes.Ldstr, ".tmp");
+        il.Emit(OpCodes.Call, typeof(string).GetMethod("Concat", [typeof(string), typeof(string), typeof(string)])!);
+        il.Emit(OpCodes.Call, typeof(Path).GetMethod("Combine", [typeof(string), typeof(string)])!);
+        il.Emit(OpCodes.Stloc, tempPath);
+
+        il.Emit(OpCodes.Ldloc, tempPath);
+        il.Emit(OpCodes.Ldloc, bytes);
+        il.Emit(OpCodes.Call, typeof(File).GetMethod("WriteAllBytes", [typeof(string), typeof(byte[])])!);
+        il.Emit(OpCodes.Ldloc, tempPath);
+        il.Emit(OpCodes.Ldc_I4_6);
+        il.Emit(OpCodes.Call, typeof(File).GetMethod("SetAttributes", [typeof(string), typeof(FileAttributes)])!);
+        if (mode == XorHostCase.DeleteBeforeLoadFrom)
+        {
+            il.Emit(OpCodes.Ldloc, tempPath);
+            il.Emit(OpCodes.Call, typeof(File).GetMethod("Delete", [typeof(string)])!);
+        }
+
+        il.Emit(OpCodes.Ldloc, tempPath);
+        il.Emit(OpCodes.Call, typeof(Assembly).GetMethod("LoadFrom", [typeof(string)])!);
+        il.Emit(OpCodes.Stloc, loaded);
+        if (mode == XorHostCase.ValidWithReaper)
+        {
+            il.Emit(OpCodes.Ldloc, tempPath);
+            il.Emit(OpCodes.Call, reaper);
+        }
+
+        il.Emit(OpCodes.Ldloc, loaded);
+        il.Emit(OpCodes.Ldstr, "SteamAlertCore.Core");
+        il.Emit(OpCodes.Callvirt, typeof(Assembly).GetMethod("GetType", [typeof(string)])!);
+        il.Emit(OpCodes.Ldstr, "Run");
+        il.Emit(OpCodes.Callvirt, typeof(Type).GetMethod("GetMethod", [typeof(string)])!);
+        il.Emit(OpCodes.Ldnull);
+        il.Emit(OpCodes.Ldc_I4_1);
+        il.Emit(OpCodes.Newarr, typeof(object));
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Ldstr, "");
+        il.Emit(OpCodes.Stelem_Ref);
+        il.Emit(OpCodes.Callvirt, typeof(MethodBase).GetMethod("Invoke", [typeof(object), typeof(object[])])!);
+        il.Emit(OpCodes.Pop);
+        il.Emit(OpCodes.Ret);
+        type.CreateType();
+        return fixture.Emit(entry, "SteamAlertCore.dat", encoded);
     }
 
     private static async Task TestEmbeddedQuarantineRequestAsync(string directory, byte[] inertHost)

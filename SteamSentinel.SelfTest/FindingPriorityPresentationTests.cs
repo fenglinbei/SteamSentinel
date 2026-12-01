@@ -3,9 +3,11 @@ using System.IO.Compression;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Scanning;
+using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.SelfTest;
@@ -286,5 +288,282 @@ internal static partial class Program
         Finding memberCoverage = new() { Id = "member-cov", RuleId = "CONTENT-BYTE-BUDGET", Target = modArchive, ContentPath = benignModMember.ContentPath, Category = FindingCategory.Coverage };
         Check("结果优先级：包内成员自身存在Coverage缺口时保持重点不折叠",
             FindingPriorityPresentation.ReferenceFindingIds(new() { Findings = [benignModMember, memberCoverage] }).Count == 0);
+
+        TestFindingHandlingPresentationAndCoverage(root);
+    }
+
+    private static void TestFindingHandlingPresentationAndCoverage(string root)
+    {
+        string archivePath = Path.Combine(root, "sample-20261201.rar");
+        string hostExePath = Path.Combine(root, "DeskMateResident.exe");
+        string steamUiPath = Path.Combine(root, "Steam", "steamui", "sp.js");
+        string blockedPath = Path.Combine(AppContext.BaseDirectory, "inert-protected-archive.rar");
+        string hashA = new('A', 64);
+        string hashB = new('B', 64);
+
+        foreach (var culture in new[] { DisplayText.Chinese, DisplayText.English })
+        {
+            using IDisposable language = DisplayText.UseCulture(culture);
+            string tag = culture.Name;
+
+            // 1. 独立单条举一反三：容器内恶意宿主、Steam 缺失主程序指引、日志信息级、家族字符串、目录窃密、UI 篡改、托管行为线索、更新交接脚本
+            Finding archiveEmbedded = new()
+            {
+                Id = "archive-embedded",
+                RuleId = SteamAlertEmbeddedEvidence.RuleId,
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Critical,
+                Score = 100,
+                Target = archivePath,
+                ContentPath = archivePath + "!/DeskMateHost/DeskMateResident.exe",
+                Sha256 = hashA,
+                TargetSha256 = hashB,
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            FindingHandlingInfo archiveEmbeddedInfo = FindingHandlingPresentation.Get(archiveEmbedded);
+            Check($"处置展示({tag})：独立压缩包内确认内嵌恶意载荷提示需手动清理且不误导无需处理",
+                archiveEmbeddedInfo.Disposition == FindingDisposition.NeedsReview &&
+                !archiveEmbeddedInfo.CanSelect &&
+                archiveEmbeddedInfo.Label == DisplayText.Get("FindingHandling.ArchiveThreat.Label") &&
+                archiveEmbeddedInfo.Reason == DisplayText.Get("FindingHandling.ArchiveThreat.Reason") &&
+                archiveEmbeddedInfo.NextStep == DisplayText.Get("FindingHandling.ArchiveThreat.Next"));
+
+            Finding missingSteamExe = new()
+            {
+                Id = "steam-missing",
+                RuleId = "STEAM-CLIENT-BINARY-MISSING",
+                Category = FindingCategory.Steam,
+                Severity = FindingSeverity.High,
+                Score = 85,
+                Target = Path.Combine(root, "Steam", "steam.exe"),
+                HandlingDetailsText = MessageText.Create("Steam.ClientBinary.FallbackGuidance"),
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            FindingHandlingInfo missingSteamInfo = FindingHandlingPresentation.Get(missingSteamExe);
+            Check($"处置展示({tag})：自带结构化修复指引的项直接展示指引不拼接通用兜底句",
+                missingSteamInfo.Disposition == FindingDisposition.NeedsReview &&
+                missingSteamInfo.Reason == DisplayText.Get("Steam.ClientBinary.FallbackGuidance") &&
+                !missingSteamInfo.Reason.Contains(DisplayText.Get("FindingHandling.Get.15"), StringComparison.Ordinal));
+
+            Finding docStrings = new()
+            {
+                Id = "doc-strings",
+                RuleId = "CONTENT-SUSPICIOUS-STRINGS",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Information,
+                Score = 40,
+                Target = archivePath,
+                ContentPath = archivePath + "!/SteamAlertDemo/runtime.log",
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            FindingHandlingInfo docStringsInfo = FindingHandlingPresentation.Get(docStrings);
+            Check($"处置展示({tag})：信息级说明或日志特征命中归入信息提示",
+                docStringsInfo.Disposition == FindingDisposition.Informational &&
+                docStringsInfo.Label == DisplayText.Get("FindingHandling.Get.18") &&
+                docStringsInfo.Reason == DisplayText.Get("FindingHandling.DocReference.Reason"));
+
+            Finding highStrings = new()
+            {
+                Id = "high-strings",
+                RuleId = "CONTENT-SUSPICIOUS-STRINGS",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.High,
+                Score = 80,
+                Target = archivePath,
+                ContentPath = archivePath + "!/SteamAlertDemo/support_alert.html",
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Check($"处置展示({tag})：高危家族特征文本展示专属风险说明",
+                FindingHandlingPresentation.Get(highStrings).Reason == DisplayText.Get("FindingHandling.SuspiciousStrings.Reason"));
+
+            Finding randomStealerDir = new()
+            {
+                Id = "stealer-dir",
+                RuleId = "STRUCT-RANDOM-PYTHON-STEALER",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Critical,
+                Score = 95,
+                Target = Path.Combine(root, "Programs", "x9k2m8p4"),
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Check($"处置展示({tag})：目录级窃密结构展示专属目录清理说明",
+                FindingHandlingPresentation.Get(randomStealerDir).Reason == DisplayText.Get("FindingHandling.DirectoryStructure.Reason"));
+
+            Finding vpetUiChain = new()
+            {
+                Id = "vpet-ui",
+                RuleId = "VPET-STEAM-UI-CHAIN",
+                Category = FindingCategory.Steam,
+                Severity = FindingSeverity.High,
+                Score = 90,
+                Target = steamUiPath,
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Check($"处置展示({tag})：客户端高危篡改只读项展示客户端修复建议",
+                FindingHandlingPresentation.Get(vpetUiChain).Reason == DisplayText.Get("FindingHandling.ClientIntegrity.Reason"));
+
+            Finding managedHost = new()
+            {
+                Id = "managed-host",
+                RuleId = "MANAGED-STEAM-CEF-HOST",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.High,
+                Score = 90,
+                Target = archivePath,
+                ContentPath = archivePath + "!/DeskMateHost/DeskMateResident.exe",
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Finding handoffCandidate = new()
+            {
+                Id = "handoff-cand",
+                RuleId = "STEAMALERT-UPDATE-HANDOFF-CANDIDATE",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Medium,
+                Score = 60,
+                Target = Path.Combine(root, "dm_upd.bat"),
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Check($"处置展示({tag})：托管行为与更新交接候选使用通俗专属复核说明",
+                FindingHandlingPresentation.Get(managedHost).Reason == DisplayText.Get("FindingHandling.ManagedBehavior.Host") &&
+                FindingHandlingPresentation.Get(handoffCandidate).Reason == DisplayText.Get("FindingHandling.UpdateHandoffCandidate.Reason"));
+
+            Finding workshopExe = new()
+            {
+                Id = "workshop-exe",
+                RuleId = "WORKSHOP-EXECUTABLE-CONTENT",
+                Category = FindingCategory.WallpaperEngine,
+                Severity = FindingSeverity.Medium,
+                Score = 40,
+                Target = Path.Combine(root, "workshop.exe"),
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Check($"处置展示({tag})：中低危通用线索使用温和客观核实提示",
+                FindingHandlingPresentation.Get(workshopExe).Reason == DisplayText.Get("FindingHandling.Get.15"));
+
+            // 2. 同物理目标覆盖索引：压缩包 6 行叠加、落盘同文件叠加、Steam UI 同文件修复叠加
+            Finding archiveResident = new()
+            {
+                Id = "archive-resident",
+                RuleId = "STEAMALERT-RESIDENT-20261201",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Critical,
+                Score = 100,
+                Target = archivePath,
+                ContentPath = archivePath + "!/DeskMateHost/DeskMateResident.exe",
+                Sha256 = hashA,
+                TargetSha256 = hashB,
+                IsKnownMalware = true,
+                CanRemediate = true,
+                SuggestedActions = [SuggestedActionKind.QuarantineFile]
+            };
+            Finding diskResident = new()
+            {
+                Id = "disk-resident",
+                RuleId = "STEAMALERT-RESIDENT-20261201",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Critical,
+                Score = 100,
+                Target = hostExePath,
+                ContentPath = hostExePath,
+                Sha256 = hashA,
+                TargetSha256 = hashA,
+                IsKnownMalware = true,
+                CanRemediate = true,
+                SuggestedActions = [SuggestedActionKind.QuarantineFile]
+            };
+            Finding diskManagedHost = new()
+            {
+                Id = "disk-managed-host",
+                RuleId = "MANAGED-STEAM-CEF-HOST",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.High,
+                Score = 90,
+                Target = hostExePath,
+                ContentPath = hostExePath,
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            Finding steamUiRepair = new()
+            {
+                Id = "steam-ui-repair",
+                RuleId = "STEAM-UI-SEMANTIC-TAMPERING",
+                Category = FindingCategory.Steam,
+                Severity = FindingSeverity.High,
+                Score = 85,
+                Target = steamUiPath,
+                Sha256 = hashA,
+                TargetSha256 = hashA,
+                ConfigurationKind = SteamConfigurationRepair.PackageRestore,
+                CanRemediate = true,
+                SuggestedActions = [SuggestedActionKind.RepairSteamConfiguration]
+            };
+            Finding[] combined = [archiveResident, archiveEmbedded, managedHost, highStrings, docStrings, diskResident, diskManagedHost, steamUiRepair, vpetUiChain];
+            FindingTargetCoverageIndex index = FindingHandlingPresentation.BuildTargetCoverageIndex(
+                combined.Select(f => (f, FindingHandlingPresentation.Get(f))));
+            var coveredArchive = FindingHandlingPresentation.FormatCovered(archiveEmbeddedInfo, index.Resolve(archiveEmbedded, archiveEmbeddedInfo));
+            var coveredFile = FindingHandlingPresentation.FormatCovered(FindingHandlingPresentation.Get(diskManagedHost), index.Resolve(diskManagedHost, FindingHandlingPresentation.Get(diskManagedHost)));
+            var coveredRepair = FindingHandlingPresentation.FormatCovered(FindingHandlingPresentation.Get(vpetUiChain), index.Resolve(vpetUiChain, FindingHandlingPresentation.Get(vpetUiChain)));
+            Check($"处置展示({tag})：同目标伴随项按压缩包、单文件、Steam修复精准联动并保留原始单条原因",
+                index.Resolve(archiveResident, FindingHandlingPresentation.Get(archiveResident)) == FindingTargetCoverageKind.None &&
+                index.Resolve(archiveEmbedded, archiveEmbeddedInfo) == FindingTargetCoverageKind.QuarantinedWithArchive &&
+                index.Resolve(managedHost, FindingHandlingPresentation.Get(managedHost)) == FindingTargetCoverageKind.QuarantinedWithArchive &&
+                index.Resolve(highStrings, FindingHandlingPresentation.Get(highStrings)) == FindingTargetCoverageKind.QuarantinedWithArchive &&
+                index.Resolve(docStrings, docStringsInfo) == FindingTargetCoverageKind.QuarantinedWithArchive &&
+                coveredArchive.Label == DisplayText.Get("FindingHandling.CoveredArchive.Label") &&
+                coveredArchive.Reason.Contains(DisplayText.Get("FindingHandling.CoveredArchive.Reason"), StringComparison.Ordinal) &&
+                coveredArchive.Reason.Contains(archiveEmbeddedInfo.Reason, StringComparison.Ordinal) &&
+                index.Resolve(diskManagedHost, FindingHandlingPresentation.Get(diskManagedHost)) == FindingTargetCoverageKind.QuarantinedWithFile &&
+                coveredFile.Label == DisplayText.Get("FindingHandling.CoveredFile.Label") &&
+                index.Resolve(vpetUiChain, FindingHandlingPresentation.Get(vpetUiChain)) == FindingTargetCoverageKind.RepairedWithFile &&
+                coveredRepair.Label == DisplayText.Get("FindingHandling.CoveredRepair.Label"));
+
+            // 3. 受保护目录阻断时不可误标同目标伴随项为已覆盖
+            Finding blockedResident = new()
+            {
+                Id = "blocked-resident",
+                RuleId = "STEAMALERT-RESIDENT-20261201",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.Critical,
+                Score = 100,
+                Target = blockedPath,
+                ContentPath = blockedPath + "!/DeskMateResident.exe",
+                Sha256 = hashA,
+                TargetSha256 = hashB,
+                IsKnownMalware = true,
+                CanRemediate = true,
+                SuggestedActions = [SuggestedActionKind.QuarantineFile]
+            };
+            Finding blockedCompanion = new()
+            {
+                Id = "blocked-companion",
+                RuleId = "CONTENT-SUSPICIOUS-STRINGS",
+                Category = FindingCategory.File,
+                Severity = FindingSeverity.High,
+                Score = 80,
+                Target = blockedPath,
+                ContentPath = blockedPath + "!/support_alert.html",
+                CanRemediate = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly]
+            };
+            RuleSet scopeRules = new();
+            SteamLayout scopeLayout = new();
+            FindingHandlingInfo blockedResidentInfo = FindingHandlingPresentation.Get(blockedResident, scopeRules, scopeLayout);
+            FindingHandlingInfo blockedCompanionInfo = FindingHandlingPresentation.Get(blockedCompanion, scopeRules, scopeLayout);
+            FindingTargetCoverageIndex blockedIndex = FindingHandlingPresentation.BuildTargetCoverageIndex(
+                [(blockedResident, blockedResidentInfo), (blockedCompanion, blockedCompanionInfo)]);
+            Check($"处置展示({tag})：外层文件被范围策略阻断时伴随项不误标随同处理",
+                !blockedResidentInfo.CanSelect &&
+                blockedResidentInfo.Disposition == FindingDisposition.Blocked &&
+                blockedIndex.Resolve(blockedCompanion, blockedCompanionInfo) == FindingTargetCoverageKind.None);
+        }
     }
 }

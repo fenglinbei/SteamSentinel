@@ -50,7 +50,23 @@ internal static partial class Program
             });
         }
         Check("Watchdog rebuilt embedded core ID preserves exact resource proof without accepting a CORE prefix wildcard",
-            InspectCoreRule("STEAMALERT-CORE-20261117") is not null && InspectCoreRule("STEAMALERT-CORE-UNVERIFIED") is null);
+            InspectCoreRule("STEAMALERT-CORE-20261117") is not null &&
+            InspectCoreRule("STEAMALERT-CORE-20261201") is not null &&
+            InspectCoreRule("STEAMALERT-CORE-UNVERIFIED") is null);
+        Check("Watchdog 2026-12-01 新变种 8 条哈希规则与 C2 域名均已加载", new[]
+        {
+            ("STEAMALERT-RESIDENT-20261201", SteamAlertWatchdog.DeskMateResidentHash),
+            ("STEAMALERT-CORE-20261201", "3CD90289C6C3366CE6933E7688755434C8F570961FBA0C6407B9765C6178FBC6"),
+            ("STEAMALERT-WATCHDOG-20261201", SteamAlertWatchdog.DeskMateWatchdogHash),
+            ("STEAMALERT-WATCHDOG-20261201-NOBOM", SteamAlertWatchdog.DeskMateWatchdogNoBomHash),
+            ("STEAMALERT-STEAMWRAP-20261201", "35E1BB1CC322D90E6A98D6697564996162876C14A57A882033D680FE3B6322BB"),
+            ("STEAMALERT-LNKSETUP-20261201", SteamAlertWatchdog.LnkSetupHash),
+            ("STEAMALERT-IFEO-SETUP-20261201", SteamAlertWatchdog.IfeoSetupHash),
+            ("STEAMALERT-IFEO-LOADER-20261201", SteamAlertWatchdog.IfeoLoaderHash)
+        }.All(item => production.KnownHashes.Any(r => r.Malware && r.Id == item.Item1 && r.Sha256 == item.Item2)) &&
+            production.KnownDomains.Contains("dfdsfsdfsd.top", StringComparer.OrdinalIgnoreCase) &&
+            production.KnownDomains.Contains("dash.dfdsfsdfsd.top", StringComparer.OrdinalIgnoreCase) &&
+            SteamAlertWatchdog.RoleForHash("35E1BB1CC322D90E6A98D6697564996162876C14A57A882033D680FE3B6322BB") is null);
 
         string fixture = Path.Combine(root, "watchdog-discovery-" + Guid.NewGuid().ToString("N"));
         string resident = Path.Combine(fixture, "LocalAppData", "SteamAlertDemo");

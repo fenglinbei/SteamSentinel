@@ -88,7 +88,38 @@ internal static partial class Program
                 !PowerShellScriptHost.SameIdentity(native, native) && !PowerShellScriptHost.Read(current.SafeHandle, current.Id).IsReadable);
             Check("Update handoff: enumeration names are bounded", PowerShellScriptHost.ReadAllByNames(["../cmd"]).Single().Status == ScriptHostReadStatus.Unsupported);
         }
+
+        // 核验 2026-12-01 DeskMateHost 19 行 taskkill /IM 交接模板。
+        string dmTarget = @"C:\Users\Test\AppData\Local\DeskMateHost\DeskMateResident.exe";
+        string dmStaged = @"C:\Users\Test\AppData\Local\DeskMateHost\DeskMateResident.new.exe";
+        string dmBackup = dmTarget + ".bak";
+        string dmFixture = TaskkillHandoffFixture(dmTarget, dmStaged, dmBackup);
+        Check("Update handoff 2026-12-01: 19 行 taskkill 模板精确提取路径与 PID",
+            SteamAlertUpdateHandoff.TryParse(dmFixture, script, out var dmParsed) &&
+            dmParsed.WaitProcessId == pid && dmParsed.TargetExe == dmTarget &&
+            dmParsed.StagedExe == dmStaged && dmParsed.BackupExe == dmBackup);
+        string[] dmLines = dmFixture.Split("\r\n");
+        for (int index = 0; index < dmLines.Length - 1; index++)
+        {
+            string[] altered = (string[])dmLines.Clone();
+            altered[index] += " rem altered";
+            Check("Update handoff 2026-12-01: 逐行强校验第 " + index + " 行",
+                !SteamAlertUpdateHandoff.TryParse(string.Join("\r\n", altered), script, out _));
+        }
+        Check("Update handoff 2026-12-01: 拒绝 taskkill 映像名与目标不一致",
+            !SteamAlertUpdateHandoff.TryParse(dmFixture.Replace("taskkill /IM \"DeskMateResident.exe\"", "taskkill /IM \"Other.exe\""), script, out _));
+        Check("Update handoff 2026-12-01: 拒绝非法 staged 文件名",
+            !SteamAlertUpdateHandoff.TryParse(TaskkillHandoffFixture(dmTarget, dmTarget.Replace(".exe", ".other.exe"), dmBackup), script, out _));
     }
+
+    private static string TaskkillHandoffFixture(string target, string staged, string backup) => string.Join("\r\n", new[]
+    {
+        "@echo off", "ping -n 4 127.0.0.1 >nul", $"taskkill /IM \"{Path.GetFileName(target)}\" /F >nul 2>&1",
+        "ping -n 2 127.0.0.1 >nul", $"copy /Y \"{target}\" \"{backup}\" >nul", $"copy /Y \"{staged}\" \"{target}\" >nul",
+        "if errorlevel 1 goto fail", $"start \"\" \"{target}\"", "if errorlevel 1 goto fail",
+        $"del \"{staged}\" >nul", "del \"%~f0\" >nul", "exit /b 0", ":fail",
+        $"copy /Y \"{backup}\" \"{target}\" >nul", $"start \"\" \"{target}\"", $"del \"{staged}\" >nul", "del \"%~f0\" >nul", "exit /b 1", ""
+    });
 
     // Independent reference fixture transcribed from the reviewed Updater.TryStart IL.
     private static string HandoffFixture(int pid, string target, string staged, string backup) => string.Join("\r\n", new[]

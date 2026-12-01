@@ -12,18 +12,19 @@ public sealed partial class RelatedArtifactScanner
     private const int MaximumUpdaterDirectoryEntries = 32;
     private const int MaximumScriptHosts = 64;
 
-    // Two exact installation directories, top-level only. Names seed inspection, never actions.
+    // Exact installation directories, top-level only. Names seed inspection, never actions.
     internal IReadOnlyList<string> DiscoverUpdaterScripts(ScanReport report, string? residentDirectory = null,
-        string? updaterDirectory = null)
+        string? updaterDirectory = null, string? deskMateDirectory = null)
     {
         string resident = residentDirectory ?? _residentDirectory;
         string updater = updaterDirectory ?? _updaterDirectory;
+        string? deskMate = deskMateDirectory ?? (residentDirectory is null && updaterDirectory is null ? _deskMateDirectory : null);
         HashSet<string> files = new(StringComparer.OrdinalIgnoreCase);
         foreach (string role in SteamAlertInstallation.FamilyRoles)
             if (role is not (SteamAlertInstallation.LoaderRule or SteamAlertInstallation.ResidentRule))
-                foreach (string path in SteamAlertInstallation.ProbePaths(role, new SteamLayout(), resident, updater))
+                foreach (string path in SteamAlertInstallation.ProbePaths(role, new SteamLayout(), resident, updater, deskMate))
                     if (File.Exists(path) && ContentDiscovery.IsLocalSafePath(path)) files.Add(path);
-        foreach (string directory in SteamAlertInstallation.UpdaterDirectories(resident, updater))
+        foreach (string directory in SteamAlertInstallation.UpdaterDirectories(resident, updater, deskMate))
         {
             try
             {
@@ -43,7 +44,7 @@ public sealed partial class RelatedArtifactScanner
     private async Task AddInstalledScriptPeersAsync(HashSet<string> candidates, ScanReport report, CancellationToken token)
     {
         IEnumerable<string> paths = DiscoverUpdaterScripts(report).Concat(SteamAlertInstallation.ProbePaths(
-            SteamAlertInstallation.ResidentRule, new SteamLayout(), _residentDirectory, _updaterDirectory).Where(File.Exists));
+            SteamAlertInstallation.ResidentRule, new SteamLayout(), _residentDirectory, _updaterDirectory, _deskMateDirectory).Where(File.Exists));
         foreach (string path in paths.Distinct(StringComparer.OrdinalIgnoreCase))
         {
             token.ThrowIfCancellationRequested();
@@ -54,7 +55,7 @@ public sealed partial class RelatedArtifactScanner
             if (hash is not null && (_known.TryGetValue(hash, out HashRule? rule) &&
                 SteamAlertInstallation.FamilyRole(rule.Id) is SteamAlertWatchdog.WatchdogRole or
                     SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole or SteamAlertInstallation.ResidentRule ||
-                SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory) && ReadEmbeddedProof(path, hash) is not null))
+                SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) && ReadEmbeddedProof(path, hash) is not null))
                 candidates.Add(path);
             else Note(report, MessageText.Create("SteamAlert.Watchdog.ScriptUnconfirmed", path));
         }
@@ -120,12 +121,13 @@ public sealed partial class RelatedArtifactScanner
         _proofs.Values.Concat(report.Findings).Any(finding =>
             SteamAlertInstallation.InstalledSeedRole(finding, _known) is { } role &&
             SteamAlertInstallation.IsInstalled(role, finding.RelatedFilePath ?? finding.Target, new SteamLayout(),
-                _residentDirectory, _updaterDirectory));
+                _residentDirectory, _updaterDirectory, _deskMateDirectory));
 
     private bool ReferencesInstalledFamily(string? command, ScanReport report) => command is not null &&
         HasInstalledFamilyEvidence(report) &&
         (_proofs.Keys.Any(path => command.Contains(path, StringComparison.OrdinalIgnoreCase)) ||
-         SteamAlertInstallation.UpdaterDirectories(_residentDirectory, _updaterDirectory).Append(_residentDirectory)
+         SteamAlertInstallation.UpdaterDirectories(_residentDirectory, _updaterDirectory, _deskMateDirectory)
+             .Concat(SteamAlertInstallation.ResidentDirectories(_residentDirectory, _updaterDirectory, _deskMateDirectory))
              .Any(path => command.Contains(path, StringComparison.OrdinalIgnoreCase)));
 
     private async Task<string?> HashScriptHostImageAsync(string imagePath, ScanReport report, CancellationToken token)

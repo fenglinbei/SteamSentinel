@@ -37,9 +37,10 @@ public static class RemediationEvidencePolicy
     {
         if (finding.RuleId == "STEAM-UI-LOOPBACK-SCRIPT")
             return MessageText.Create(finding.ReasonCode == "SteamAlertResidentCorrelated" ? "Pawnshop.Ui.Repair" : "Pawnshop.Ui.Review");
-        if (finding.RuleId == "MANAGED-MOD-DOWNLOAD-LAUNCH") return MessageText.Create("Scan.ManagedMod.Downloader.Description");
-        if (finding.RuleId == "MANAGED-STEAM-CEF-HOST") return MessageText.Create("Scan.ManagedMod.Host.Description");
-        if (finding.RuleId == "MANAGED-STEAM-CEF-CORE") return MessageText.Create("Scan.ManagedMod.Core.Description");
+        if (finding.RuleId == "MANAGED-MOD-DOWNLOAD-LAUNCH") return MessageText.Create("FindingHandling.ManagedBehavior.Downloader");
+        if (finding.RuleId == "MANAGED-STEAM-CEF-HOST") return MessageText.Create("FindingHandling.ManagedBehavior.Host");
+        if (finding.RuleId == "MANAGED-STEAM-CEF-CORE") return MessageText.Create("FindingHandling.ManagedBehavior.Core");
+        if (finding.RuleId == "STEAMALERT-UPDATE-HANDOFF-CANDIDATE") return MessageText.Create("FindingHandling.UpdateHandoffCandidate.Reason");
         // Only a bounded identifier is displayed; never copy source commands, paths or secrets.
         string rule = string.IsNullOrEmpty(finding.RuleId) ? ReasonCodes.Unspecified :
             new string(finding.RuleId.Take(96).Select(c => char.IsAsciiLetterOrDigit(c) || c is '.' or '_' or '-' ? c : '_').ToArray());

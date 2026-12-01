@@ -184,6 +184,31 @@ internal static partial class Program
             entry with { Name = "OrdinaryUpdater", Command = "powershell.exe -NoProfile -Command Get-Date" })));
         Check("Closure: similar-name Run target is not the bound script", !Reject(() => BrokerEngine.RequireSteamAlertRunEntry(runPlan, bindings,
             entry with { Name = "OrdinaryUpdater", Command = $"powershell.exe -File \"{watch}.backup\"" })));
+
+        // 核验显式传入 DeskMateHost 目录时，新变种宿主与 watchdog.ps1 完整进入安装识别与 Broker 闭包。
+        string deskMate = Path.Combine(root, "closure", "profile", "DeskMateHost");
+        string dmExe = Path.Combine(deskMate, "DeskMateResident.exe");
+        string dmWatch = Path.Combine(deskMate, "watchdog.ps1");
+        List<string> dmEnumerated = [];
+        SteamAlertClosureScope dmScope = BrokerEngine.BuildSteamAlertClosureScope(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [dmExe] = SteamAlertWatchdog.DeskMateResidentHash },
+            layout, resident, updater,
+            directory =>
+            {
+                dmEnumerated.Add(directory);
+                return directory == deskMate ? [dmWatch] : [];
+            },
+            deskMate);
+        Check("Closure 2026-12-01: DeskMateHost 宿主建立安装闭包并枚举 watchdog.ps1",
+            dmScope.Installed && dmEnumerated.SequenceEqual([updater, fallback, deskMate]) &&
+            dmScope.CandidateFiles.Contains(dmExe) && dmScope.CandidateFiles.Contains(dmWatch) &&
+            dmScope.CandidateFiles.Contains(Path.Combine(deskMate, "DeskMateResident.new.exe")) &&
+            dmScope.CandidateFiles.Contains(Path.Combine(deskMate, "SteamIfeoLoader.exe")));
+        SteamAlertUpdateHandoffDescriptor dmHandoff = new(
+            Path.Combine(root, "Temp", "sa_update_5678.cmd"), 5678,
+            dmExe, Path.Combine(deskMate, "DeskMateResident.new.exe"), dmExe + ".bak");
+        Check("Closure 2026-12-01: DeskMateHost 更新交接脚本被纳入同安装闭包",
+            BrokerEngine.IsSteamAlertHandoffInScope(dmHandoff, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), dmScope, layout));
         return Task.CompletedTask;
     }
 }

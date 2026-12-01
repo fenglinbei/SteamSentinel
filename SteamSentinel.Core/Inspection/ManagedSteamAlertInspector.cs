@@ -1,3 +1,4 @@
+using System.Collections.Immutable;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Reflection.Metadata;
@@ -91,8 +92,10 @@ internal static class ManagedSteamAlertInspector
                 _metadata.ManifestResources.Count is 0 or > 128) return false;
             EntityHandle entry = MetadataTokens.EntityHandle(cor.EntryPointTokenOrRelativeVirtualAddress);
             if (entry.Kind != HandleKind.MethodDefinition) return false;
-            Facts main = ReadMethod((MethodDefinitionHandle)entry);
+            MethodDefinitionHandle entryHandle = (MethodDefinitionHandle)entry;
+            Facts main = ReadMethod(entryHandle);
             if (!main.LoadsAssembly || !main.InvokesMethod || main.ResourceNames.Count == 0) return false;
+            List<byte[]> staticKeys = ReadStaticXorKeys(entryHandle);
             DirectoryEntry directory = cor.ResourcesDirectory;
             if (directory.Size < 4 || directory.Size > 8 * 1024 * 1024) return false;
             PEMemoryBlock block = pe.GetSectionData(directory.RelativeVirtualAddress);
@@ -109,18 +112,90 @@ internal static class ManagedSteamAlertInspector
                 int length = size.ReadInt32();
                 if (length < 128 || length > remaining || length > Math.Min(directory.Size, block.Length) - offset - 4) continue;
                 BlobReader data = block.GetReader(offset + 4, length);
-                if (data.ReadUInt16() != 0x5a4d) continue;
-                // Only names used by the entry point are inspected, sharing one byte limit across nested images.
+                ushort magic = data.ReadUInt16();
+                byte[]? matchedKey = null;
+                if (magic != 0x5a4d)
+                {
+                    byte b0 = (byte)(magic & 0xff), b1 = (byte)(magic >> 8);
+                    matchedKey = staticKeys.FirstOrDefault(key => key.Length >= 2 && (b0 ^ key[0]) == 'M' && (b1 ^ key[1]) == 'Z');
+                    if (matchedKey is null) continue;
+                }
+                // 仅检查入口点显式引用的资源名，并在所有嵌套映像间共享同一字节预算。
                 remaining -= length;
                 if (++examined > 4) break;
                 try
                 {
-                    using PEReader embedded = new(block.GetContent(offset + 4, length));
+                    ImmutableArray<byte> content = block.GetContent(offset + 4, length);
+                    if (matchedKey is not null)
+                    {
+                        byte[] decoded = new byte[content.Length];
+                        for (int i = 0; i < content.Length; i++)
+                            decoded[i] = (byte)(content[i] ^ matchedKey[i % matchedKey.Length]);
+                        content = ImmutableArray.Create(decoded);
+                    }
+                    using PEReader embedded = new(content);
                     if (Eligible(embedded) && new Image(embedded, token).HasSteamDebugPersistence()) return true;
                 }
-                catch (Exception error) when (InvalidMetadata(error)) { /* Continue with other referenced resources. */ }
+                catch (Exception error) when (InvalidMetadata(error)) { /* 继续检查其余被引用的资源。 */ }
             }
             return false;
+        }
+
+        /// <summary>从入口类型静态构造函数中提取通过 FieldRVA 初始化的候选 XOR 字节密钥。</summary>
+        private List<byte[]> ReadStaticXorKeys(MethodDefinitionHandle entryHandle)
+        {
+            List<byte[]> keys = [];
+            TypeDefinitionHandle declaringType = _metadata.GetMethodDefinition(entryHandle).GetDeclaringType();
+            if (declaringType.IsNil) return keys;
+            MethodDefinitionHandle cctorHandle = default;
+            foreach (MethodDefinitionHandle mh in _metadata.GetTypeDefinition(declaringType).GetMethods())
+            {
+                MethodDefinition m = _metadata.GetMethodDefinition(mh);
+                if (m.Attributes.HasFlag(MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName) &&
+                    _metadata.StringComparer.Equals(m.Name, ".cctor") && m.RelativeVirtualAddress != 0 &&
+                    (m.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
+                {
+                    cctorHandle = mh;
+                    break;
+                }
+            }
+            if (cctorHandle.IsNil) return keys;
+            BlobReader il = pe.GetMethodBody(_metadata.GetMethodDefinition(cctorHandle).RelativeVirtualAddress).GetILReader();
+            if (il.Length > 1024) return keys;
+            List<(short Code, int Operand)> ops = [];
+            while (il.RemainingBytes > 0)
+            {
+                int code = il.ReadByte();
+                if (code == 0xfe) code = 0xfe00 | il.ReadByte();
+                if (!Opcodes.TryGetValue(unchecked((short)code), out OpCode op)) return keys;
+                int operand = ReadOperand(ref il, op.OperandType);
+                ops.Add((op.Value, operand));
+            }
+            for (int i = 0; i + 5 < ops.Count && keys.Count < 8; i++)
+            {
+                int length = ops[i].Code switch
+                {
+                    >= 0x15 and <= 0x1e => ops[i].Code - 0x16,
+                    0x1f => unchecked((sbyte)ops[i].Operand),
+                    0x20 => ops[i].Operand,
+                    _ => -1
+                };
+                if (length is < 1 or > 256) continue;
+                if (ops[i + 1].Code != OpCodes.Newarr.Value || ops[i + 2].Code != OpCodes.Dup.Value ||
+                    ops[i + 3].Code != OpCodes.Ldtoken.Value || ops[i + 4].Code != OpCodes.Call.Value ||
+                    ops[i + 5].Code != OpCodes.Stsfld.Value) continue;
+                EntityHandle fieldHandle = MetadataTokens.EntityHandle(ops[i + 3].Operand);
+                EntityHandle initCall = MetadataTokens.EntityHandle(ops[i + 4].Operand);
+                if (fieldHandle.Kind != HandleKind.FieldDefinition || initCall.Kind != HandleKind.MemberReference) continue;
+                MemberReference initMember = _metadata.GetMemberReference((MemberReferenceHandle)initCall);
+                if (!_metadata.StringComparer.Equals(initMember.Name, "InitializeArray")) continue;
+                int rva = _metadata.GetFieldDefinition((FieldDefinitionHandle)fieldHandle).GetRelativeVirtualAddress();
+                if (rva <= 0) continue;
+                PEMemoryBlock section = pe.GetSectionData(rva);
+                if (section.Length < length) continue;
+                keys.Add(section.GetContent(0, length).ToArray());
+            }
+            return keys;
         }
 
         internal bool HasSteamDebugPersistence()
@@ -234,7 +309,8 @@ internal static class ManagedSteamAlertInspector
                                 facts.LaunchesDownload = true;
                             if (Api("System.Reflection", "Assembly", "GetManifestResourceStream") && Previous(1).Literal is string name && facts.ResourceNames.Count < 8)
                                 facts.ResourceNames.Add(name);
-                            facts.LoadsAssembly |= facts.ResourceNames.Count != 0 && Api("System.Reflection", "Assembly", "Load");
+                            facts.LoadsAssembly |= facts.ResourceNames.Count != 0 &&
+                                (Api("System.Reflection", "Assembly", "Load") || Api("System.Reflection", "Assembly", "LoadFrom"));
                             facts.InvokesMethod |= facts.LoadsAssembly && (Api("System.Reflection", "MethodBase", "Invoke") || Api("System.Reflection", "MethodInfo", "Invoke"));
                             facts.SetRegistryValue |= Api("Microsoft.Win32", "RegistryKey", "SetValue");
                             facts.ConnectSocket |= Api("System.Net.WebSockets", "ClientWebSocket", "ConnectAsync");

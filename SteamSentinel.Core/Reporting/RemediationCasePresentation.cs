@@ -85,7 +85,7 @@ public static class RemediationCasePresentation
                 action.ProcessStartedAtUtc?.ToUniversalTime().ToString("O") ?? string.Empty, action.ConfigurationSnapshot ?? string.Empty);
         if (action.Type == RemediationActionType.RepairSteamConfiguration)
         {
-            identity = action.ConfigurationKind == SteamConfigurationRepair.Run
+            identity = action.ConfigurationKind is SteamConfigurationRepair.Run or SteamConfigurationRepair.Ifeo
                 ? DisplayText.Format("SteamConfig.OriginalValue", identity) : "SHA-256: " + identity;
             if (action.RepairedSha256 is { } repairedHash)
                 identity += "\n" + DisplayText.Format("SteamConfig.RepairedIdentity", repairedHash);

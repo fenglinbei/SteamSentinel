@@ -96,20 +96,23 @@ public sealed partial class SteamSecurityScanner
                  ContentDiscovery.IsWithin(finding.Target, Path.Combine(steam, "clientui")))) scripts.Add((i, finding));
         }
         if (scripts.Count == 0 || !report.Findings.Any(f =>
-            f.RuleId is SteamAlertInstallation.ResidentRule or SteamAlertInstallation.UpdatedResidentRule)) return;
+            f.RuleId is SteamAlertInstallation.ResidentRule or SteamAlertInstallation.UpdatedResidentRule or SteamAlertInstallation.DeskMateResidentRule)) return;
         Dictionary<string, HashRule> residentsByHash = (rules ?? RuleLoader.LoadActive().Rules).KnownHashes.Where(
-            entry => entry.Id is SteamAlertInstallation.ResidentRule or SteamAlertInstallation.UpdatedResidentRule &&
+            entry => entry.Id is SteamAlertInstallation.ResidentRule or SteamAlertInstallation.UpdatedResidentRule or SteamAlertInstallation.DeskMateResidentRule &&
                 entry.Malware && Validation.IsHexSha256(entry.Sha256))
             .ToDictionary(entry => entry.Sha256, StringComparer.OrdinalIgnoreCase);
         if (residentsByHash.Count == 0) return;
-        string root = localAppData is null ? SteamAlertInstallation.ResidentDirectory : Path.Combine(localAppData, "SteamAlertDemo");
-        string prefix = Path.TrimEndingDirectorySeparator(root) + Path.DirectorySeparatorChar;
+        string[] prefixes = (localAppData is null
+            ? new[] { SteamAlertInstallation.ResidentDirectory, SteamAlertInstallation.DeskMateDirectory }
+            : new[] { Path.Combine(localAppData, "SteamAlertDemo"), Path.Combine(localAppData, "DeskMateHost") })
+            .Select(dir => Path.TrimEndingDirectorySeparator(dir) + Path.DirectorySeparatorChar).ToArray();
         IEnumerable<(string Path, string Hash)> residents = report.Findings.Where(finding =>
             finding.Sha256 is { } hash && residentsByHash.TryGetValue(hash, out HashRule? rule) &&
             finding.RuleId == rule.Id && finding.IsKnownMalware && finding.Category is FindingCategory.File or FindingCategory.Process &&
-            finding.RelatedFilePath is null && finding.Target.Length > prefix.Length &&
-            finding.Target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
-            finding.Target.AsSpan(prefix.Length).IndexOfAny('\\', '/', ':') < 0 &&
+            finding.RelatedFilePath is null &&
+            prefixes.Any(prefix => finding.Target.Length > prefix.Length &&
+                finding.Target.StartsWith(prefix, StringComparison.OrdinalIgnoreCase) &&
+                finding.Target.AsSpan(prefix.Length).IndexOfAny('\\', '/', ':') < 0) &&
             (finding.ContentPath is null || string.Equals(finding.ContentPath, finding.Target, StringComparison.OrdinalIgnoreCase)) &&
             (finding.TargetSha256 is null || string.Equals(finding.TargetSha256, rule.Sha256, StringComparison.OrdinalIgnoreCase)) &&
             string.Equals(finding.Sha256, rule.Sha256, StringComparison.OrdinalIgnoreCase))

@@ -200,6 +200,18 @@ public sealed partial class SteamSecurityScanner
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
                 { ConfigurationScanIncomplete(report, keyPath); }
             }
+        foreach (RegistryView view in new[] { RegistryView.Registry64, RegistryView.Registry32 })
+        {
+            token.ThrowIfCancellationRequested();
+            try
+            {
+                using RegistryKey baseKey = RegistryKey.OpenBaseKey(RegistryHive.LocalMachine, view);
+                using RegistryKey? key = baseKey.OpenSubKey(SteamConfigurationRepair.IfeoKeyPath);
+                ScanSteamIfeoKey(key, "HKLM", view, SteamConfigurationRepair.IfeoKeyPath, report);
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            { ConfigurationScanIncomplete(report, SteamConfigurationRepair.IfeoKeyPath); }
+        }
         HashSet<string> visited = new(StringComparer.OrdinalIgnoreCase);
         foreach (string root in new[]
         {
@@ -215,6 +227,52 @@ public sealed partial class SteamSecurityScanner
                     await ScanSteamConfigurationFileAsync(path, SteamConfigurationRepair.Shortcut, report, token, layout);
             if (notes.Count > 0) ConfigurationScanIncomplete(report, root);
         }
+    }
+
+    /// <summary>检查单个 IFEO steam.exe 注册表键是否存在非空 Debugger 映像劫持值，并提取其指向的本地文件进入候选扫描范围。</summary>
+    internal static void ScanSteamIfeoKey(RegistryKey? key, string hiveName, RegistryView view, string keyPath, ScanReport report)
+    {
+        if (key is null) return;
+        if (key.GetValue(SteamConfigurationRepair.IfeoValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string value ||
+            !SteamConfigurationRepair.IsValidIfeoDebuggerValue(value)) return;
+        RegistryValueKind kind = key.GetValueKind(SteamConfigurationRepair.IfeoValueName);
+        if (kind is not (RegistryValueKind.String or RegistryValueKind.ExpandString)) return;
+
+        foreach (string candidate in CommandTargets.Extract(value)
+            .Concat(CommandTargets.Extract(Environment.ExpandEnvironmentVariables(value)))
+            .Distinct(StringComparer.OrdinalIgnoreCase))
+        {
+            if (!ContentDiscovery.IsLocalSafePath(candidate) || !File.Exists(candidate)) continue;
+            string full = Path.GetFullPath(candidate);
+            if (!report.CandidateRoots.Contains(full, StringComparer.OrdinalIgnoreCase))
+                report.CandidateRoots.Add(full);
+        }
+
+        string target = $"{hiveName}\\{keyPath}\\{SteamConfigurationRepair.IfeoValueName}";
+        report.Findings.Add(new()
+        {
+            RuleId = "STEAM-IFEO-DEBUGGER-HIJACK",
+            Category = FindingCategory.Steam,
+            Severity = FindingSeverity.Critical,
+            Score = 95,
+            TitleText = MessageText.Create("SteamConfig.IfeoTitle"),
+            DescriptionText = MessageText.Create("SteamConfig.IfeoDescription"),
+            HandlingDetailsText = MessageText.Create("SteamConfig.IfeoHandling"),
+            EvidenceText = MessageText.Create("SteamConfig.IfeoEvidence", target, ScriptSignals.Redact(value)),
+            Target = target,
+            ConfigurationKind = SteamConfigurationRepair.Ifeo,
+            ConfigurationSnapshot = JsonSerializer.Serialize(new SteamConfigurationSnapshot(
+                SteamConfigurationRepair.Ifeo,
+                OriginalValue: value,
+                RegistryValueKind: (int)kind)),
+            RegistryHive = hiveName,
+            RegistryView = view.ToString(),
+            RegistryKey = keyPath,
+            RegistryValueName = SteamConfigurationRepair.IfeoValueName,
+            IsKnownMalware = false,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.RepairSteamConfiguration]
+        });
     }
 
     private static void ConfigurationScanIncomplete(ScanReport report, string path)

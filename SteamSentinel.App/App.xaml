@@ -780,6 +780,9 @@
                 <DataTrigger Binding="{Binding Handling.Disposition}" Value="Informational">
                     <Setter Property="Foreground" Value="#64748B" />
                 </DataTrigger>
+                <DataTrigger Binding="{Binding IsCoveredByActionableTarget}" Value="True">
+                    <Setter Property="Foreground" Value="#475569" />
+                </DataTrigger>
             </Style.Triggers>
         </Style>
         <Style x:Key="GridReadOnlyCheckBox" TargetType="CheckBox">

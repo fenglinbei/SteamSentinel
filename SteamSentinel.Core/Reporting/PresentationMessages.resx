@@ -540,7 +540,7 @@ Recognized credential fields have been filtered, but records may still contain u
     <comment>Display-only key. Initial migration: SteamSentinel.Core/Reporting/FindingHandlingPresentation.cs:34. Keep this key stable.</comment>
   </data>
   <data name="FindingHandling.Get.15" xml:space="preserve">
-    <value>Not confirmed as malware; common in normal apps or mods and usually needs no action.</value>
+    <value>Not confirmed as malware; may also appear in normal apps or Workshop mods. Verify the source and ignore if expected.</value>
     <comment>Display-only key. Initial migration: SteamSentinel.Core/Reporting/FindingHandlingPresentation.cs:35. Keep this key stable.</comment>
   </data>
   <data name="FindingHandling.SteamPackageRestore.Reason" xml:space="preserve">
@@ -12114,4 +12114,45 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="Backend.Core.ContentScanner.ProgressStage" xml:space="preserve"><value>Content scan</value></data>
   <data name="Backend.Core.ContentScanner.ProgressDetail" xml:space="preserve"><value>Checked {0:N0} files</value></data>
   <data name="Ui.xaml.UpdateProgress.WithTotal" xml:space="preserve"><value>Scan progress {0}% · {1}</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261201.label" xml:space="preserve"><value>DeskMateHost fake red-alert resident host (2026-12-01 sample)</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261201.evidence" xml:space="preserve"><value>Exact match to the reviewed DeskMateResident.exe host, which XOR-decrypts an embedded core payload and invokes SteamAlertCore.Core.Run.</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261201.label" xml:space="preserve"><value>SteamAlert fake red-alert core payload (2026-12-01 sample)</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261201.evidence" xml:space="preserve"><value>Exact SHA-256 match to SteamAlertCore.dll (v1.9.66) statically XOR-decrypted from DeskMateResident.exe, containing fake support pages, Steam debugging persistence, and IFEO hijacking payloads.</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261201.label" xml:space="preserve"><value>DeskMateHost PowerShell watchdog script (2026-12-01 sample)</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261201.evidence" xml:space="preserve"><value>Exact match to the reviewed DeskMateHost watchdog script (UTF-8 BOM) that holds a mutex and periodically relaunches DeskMateResident.exe.</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.label" xml:space="preserve"><value>DeskMateHost PowerShell watchdog script (no-BOM variant)</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.evidence" xml:space="preserve"><value>Exact match to the no-BOM variant of the reviewed DeskMateHost watchdog script; byte-identical to the on-disk script after adding a UTF-8 BOM.</value></data>
+  <data name="Rule.STEAMALERT-STEAMWRAP-20261201.label" xml:space="preserve"><value>SteamAlert steam.exe replacement wrapper (steamwrap.exe)</value></data>
+  <data name="Rule.STEAMALERT-STEAMWRAP-20261201.evidence" xml:space="preserve"><value>Exact match to the embedded steamwrap.exe helper used to back up and replace steam.exe so Steam launches with remote debugging enabled.</value></data>
+  <data name="Rule.STEAMALERT-LNKSETUP-20261201.label" xml:space="preserve"><value>SteamAlert shortcut tampering helper (LnkSetup.exe)</value></data>
+  <data name="Rule.STEAMALERT-LNKSETUP-20261201.evidence" xml:space="preserve"><value>Exact match to the embedded LnkSetup.exe helper used to modify desktop and Start Menu Steam shortcuts with debugging flags.</value></data>
+  <data name="Rule.STEAMALERT-IFEO-SETUP-20261201.label" xml:space="preserve"><value>SteamAlert IFEO hijack installer (SA_Setup.exe)</value></data>
+  <data name="Rule.STEAMALERT-IFEO-SETUP-20261201.evidence" xml:space="preserve"><value>Exact match to the embedded SA_Setup.exe installer that drops SteamIfeoLoader.exe and writes an Image File Execution Options Debugger hijack for steam.exe.</value></data>
+  <data name="Rule.STEAMALERT-IFEO-LOADER-20261201.label" xml:space="preserve"><value>SteamAlert IFEO Debugger hijack loader (SteamIfeoLoader.exe)</value></data>
+  <data name="Rule.STEAMALERT-IFEO-LOADER-20261201.evidence" xml:space="preserve"><value>Exact match to SteamIfeoLoader.exe, invoked via Image File Execution Options Debugger to hijack steam.exe launches and force remote debugging flags.</value></data>
+  <data name="SteamConfig.IfeoTitle" xml:space="preserve"><value>Steam executable is hijacked via IFEO Debugger</value></data>
+  <data name="SteamConfig.IfeoDescription" xml:space="preserve"><value>An Image File Execution Options (IFEO) Debugger entry intercepts steam.exe on launch and redirects execution to another program.</value></data>
+  <data name="SteamConfig.IfeoHandling" xml:space="preserve"><value>Removes only the steam.exe IFEO Debugger hijack value after recording its exact original value for rollback.</value></data>
+  <data name="SteamConfig.IfeoEvidence" xml:space="preserve"><value>Registry value {0} is set to: {1}</value></data>
+  <data name="FindingHandling.CoveredArchive.Label" xml:space="preserve"><value>Cleaned with archive</value></data>
+  <data name="FindingHandling.CoveredArchive.Reason" xml:space="preserve"><value>Inside the same archive; selecting the actionable item quarantines the whole archive together.</value></data>
+  <data name="FindingHandling.CoveredFile.Label" xml:space="preserve"><value>Cleaned with target file</value></data>
+  <data name="FindingHandling.CoveredFile.Reason" xml:space="preserve"><value>Points to the same file as an actionable item; quarantining that file removes this together.</value></data>
+  <data name="FindingHandling.CoveredRepair.Label" xml:space="preserve"><value>Repaired with target file</value></data>
+  <data name="FindingHandling.CoveredRepair.Reason" xml:space="preserve"><value>A repair or official restore item is already listed for this file; selecting it resolves this together.</value></data>
+  <data name="FindingHandling.Covered.Next" xml:space="preserve"><value>Select the actionable item for this target and click Preview &amp; Fix.</value></data>
+  <data name="FindingHandling.ArchiveThreat.Label" xml:space="preserve"><value>Manual cleanup needed</value></data>
+  <data name="FindingHandling.ArchiveThreat.Reason" xml:space="preserve"><value>Confirmed malicious payload inside archive; single archive entries cannot be removed separately. Delete the whole archive and do not extract or run it.</value></data>
+  <data name="FindingHandling.ArchiveThreat.Next" xml:space="preserve"><value>Delete the outer archive manually; do not extract or run its contents.</value></data>
+  <data name="FindingHandling.DocReference.Reason" xml:space="preserve"><value>Log or note text mentions risk indicators; plain text cannot run by itself and needs no separate action.</value></data>
+  <data name="FindingHandling.SuspiciousStrings.Reason" xml:space="preserve"><value>File text contains fake-alert family or known malicious domain indicators; text matches are not deleted automatically. Delete manually unless kept intentionally.</value></data>
+  <data name="FindingHandling.ManagedBehavior.Host" xml:space="preserve"><value>Contains code patterns resembling Steam debug injection and script evaluation, without an exact malware hash match; not quarantined automatically. Do not run if untrusted and delete manually.</value></data>
+  <data name="FindingHandling.ManagedBehavior.Core" xml:space="preserve"><value>Contains code patterns resembling Steam debug tampering and page control, without an exact malware hash match; not quarantined automatically. Delete manually if untrusted.</value></data>
+  <data name="FindingHandling.ManagedBehavior.Downloader" xml:space="preserve"><value>Module contains background download-and-launch code patterns without an exact malware hash match; not quarantined automatically to avoid breaking normal mods. Verify the mod source.</value></data>
+  <data name="FindingHandling.UpdateHandoffCandidate.Reason" xml:space="preserve"><value>Temporary batch script resembles a fake-alert update handoff script, but its target executable is not confirmed malware; verify the target path.</value></data>
+  <data name="FindingHandling.DirectoryStructure.Reason" xml:space="preserve"><value>Folder layout strongly matches a stealer drop directory; whole folders are not wiped automatically. Quarantine any listed host executable first, then delete leftover files manually.</value></data>
+  <data name="FindingHandling.ClientIntegrity.Reason" xml:space="preserve"><value>Unexpected client file changes or modules were detected without a safe automatic restore path; use Repair Steam or verify application file integrity.</value></data>
+  <data name="FindingHandling.PersistenceOrProcess.Reason" xml:space="preserve"><value>Suspicious process or startup linkage was found, but complex command arguments or shared names prevent automatic removal; verify the target path in details and clean up manually.</value></data>
+  <data name="FindingHandling.RelatedObservation.Reason" xml:space="preserve"><value>Read-only association clue observed from host or module relations and not confirmed as malware; click Inspect further to check the target file.</value></data>
+  <data name="FindingHandling.HighRiskReview.Reason" xml:space="preserve"><value>High-risk anomaly detected without enough proof for automatic quarantine; if you do not trust this file, do not run it and delete it manually.</value></data>
 </root>

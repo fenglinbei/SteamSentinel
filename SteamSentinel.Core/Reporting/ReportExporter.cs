@@ -188,7 +188,10 @@ public static class ReportExporter
         text.AppendLine();
         text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.55"));
         text.AppendLine();
-        foreach (Finding finding in report.Findings.Where(f => f.Category != FindingCategory.Coverage).OrderByDescending(f => f.Severity).ThenByDescending(f => f.Score))
+        Finding[] nonCoverageFindings = report.Findings.Where(f => f.Category != FindingCategory.Coverage).ToArray();
+        FindingTargetCoverageIndex targetCoverage = FindingHandlingPresentation.BuildTargetCoverageIndex(
+            nonCoverageFindings.Select(f => (f, FindingHandlingPresentation.Get(f))));
+        foreach (Finding finding in nonCoverageFindings.OrderByDescending(f => f.Severity).ThenByDescending(f => f.Score))
         {
             text.AppendLine($"### {SeverityLabel(finding.Severity)} · {Escape(finding.TitleText.Display)}");
             text.AppendLine();
@@ -201,10 +204,12 @@ public static class ReportExporter
             text.AppendLine(DisplayText.Format("Report.ExportMarkdownAsync.62", (Escape(finding.ContentPath ?? finding.Target))));
             text.AppendLine(DisplayText.Format("Report.ExportMarkdownAsync.63", (Escape(finding.TargetSha256 ?? DisplayText.Get("Report.ExportMarkdownAsync.64")))));
             text.AppendLine(DisplayText.Format("Report.ExportMarkdownAsync.65", (Escape(finding.EvidenceDisplay))));
-            text.AppendLine(DisplayText.Format("Report.ExportMarkdownAsync.66", ((FindingHandlingPresentation.Get(finding).CanSelect ? DisplayText.Get("Report.ExportMarkdownAsync.67") : DisplayText.Get("Report.ExportMarkdownAsync.68")))));
             FindingHandlingInfo handling = FindingHandlingPresentation.Get(finding);
-            text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.69") + handling.Label + DisplayText.Get("Common.Semicolon") + Escape(handling.Reason));
-            text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.70") + Escape(handling.NextStep));
+            text.AppendLine(DisplayText.Format("Report.ExportMarkdownAsync.66", ((handling.CanSelect ? DisplayText.Get("Report.ExportMarkdownAsync.67") : DisplayText.Get("Report.ExportMarkdownAsync.68")))));
+            (string handlingLabel, string handlingReason, string handlingNextStep) = FindingHandlingPresentation.FormatCovered(
+                handling, targetCoverage.Resolve(finding, handling));
+            text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.69") + handlingLabel + DisplayText.Get("Common.Semicolon") + Escape(handlingReason));
+            text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.70") + Escape(handlingNextStep));
             if (!handling.CanSelect) text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.71"));
             if (finding.DiagnosticObservationIds.Count > 0) text.AppendLine(DisplayText.Get("Report.ExportMarkdownAsync.72") + Escape(string.Join(", ", finding.DiagnosticObservationIds)));
             if (RelatedComponentReportPresentation.IsRelatedFinding(finding))

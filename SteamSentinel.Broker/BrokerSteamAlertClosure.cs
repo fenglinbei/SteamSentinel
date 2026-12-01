@@ -63,7 +63,8 @@ internal sealed partial class BrokerEngine
             scopeSeeds[path] = current.Hash;
         }
         SteamAlertClosureScope scope = BuildSteamAlertClosureScope(scopeSeeds, _steamLayout, resident,
-            SteamAlertInstallation.UpdaterDirectory, directory => EnumerateClosureFiles(directory, "*.ps1", MaximumClosureScripts));
+            SteamAlertInstallation.UpdaterDirectory, directory => EnumerateClosureFiles(directory, "*.ps1", MaximumClosureScripts),
+            SteamAlertInstallation.DeskMateDirectory);
         foreach (string path in scope.CandidateFiles)
         {
             if (reads.ContainsKey(path)) continue;
@@ -191,18 +192,19 @@ internal sealed partial class BrokerEngine
     }
 
     internal static SteamAlertClosureScope BuildSteamAlertClosureScope(IReadOnlyDictionary<string, string> seeds,
-        SteamLayout layout, string resident, string updater, Func<string, IReadOnlyList<string>> enumerateScripts)
+        SteamLayout layout, string resident, string updater, Func<string, IReadOnlyList<string>> enumerateScripts,
+        string? deskMate = null)
     {
         bool installed = seeds.Any(pair => SteamAlertWatchdog.RoleForHash(pair.Value) is { } role &&
-            ContentDiscovery.IsLocalSafePath(pair.Key) && SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater));
+            ContentDiscovery.IsLocalSafePath(pair.Key) && SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater, deskMate));
         HashSet<string> candidates = seeds.Keys.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (installed)
         {
             foreach (string role in new[] { SteamAlertInstallation.ResidentRule, SteamAlertWatchdog.WatchdogRole,
                 SteamAlertWatchdog.UpdaterRole, SteamAlertWatchdog.LauncherRole })
-                candidates.UnionWith(SteamAlertInstallation.ProbePaths(role, layout, resident, updater));
+                candidates.UnionWith(SteamAlertInstallation.ProbePaths(role, layout, resident, updater, deskMate));
             int count = 0;
-            foreach (string directory in SteamAlertInstallation.UpdaterDirectories(resident, updater))
+            foreach (string directory in SteamAlertInstallation.UpdaterDirectories(resident, updater, deskMate))
             {
                 IReadOnlyList<string> scripts = enumerateScripts(directory);
                 count += scripts.Count;
@@ -216,7 +218,7 @@ internal sealed partial class BrokerEngine
             }
         }
         if (candidates.Count > MaximumClosureFiles) throw WatchdogClosureFailure();
-        return new(installed, resident, updater, candidates.ToArray());
+        return new(installed, resident, updater, candidates.ToArray(), deskMate);
     }
 
     internal static void AddSteamAlertClosureIdentity(IDictionary<string, string> identities, string path, string? hash)
@@ -232,7 +234,7 @@ internal sealed partial class BrokerEngine
         SteamAlertClosureScope scope, SteamLayout layout) =>
         new[] { descriptor.TargetExe, descriptor.StagedExe, descriptor.BackupExe }.Any(path =>
             identities.Any(pair => SteamAlertWatchdog.RoleForHash(pair.Value) == SteamAlertWatchdog.PayloadRole && PathsEquivalent(pair.Key, path)) ||
-            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory));
+            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory, scope.DeskMateDirectory));
 
     private static IReadOnlyList<string> EnumerateClosureFiles(string directory, string pattern, int maximum)
     {
@@ -434,5 +436,5 @@ internal sealed partial class BrokerEngine
 }
 
 internal sealed record SteamAlertClosureScope(bool Installed, string ResidentDirectory, string UpdaterDirectory,
-    IReadOnlyList<string> CandidateFiles);
+    IReadOnlyList<string> CandidateFiles, string? DeskMateDirectory = null);
 internal sealed record SteamAlertClosureRunEntry(string Hive, string View, string Key, string Name, string Command);

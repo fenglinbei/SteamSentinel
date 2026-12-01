@@ -42,19 +42,21 @@ public static class SteamAlertEmbeddedEvidence
             if (metadata.ManifestResources.Count is 0 or > 128 || metadata.MethodDefinitions.Count > 8192) return null;
             EntityHandle entry = MetadataTokens.EntityHandle(cor.EntryPointTokenOrRelativeVirtualAddress);
             if (entry.Kind != HandleKind.MethodDefinition) return null;
-            MethodDefinition method = metadata.GetMethodDefinition((MethodDefinitionHandle)entry);
-            if (!method.Attributes.HasFlag(MethodAttributes.Static) || method.RelativeVirtualAddress == 0 ||
+            MethodDefinitionHandle entryHandle = (MethodDefinitionHandle)entry;
+            MethodDefinition method = metadata.GetMethodDefinition(entryHandle);
+            TypeDefinitionHandle declaringType = method.GetDeclaringType();
+            if (declaringType.IsNil || !method.Attributes.HasFlag(MethodAttributes.Static) || method.RelativeVirtualAddress == 0 ||
                 (method.ImplAttributes & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL) return null;
             MethodBodyBlock body = pe.GetMethodBody(method.RelativeVirtualAddress);
             if (body.GetILReader().Length > 64 * 1024 || body.ExceptionRegions.Length > 32) return null;
-            return new Analysis(pe, metadata, body, rules ?? RuleLoader.LoadEmbedded(), token).Run(cor.EntryPointTokenOrRelativeVirtualAddress);
+            return new Analysis(pe, metadata, declaringType, entryHandle, body, rules ?? RuleLoader.LoadEmbedded(), token).Run(cor.EntryPointTokenOrRelativeVirtualAddress);
         }
         catch (Exception error) when (error is BadImageFormatException or ArgumentException or InvalidOperationException or OverflowException or IndexOutOfRangeException)
         { return null; }
         finally { stream.Position = position; }
     }
 
-    private enum ValueKind { Unknown, Null, Integer, Text, HostTypeHandle, HostType, OwnAssembly, Resource, Memory, Bytes, LoadedAssembly, CoreType, RunMethod, Arguments }
+    private enum ValueKind { Unknown, Null, Integer, Text, TempPath, HostTypeHandle, HostType, OwnAssembly, Resource, Memory, RawBytes, Bytes, LoadedAssembly, CoreType, RunMethod, Arguments }
     private readonly record struct Value(ValueKind Kind = ValueKind.Unknown, string? Text = null, int Number = 0)
     {
         internal bool Tracked => (int)Kind >= (int)ValueKind.HostTypeHandle;
@@ -67,10 +69,11 @@ public static class SteamAlertEmbeddedEvidence
         internal readonly Dictionary<int, Value> Locals = [];
         internal readonly Dictionary<int, string?> Memories = [];
         internal readonly Dictionary<int, Value[]> Arrays = [];
+        internal readonly Dictionary<int, string> WrittenTempFiles = [];
         internal readonly HashSet<int> DisposedResources = [];
         internal readonly HashSet<int> ConsumedResources = [];
         internal readonly List<int> FinallyReturns = [];
-        internal bool HasTracked => Stack.Any(v => v.Tracked) || Locals.Values.Any(v => v.Tracked);
+        internal bool HasTracked => Stack.Any(v => v.Tracked) || Locals.Values.Any(v => v.Tracked) || WrittenTempFiles.Count > 0;
         internal State Clone()
         {
             State result = new() { Offset = Offset, NextId = NextId };
@@ -78,6 +81,7 @@ public static class SteamAlertEmbeddedEvidence
             foreach (var pair in Locals) result.Locals.Add(pair.Key, pair.Value);
             foreach (var pair in Memories) result.Memories.Add(pair.Key, pair.Value);
             foreach (var pair in Arrays) result.Arrays.Add(pair.Key, (Value[])pair.Value.Clone());
+            foreach (var pair in WrittenTempFiles) result.WrittenTempFiles.Add(pair.Key, pair.Value);
             result.DisposedResources.UnionWith(DisposedResources);
             result.ConsumedResources.UnionWith(ConsumedResources);
             result.FinallyReturns.AddRange(FinallyReturns);
@@ -91,16 +95,23 @@ public static class SteamAlertEmbeddedEvidence
     }
     private readonly record struct Instruction(int Offset, int Next, OpCode Op, int Operand);
 
-    private sealed class Analysis(PEReader pe, MetadataReader metadata, MethodBodyBlock body, RuleSet rules, CancellationToken token)
+    private sealed class Analysis(PEReader pe, MetadataReader metadata, TypeDefinitionHandle declaringType, MethodDefinitionHandle entryHandle,
+        MethodBodyBlock body, RuleSet rules, CancellationToken token)
     {
+        private const int MaximumStaticKeyBytes = 256;
+        private const int MaximumStaticConstructorIlBytes = 1024;
+        private const int MaximumKeyAuditIlBytes = 512 * 1024;
         private readonly Dictionary<int, Instruction> _instructions = [];
-        private readonly Dictionary<string, string?> _resources = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, ImmutableArray<byte>?> _rawResources = new(StringComparer.Ordinal);
+        private readonly Dictionary<string, string?> _verifiedPayloads = new(StringComparer.Ordinal);
+        private readonly Dictionary<FieldDefinitionHandle, byte[]> _staticKeys = [];
         private int _resourceBytes;
         private readonly Types _types = new(metadata);
 
         internal SteamAlertEmbeddedProof? Run(int entryToken)
         {
             Decode();
+            LoadStaticByteArrayKeys();
             Queue<State> pending = new(); pending.Enqueue(new());
             int steps = 0, forks = 0;
             while (pending.TryDequeue(out State? state))
@@ -120,8 +131,27 @@ public static class SteamAlertEmbeddedEvidence
                     { state.Stack.Add(new(ValueKind.Integer, Number: instruction.Operand)); continue; }
                     int? local = code switch { >= 0x06 and <= 0x09 => code - 0x06, 0x11 or unchecked((short)0xfe0c) => instruction.Operand, _ => null };
                     if (local is int load) { state.Stack.Add(state.Locals.GetValueOrDefault(load)); continue; }
+                    // 对非追踪值类型（如 Guid 局部变量调用 ToString）允许取地址；严禁对任何受追踪载荷槽位取地址。
+                    if (code == OpCodes.Ldloca_S.Value || code == OpCodes.Ldloca.Value)
+                    {
+                        int slot = instruction.Operand;
+                        if (state.Locals.GetValueOrDefault(slot).Tracked) break;
+                        state.Locals[slot] = default;
+                        state.Stack.Add(default);
+                        continue;
+                    }
                     local = code switch { >= 0x0a and <= 0x0d => code - 0x0a, 0x13 or unchecked((short)0xfe0e) => instruction.Operand, _ => null };
-                    if (local is int store) { state.Locals[store] = state.Pop(); continue; }
+                    if (local is int store)
+                    {
+                        Value stored = state.Pop();
+                        state.Locals[store] = stored;
+                        if (stored is { Kind: ValueKind.Integer, Number: 0 } && _staticKeys.Count > 0 &&
+                            TryMatchInPlaceXorLoop(state, store, out int bufSlot, out FieldDefinitionHandle keyField, out int afterLoop, out int? tempSlot))
+                        {
+                            if (!ApplyInPlaceXorLoop(state, bufSlot, store, keyField, afterLoop, tempSlot)) break;
+                        }
+                        continue;
+                    }
                     if (code == OpCodes.Dup.Value) { Value value = state.Pop(); state.Stack.Add(value); state.Stack.Add(value); continue; }
                     if (code == OpCodes.Pop.Value) { state.Pop(); continue; }
                     if (code == OpCodes.Ldtoken.Value)
@@ -181,11 +211,11 @@ public static class SteamAlertEmbeddedEvidence
                     if (code == OpCodes.Call.Value || code == OpCodes.Callvirt.Value || code == OpCodes.Newobj.Value)
                     {
                         if (!Call(state, instruction, out string? invoked)) break;
-                        if (invoked is not null) return new(RuleId, invoked, _resources[invoked]!, entryToken);
+                        if (invoked is not null && _verifiedPayloads.TryGetValue(invoked, out string? verifiedHash) && verifiedHash is not null)
+                            return new(RuleId, invoked, verifiedHash, entryToken);
                         continue;
                     }
-                    // Unknown mutations cannot preserve a payload proof. Before a proof begins, ordinary
-                    // fixed-stack bootstrap instructions are harmless; no unknown value gains provenance.
+                    // 未知修改无法保持载荷证明；仅在尚未产生任何受追踪载荷前允许普通固定栈初始化指令。
                     if (state.HasTracked || instruction.Op.FlowControl is FlowControl.Branch or FlowControl.Cond_Branch ||
                         !FixedStack(state, instruction.Op)) break;
                 }
@@ -200,6 +230,7 @@ public static class SteamAlertEmbeddedEvidence
             if (handle.Kind == HandleKind.MethodSpecification) return false;
             MethodSignature<string> signature;
             string owner = "", name = "";
+            bool sameDeclaringStaticHelper = false;
             if (handle.Kind == HandleKind.MemberReference)
             {
                 MemberReference member = metadata.GetMemberReference((MemberReferenceHandle)handle);
@@ -207,7 +238,13 @@ public static class SteamAlertEmbeddedEvidence
                 owner = _types.Name(member.Parent); name = metadata.GetString(member.Name);
             }
             else if (handle.Kind == HandleKind.MethodDefinition)
-                signature = metadata.GetMethodDefinition((MethodDefinitionHandle)handle).DecodeSignature(_types, (object?)null);
+            {
+                MethodDefinition targetMethod = metadata.GetMethodDefinition((MethodDefinitionHandle)handle);
+                signature = targetMethod.DecodeSignature(_types, (object?)null);
+                sameDeclaringStaticHelper = targetMethod.GetDeclaringType() == declaringType &&
+                    targetMethod.Attributes.HasFlag(MethodAttributes.Static) &&
+                    !signature.Header.IsInstance && !signature.Header.IsGeneric;
+            }
             else return false;
             if (signature.ParameterTypes.Length > 32 || signature.Header.IsGeneric || signature.Header.CallingConvention == SignatureCallingConvention.VarArgs) return false;
             Value[] args = new Value[signature.ParameterTypes.Length];
@@ -222,7 +259,7 @@ public static class SteamAlertEmbeddedEvidence
             else if (Api("System.Type", "GetTypeFromHandle", false, "System.Type", "System.RuntimeTypeHandle") && args[0].Kind == ValueKind.HostTypeHandle) value = new(ValueKind.HostType);
             else if (Api("System.Type", "get_Assembly", true, "System.Reflection.Assembly") && receiver.Kind == ValueKind.HostType) value = new(ValueKind.OwnAssembly);
             else if (Api("System.Reflection.Assembly", "GetManifestResourceStream", true, "System.IO.Stream", "System.String") &&
-                receiver.Kind == ValueKind.OwnAssembly && args[0] is { Kind: ValueKind.Text, Text: { } resource } && Resource(resource) is not null)
+                receiver.Kind == ValueKind.OwnAssembly && args[0] is { Kind: ValueKind.Text, Text: { } resource } && ReadRawResource(resource) is not null)
             { value = new(ValueKind.Resource, resource, ++state.NextId); }
             else if (constructor && Api("System.IO.MemoryStream", ".ctor", true, "System.Void"))
             { int id = ++state.NextId; state.Memories.Add(id, null); value = new(ValueKind.Memory, Number: id); }
@@ -230,10 +267,43 @@ public static class SteamAlertEmbeddedEvidence
                 args[0].Kind == ValueKind.Memory && !state.DisposedResources.Contains(receiver.Number) &&
                 !state.ConsumedResources.Contains(receiver.Number) && state.Memories[args[0].Number] is null)
             { state.Memories[args[0].Number] = copied; state.ConsumedResources.Add(receiver.Number); }
-            else if (Api("System.IO.MemoryStream", "ToArray", true, "System.Byte[]") && receiver.Kind == ValueKind.Memory && state.Memories[receiver.Number] is { } bytes)
-                value = new(ValueKind.Bytes, bytes);
+            else if (Api("System.IO.MemoryStream", "ToArray", true, "System.Byte[]") && receiver.Kind == ValueKind.Memory && state.Memories[receiver.Number] is { } bytesName)
+                value = _verifiedPayloads.TryGetValue(bytesName, out string? verified) && verified is not null
+                    ? new(ValueKind.Bytes, bytesName)
+                    : new(ValueKind.RawBytes, bytesName);
             else if (Api("System.Reflection.Assembly", "Load", false, "System.Reflection.Assembly", "System.Byte[]") && args[0].Kind == ValueKind.Bytes)
                 value = new(ValueKind.LoadedAssembly, args[0].Text);
+            else if (Api("System.Reflection.Assembly", "LoadFrom", false, "System.Reflection.Assembly", "System.String") &&
+                args[0].Kind == ValueKind.TempPath && state.WrittenTempFiles.TryGetValue(args[0].Number, out string? writtenResource))
+                value = new(ValueKind.LoadedAssembly, writtenResource);
+            else if (Api("System.IO.File", "WriteAllBytes", false, "System.Void", "System.String", "System.Byte[]"))
+            {
+                if (args[0].Kind == ValueKind.TempPath && args[1] is { Kind: ValueKind.Bytes, Text: { } payloadResource })
+                    state.WrittenTempFiles[args[0].Number] = payloadResource;
+                else
+                {
+                    if (args[0].Kind == ValueKind.TempPath) state.WrittenTempFiles.Remove(args[0].Number);
+                    recognized = false;
+                }
+            }
+            else if (Api("System.IO.File", "Delete", false, "System.Void", "System.String") && !args[0].Tracked)
+            {
+                if (args[0].Kind == ValueKind.TempPath) state.WrittenTempFiles.Remove(args[0].Number);
+            }
+            else if (Api("System.IO.File", "SetAttributes", false, "System.Void", "System.String", "System.IO.FileAttributes") &&
+                !args[0].Tracked && !args[1].Tracked)
+            { }
+            else if (Api("System.IO.Path", "GetTempPath", false, "System.String") ||
+                Api("System.IO.Directory", "Exists", false, "System.Boolean", "System.String") && !args[0].Tracked ||
+                Api("System.Guid", "NewGuid", false, "System.Guid") ||
+                Api("System.Guid", "ToString", true, "System.String", "System.String") && !receiver.Tracked && !args[0].Tracked ||
+                Api("System.String", "Substring", true, "System.String", "System.Int32", "System.Int32") && !receiver.Tracked && !args[0].Tracked && !args[1].Tracked ||
+                owner == "System.String" && name == "Concat" && !signature.Header.IsInstance && signature.ReturnType == "System.String" &&
+                    signature.ParameterTypes.Length is >= 2 and <= 4 && signature.ParameterTypes.All(p => p == "System.String") && args.All(a => !a.Tracked))
+            { }
+            else if (owner == "System.IO.Path" && name == "Combine" && !signature.Header.IsInstance && signature.ReturnType == "System.String" &&
+                signature.ParameterTypes.Length is >= 2 and <= 4 && signature.ParameterTypes.All(p => p == "System.String") && args.All(a => !a.Tracked))
+            { value = new(ValueKind.TempPath, Number: ++state.NextId); }
             else if (Api("System.Reflection.Assembly", "GetType", true, "System.Type", "System.String") && receiver.Kind == ValueKind.LoadedAssembly &&
                 args[0] is { Kind: ValueKind.Text, Text: "SteamAlertCore.Core" }) value = new(ValueKind.CoreType, receiver.Text);
             else if (Api("System.Type", "GetMethod", true, "System.Reflection.MethodInfo", "System.String") && receiver.Kind == ValueKind.CoreType &&
@@ -251,17 +321,23 @@ public static class SteamAlertEmbeddedEvidence
                 if (receiver.Kind == ValueKind.Resource) state.DisposedResources.Add(receiver.Number);
                 else if (receiver.Kind != ValueKind.Memory) recognized = false;
             }
+            else if (sameDeclaringStaticHelper && args.All(v => !v.Tracked))
+            {
+                // 同类静态辅助方法（如 Home/Log/StartPayloadReaper）不得接收任何受追踪载荷；若接收临时文件路径则保守失效该路径的后续 LoadFrom 绑定。
+                foreach (Value arg in args)
+                    if (arg.Kind == ValueKind.TempPath) state.WrittenTempFiles.Remove(arg.Number);
+            }
             else recognized = false;
             if (!recognized && (state.HasTracked || receiver.Tracked || args.Any(v => v.Tracked))) return false;
             if (constructor || signature.ReturnType != "System.Void") state.Stack.Add(value);
             return true;
         }
 
-        private string? Resource(string name)
+        private ImmutableArray<byte>? ReadRawResource(string name)
         {
-            if (_resources.TryGetValue(name, out string? cached)) return cached;
-            _resources.Add(name, null);
-            if (_resources.Count > 8) return null;
+            if (_rawResources.TryGetValue(name, out ImmutableArray<byte>? cached)) return cached;
+            _rawResources.Add(name, null);
+            if (_rawResources.Count > 8) return null;
             ManifestResource[] matches = metadata.ManifestResources.Select(metadata.GetManifestResource)
                 .Where(resource => resource.Implementation.IsNil && metadata.StringComparer.Equals(resource.Name, name)).Take(2).ToArray();
             if (matches.Length != 1) return null;
@@ -275,10 +351,20 @@ public static class SteamAlertEmbeddedEvidence
             if (length < 128 || length > MaximumResourceBytes - _resourceBytes || length > available - offset - 4) return null;
             _resourceBytes += length;
             ImmutableArray<byte> data = block.GetContent((int)offset + 4, length);
-            string hash = Convert.ToHexString(SHA256.HashData(data.AsSpan()));
-            if (!rules.KnownHashes.Any(rule => rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" && rule.Malware &&
+            _rawResources[name] = data;
+            if (VerifyCoreBytes(data.AsSpan()) is { } verifiedHash)
+                _verifiedPayloads[name] = verifiedHash;
+            return data;
+        }
+
+        private string? VerifyCoreBytes(ReadOnlySpan<byte> data)
+        {
+            if (data.Length < 128 || data.Length > MaximumResourceBytes) return null;
+            string hash = Convert.ToHexString(SHA256.HashData(data));
+            if (!rules.KnownHashes.Any(rule =>
+                rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" or "STEAMALERT-CORE-20261201" && rule.Malware &&
                 rule.Sha256.Equals(hash, StringComparison.OrdinalIgnoreCase))) return null;
-            using PEReader core = new(data);
+            using PEReader core = new(ImmutableArray.Create(data));
             if (!core.HasMetadata || core.PEHeaders.CorHeader is not { MetadataDirectory.Size: > 0 and <= 2 * 1024 * 1024 }) return null;
             MetadataReader payload = core.GetMetadataReader(MetadataReaderOptions.None);
             if (payload.TypeDefinitions.Count > 4096 || payload.MethodDefinitions.Count > 8192) return null;
@@ -293,19 +379,286 @@ public static class SteamAlertEmbeddedEvidence
                     MethodDefinition method = payload.GetMethodDefinition(methodHandle);
                     if (!payload.StringComparer.Equals(method.Name, "Run") || !method.Attributes.HasFlag(MethodAttributes.Public)) continue;
                     MethodSignature<string> signature = method.DecodeSignature(types, (object?)null);
-                    // GetMethod(string) must resolve one unambiguous public static Run(string).
+                    // GetMethod(string) 必须解析到唯一公开静态的 Run(string)。
                     if (!method.Attributes.HasFlag(MethodAttributes.Static) || signature.Header.IsGeneric || signature.Header.IsInstance ||
                         signature.ReturnType != "System.Void" || !signature.ParameterTypes.SequenceEqual(["System.String"]) || method.RelativeVirtualAddress == 0) return null;
                     methods++;
                 }
             }
-            if (methods != 1) return null;
-            return _resources[name] = hash;
+            return methods == 1 ? hash : null;
+        }
+
+        /// <summary>从入口类型静态构造函数解析通过 FieldRVA 初始化的只读静态字节数组密钥。</summary>
+        private void LoadStaticByteArrayKeys()
+        {
+            TypeDefinition owner = metadata.GetTypeDefinition(declaringType);
+            MethodDefinitionHandle cctorHandle = default;
+            foreach (MethodDefinitionHandle mh in owner.GetMethods())
+            {
+                MethodDefinition m = metadata.GetMethodDefinition(mh);
+                if (m.Attributes.HasFlag(MethodAttributes.Static | MethodAttributes.SpecialName | MethodAttributes.RTSpecialName) &&
+                    metadata.StringComparer.Equals(m.Name, ".cctor") && m.RelativeVirtualAddress != 0 &&
+                    (m.ImplAttributes & MethodImplAttributes.CodeTypeMask) == MethodImplAttributes.IL)
+                {
+                    cctorHandle = mh;
+                    break;
+                }
+            }
+            if (cctorHandle.IsNil) return;
+            MethodDefinition cctor = metadata.GetMethodDefinition(cctorHandle);
+            MethodBodyBlock cctorBody = pe.GetMethodBody(cctor.RelativeVirtualAddress);
+            if (cctorBody.GetILReader().Length > MaximumStaticConstructorIlBytes) return;
+            List<Instruction> ops = DecodeMethod(cctorBody);
+            for (int i = 0; i + 5 < ops.Count && _staticKeys.Count < 8; i++)
+            {
+                if (!TryReadInt32Constant(ops[i], out int length) || length is < 1 or > MaximumStaticKeyBytes) continue;
+                if (ops[i + 1].Op.Value != OpCodes.Newarr.Value ||
+                    _types.Name(MetadataTokens.EntityHandle(ops[i + 1].Operand)) != "System.Byte") continue;
+                if (ops[i + 2].Op.Value != OpCodes.Dup.Value || ops[i + 3].Op.Value != OpCodes.Ldtoken.Value) continue;
+                EntityHandle dataFieldHandle = MetadataTokens.EntityHandle(ops[i + 3].Operand);
+                if (dataFieldHandle.Kind != HandleKind.FieldDefinition) continue;
+                if (ops[i + 4].Op.Value != OpCodes.Call.Value || !IsInitializeArrayCall(ops[i + 4].Operand)) continue;
+                if (ops[i + 5].Op.Value != OpCodes.Stsfld.Value) continue;
+                EntityHandle targetFieldHandle = MetadataTokens.EntityHandle(ops[i + 5].Operand);
+                if (targetFieldHandle.Kind != HandleKind.FieldDefinition) continue;
+                FieldDefinition targetField = metadata.GetFieldDefinition((FieldDefinitionHandle)targetFieldHandle);
+                if (!targetField.Attributes.HasFlag(FieldAttributes.Static)) continue;
+                FieldDefinition dataField = metadata.GetFieldDefinition((FieldDefinitionHandle)dataFieldHandle);
+                int rva = dataField.GetRelativeVirtualAddress();
+                if (rva <= 0) continue;
+                PEMemoryBlock section = pe.GetSectionData(rva);
+                if (section.Length < length) continue;
+                byte[] keyBytes = section.GetContent(0, length).ToArray();
+                if (!_staticKeys.TryAdd((FieldDefinitionHandle)targetFieldHandle, keyBytes))
+                    _staticKeys.Remove((FieldDefinitionHandle)targetFieldHandle);
+            }
+            if (_staticKeys.Count == 0) return;
+            // 审计同程序集内所有其他方法，确认静态密钥字段在 .cctor 之后从未被改写或暴露给其他方法。
+            int auditedBytes = 0;
+            foreach (MethodDefinitionHandle mh in metadata.MethodDefinitions)
+            {
+                if (mh == cctorHandle) continue;
+                MethodDefinition m = metadata.GetMethodDefinition(mh);
+                if (m.RelativeVirtualAddress == 0 || (m.ImplAttributes & MethodImplAttributes.CodeTypeMask) != MethodImplAttributes.IL) continue;
+                MethodBodyBlock mBody = pe.GetMethodBody(m.RelativeVirtualAddress);
+                int ilLength = mBody.GetILReader().Length;
+                if (ilLength > 64 * 1024 || auditedBytes + ilLength > MaximumKeyAuditIlBytes)
+                { _staticKeys.Clear(); return; }
+                auditedBytes += ilLength;
+                foreach (Instruction op in DecodeMethod(mBody))
+                {
+                    short c = op.Op.Value;
+                    if (c != OpCodes.Stsfld.Value && c != OpCodes.Ldsflda.Value && c != OpCodes.Ldsfld.Value) continue;
+                    EntityHandle fh = MetadataTokens.EntityHandle(op.Operand);
+                    if (fh.Kind != HandleKind.FieldDefinition) continue;
+                    FieldDefinitionHandle keyField = (FieldDefinitionHandle)fh;
+                    if (!_staticKeys.ContainsKey(keyField)) continue;
+                    if (c == OpCodes.Stsfld.Value || c == OpCodes.Ldsflda.Value || mh != entryHandle)
+                        _staticKeys.Remove(keyField);
+                }
+            }
+        }
+
+        private bool IsInitializeArrayCall(int operand)
+        {
+            EntityHandle handle = MetadataTokens.EntityHandle(operand);
+            if (handle.Kind != HandleKind.MemberReference) return false;
+            MemberReference member = metadata.GetMemberReference((MemberReferenceHandle)handle);
+            MethodSignature<string> sig = member.DecodeMethodSignature(_types, (object?)null);
+            return _types.Name(member.Parent) == "System.Runtime.CompilerServices.RuntimeHelpers" &&
+                metadata.StringComparer.Equals(member.Name, "InitializeArray") &&
+                !sig.Header.IsInstance && sig.ReturnType == "System.Void" &&
+                sig.ParameterTypes.SequenceEqual(["System.Array", "System.RuntimeFieldHandle"]);
+        }
+
+        private static bool TryReadInt32Constant(Instruction instruction, out int value)
+        {
+            short code = instruction.Op.Value;
+            if (code is >= 0x15 and <= 0x1e) { value = code - 0x16; return true; }
+            if (code == OpCodes.Ldc_I4.Value || code == OpCodes.Ldc_I4_S.Value) { value = instruction.Operand; return true; }
+            value = 0;
+            return false;
+        }
+
+        private static bool TryGetLoadLocal(Instruction instruction, out int slot)
+        {
+            short code = instruction.Op.Value;
+            int? local = code switch { >= 0x06 and <= 0x09 => code - 0x06, 0x11 or unchecked((short)0xfe0c) => instruction.Operand, _ => null };
+            if (local is int value) { slot = value; return true; }
+            slot = -1;
+            return false;
+        }
+
+        private static bool TryGetStoreLocal(Instruction instruction, out int slot)
+        {
+            short code = instruction.Op.Value;
+            int? local = code switch { >= 0x0a and <= 0x0d => code - 0x0a, 0x13 or unchecked((short)0xfe0e) => instruction.Operand, _ => null };
+            if (local is int value) { slot = value; return true; }
+            slot = -1;
+            return false;
+        }
+
+        private bool NextNonNop(int offset, out Instruction instruction)
+        {
+            int guard = 0;
+            while (guard++ < 16 && _instructions.TryGetValue(offset, out instruction))
+            {
+                if (instruction.Op.Value != OpCodes.Nop.Value) return true;
+                offset = instruction.Next;
+            }
+            instruction = default;
+            return false;
+        }
+
+        private bool SameExceptionRegionScope(int startOffset, int endOffset)
+        {
+            foreach (ExceptionRegion region in body.ExceptionRegions)
+                if (In(startOffset, region.TryOffset, region.TryLength) != In(endOffset, region.TryOffset, region.TryLength) ||
+                    In(startOffset, region.HandlerOffset, region.HandlerLength) != In(endOffset, region.HandlerOffset, region.HandlerLength))
+                    return false;
+            return true;
+        }
+
+        /// <summary>识别标准原位循环 XOR 基本块：for (int i = 0; i &lt; buf.Length; i++) buf[i] = (byte)(buf[i] ^ key[i % key.Length])。</summary>
+        private bool TryMatchInPlaceXorLoop(State state, int idxSlot, out int bufSlot, out FieldDefinitionHandle keyField,
+            out int afterLoop, out int? tempSlot)
+        {
+            bufSlot = -1; keyField = default; afterLoop = 0; tempSlot = null;
+            if (!NextNonNop(state.Offset, out Instruction entryJump)) return false;
+            if (entryJump.Op.Value != OpCodes.Br.Value && entryJump.Op.Value != OpCodes.Br_S.Value) return false;
+            int condOffset = entryJump.Next + entryJump.Operand;
+            if (!NextNonNop(entryJump.Next, out Instruction firstBody) || condOffset <= firstBody.Offset) return false;
+            int bodyStart = firstBody.Offset;
+            if (!SameExceptionRegionScope(entryJump.Offset, condOffset)) return false;
+
+            int cursor = bodyStart;
+            bool Read(out Instruction op)
+            {
+                if (!NextNonNop(cursor, out op)) return false;
+                cursor = op.Next;
+                return true;
+            }
+
+            // 解析循环体：buf[i] = (byte)(buf[i] ^ key[i % key.Length]); i++;
+            if (!Read(out Instruction op0) || !TryGetLoadLocal(op0, out bufSlot)) return false;
+            if (state.Locals.GetValueOrDefault(bufSlot).Kind != ValueKind.RawBytes) return false;
+            if (!Read(out Instruction op1) || !TryGetLoadLocal(op1, out int i1) || i1 != idxSlot) return false;
+            if (!Read(out Instruction op2) || !TryGetLoadLocal(op2, out int b2) || b2 != bufSlot) return false;
+            if (!Read(out Instruction op3) || !TryGetLoadLocal(op3, out int i2) || i2 != idxSlot) return false;
+            if (!Read(out Instruction op4) || op4.Op.Value != OpCodes.Ldelem_U1.Value) return false;
+            if (!Read(out Instruction op5) || op5.Op.Value != OpCodes.Ldsfld.Value) return false;
+            EntityHandle kfHandle = MetadataTokens.EntityHandle(op5.Operand);
+            if (kfHandle.Kind != HandleKind.FieldDefinition) return false;
+            keyField = (FieldDefinitionHandle)kfHandle;
+            if (!_staticKeys.TryGetValue(keyField, out byte[]? keyBytes)) return false;
+            if (!Read(out Instruction op6) || !TryGetLoadLocal(op6, out int i3) || i3 != idxSlot) return false;
+
+            // 支持 key.Length / 常量模数 / 2 的幂位与掩码三种取模形式。
+            if (!Read(out Instruction modOp)) return false;
+            if (modOp.Op.Value == OpCodes.Ldsfld.Value)
+            {
+                EntityHandle kf2 = MetadataTokens.EntityHandle(modOp.Operand);
+                if (kf2 != kfHandle) return false;
+                if (!Read(out Instruction lenOp) || lenOp.Op.Value != OpCodes.Ldlen.Value) return false;
+                if (!Read(out Instruction remOrConv)) return false;
+                if (remOrConv.Op.Value == OpCodes.Conv_I4.Value)
+                {
+                    if (!Read(out remOrConv)) return false;
+                }
+                if (remOrConv.Op.Value != OpCodes.Rem.Value && remOrConv.Op.Value != OpCodes.Rem_Un.Value) return false;
+            }
+            else if (TryReadInt32Constant(modOp, out int modConst))
+            {
+                if (!Read(out Instruction arithOp)) return false;
+                bool validMod = (arithOp.Op.Value == OpCodes.Rem.Value || arithOp.Op.Value == OpCodes.Rem_Un.Value) && modConst == keyBytes.Length;
+                bool validMask = arithOp.Op.Value == OpCodes.And.Value && (keyBytes.Length & (keyBytes.Length - 1)) == 0 && modConst == keyBytes.Length - 1;
+                if (!validMod && !validMask) return false;
+            }
+            else return false;
+
+            if (!Read(out Instruction keyLoad) || keyLoad.Op.Value != OpCodes.Ldelem_U1.Value) return false;
+            if (!Read(out Instruction xorOp) || xorOp.Op.Value != OpCodes.Xor.Value) return false;
+            if (!Read(out Instruction storeOrConv)) return false;
+            if (storeOrConv.Op.Value == OpCodes.Conv_U1.Value)
+            {
+                if (!Read(out storeOrConv)) return false;
+            }
+            if (storeOrConv.Op.Value != OpCodes.Stelem_I1.Value) return false;
+
+            // 解析自增：i = i + 1;
+            if (!Read(out Instruction incLoad) || !TryGetLoadLocal(incLoad, out int i4) || i4 != idxSlot) return false;
+            if (!Read(out Instruction incOne) || !TryReadInt32Constant(incOne, out int step) || step != 1) return false;
+            if (!Read(out Instruction incAdd) || incAdd.Op.Value != OpCodes.Add.Value) return false;
+            if (!Read(out Instruction incStore) || !TryGetStoreLocal(incStore, out int i5) || i5 != idxSlot) return false;
+
+            // 确认循环体末尾精确汇入条件块 condOffset。
+            if (!NextNonNop(cursor, out Instruction condCheck) || condCheck.Offset != condOffset) return false;
+            cursor = condCheck.Offset;
+
+            // 解析条件块：i < buf.Length
+            if (!Read(out Instruction condI) || !TryGetLoadLocal(condI, out int ci) || ci != idxSlot) return false;
+            if (!Read(out Instruction condB) || !TryGetLoadLocal(condB, out int cb) || cb != bufSlot) return false;
+            if (!Read(out Instruction condLen) || condLen.Op.Value != OpCodes.Ldlen.Value) return false;
+            if (!Read(out Instruction cmpOp)) return false;
+            if (cmpOp.Op.Value == OpCodes.Conv_I4.Value)
+            {
+                if (!Read(out cmpOp)) return false;
+            }
+            if (cmpOp.Op.Value == OpCodes.Blt.Value || cmpOp.Op.Value == OpCodes.Blt_S.Value)
+            {
+                int backTarget = cmpOp.Next + cmpOp.Operand;
+                if (!NextNonNop(backTarget, out Instruction backInstr) || backInstr.Offset != bodyStart) return false;
+                afterLoop = cmpOp.Next;
+            }
+            else if (cmpOp.Op.Value == OpCodes.Clt.Value)
+            {
+                if (!Read(out Instruction brOp)) return false;
+                if (TryGetStoreLocal(brOp, out int tmp))
+                {
+                    if (state.Locals.GetValueOrDefault(tmp).Tracked) return false;
+                    tempSlot = tmp;
+                    if (!Read(out Instruction reloadTmp) || !TryGetLoadLocal(reloadTmp, out int tmp2) || tmp2 != tmp) return false;
+                    if (!Read(out brOp)) return false;
+                }
+                if (brOp.Op.Value != OpCodes.Brtrue.Value && brOp.Op.Value != OpCodes.Brtrue_S.Value) return false;
+                int backTarget = brOp.Next + brOp.Operand;
+                if (!NextNonNop(backTarget, out Instruction backInstr) || backInstr.Offset != bodyStart) return false;
+                afterLoop = brOp.Next;
+            }
+            else return false;
+
+            return SameExceptionRegionScope(entryJump.Offset, afterLoop - 1);
+        }
+
+        private bool ApplyInPlaceXorLoop(State state, int bufSlot, int idxSlot, FieldDefinitionHandle keyField, int afterLoop, int? tempSlot)
+        {
+            Value rawValue = state.Locals.GetValueOrDefault(bufSlot);
+            if (rawValue is not { Kind: ValueKind.RawBytes, Text: { } resourceName }) return false;
+            if (!_rawResources.TryGetValue(resourceName, out ImmutableArray<byte>? rawOpt) || rawOpt is not { } raw) return false;
+            if (!_staticKeys.TryGetValue(keyField, out byte[]? key) || key.Length == 0) return false;
+            byte[] decrypted = new byte[raw.Length];
+            for (int i = 0; i < raw.Length; i++)
+                decrypted[i] = (byte)(raw[i] ^ key[i % key.Length]);
+            string? verifiedHash = VerifyCoreBytes(decrypted);
+            if (verifiedHash is null) return false;
+            _verifiedPayloads[resourceName] = verifiedHash;
+            state.Locals[bufSlot] = new(ValueKind.Bytes, resourceName);
+            state.Locals[idxSlot] = default;
+            if (tempSlot is int tmp) state.Locals[tmp] = default;
+            state.Offset = afterLoop;
+            return true;
         }
 
         private void Decode()
         {
-            BlobReader reader = body.GetILReader();
+            foreach (Instruction instruction in DecodeMethod(body))
+                _instructions.Add(instruction.Offset, instruction);
+        }
+
+        private static List<Instruction> DecodeMethod(MethodBodyBlock methodBody)
+        {
+            List<Instruction> list = [];
+            BlobReader reader = methodBody.GetILReader();
             while (reader.RemainingBytes > 0)
             {
                 int offset = reader.Offset, code = reader.ReadByte();
@@ -321,8 +674,9 @@ public static class SteamAlertEmbeddedEvidence
                     OperandType.InlineSwitch => throw new BadImageFormatException(),
                     _ => reader.ReadInt32()
                 };
-                _instructions.Add(offset, new(offset, reader.Offset, op, operand));
+                list.Add(new(offset, reader.Offset, op, operand));
             }
+            return list;
         }
         private static int Skip64(ref BlobReader reader) { reader.ReadInt64(); return 0; }
         private bool Branch(State state, Instruction instruction, int target)
@@ -389,7 +743,8 @@ public static class SteamAlertEmbeddedEvidence
             string token = Convert.ToHexString(key);
             bool trusted = assemblyName == "mscorlib" && token == "B77A5C561934E089" ||
                 assemblyName == "System.Private.CoreLib" && token == "7CEC85D7BEA7798E" ||
-                assemblyName is "System.Runtime" or "System.Reflection" or "System.Reflection.Primitives" or "System.IO" && token == "B03F5F7F11D50A3A";
+                assemblyName is "System.Runtime" or "System.Runtime.Extensions" or "System.Reflection" or
+                    "System.Reflection.Primitives" or "System.IO" or "System.IO.FileSystem" && token == "B03F5F7F11D50A3A";
             return trusted ? metadata.GetString(type.Namespace) + "." + metadata.GetString(type.Name) : "?";
         }
         public string GetArrayType(string elementType, ArrayShape shape) => "?";

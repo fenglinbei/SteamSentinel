@@ -50,13 +50,13 @@ public static class RelatedArtifactRelations
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException) { return false; }
     }
 
-    public static bool SupportsBoundEntry(Finding finding, string? residentDirectory = null) => SupportsHeuristicEntry(finding) ||
+    public static bool SupportsBoundEntry(Finding finding, string? residentDirectory = null, string? deskMateDirectory = null) => SupportsHeuristicEntry(finding) ||
         finding.RuleId == SteamAlertUpdateHandoff.RuleId && finding.ReasonCode == "KnownResidentUpdateHandoff" &&
         !finding.IsKnownMalware && finding.Score == 100 && IsFileEvidence(finding) ||
         finding.RuleId == SteamAlertEmbeddedEvidence.RuleId && finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode &&
         !finding.IsKnownMalware && finding.Score >= 100 && IsFileEvidence(finding) &&
         (finding.ContentPath is null || SamePath(finding.ContentPath, finding.Target)) &&
-        SteamAlertInstallation.IsInstalledResidentPath(finding.Target, residentDirectory ?? SteamAlertInstallation.ResidentDirectory);
+        SteamAlertInstallation.IsInstalledResidentPath(finding.Target, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory);
 
     /// <summary>Close only existing report edges. Live discovery and coverage notes belong to ExpandAsync.</summary>
     public static IReadOnlyList<Finding> SelectForPlan(IEnumerable<Finding> selected, IEnumerable<Finding> allFindings, RuleSet rules)

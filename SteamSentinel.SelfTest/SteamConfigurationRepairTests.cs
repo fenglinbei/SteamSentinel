@@ -393,5 +393,81 @@ internal static partial class Program
             Check("Steam Run计划拒绝原值变化", captureDenied);
         }
         finally { key.DeleteValue(name, throwOnMissingValue: false); }
+
+        await TestSteamIfeoRepairAsync(layout);
+    }
+
+    private static async Task TestSteamIfeoRepairAsync(SteamLayout layout)
+    {
+        string testSubKey = @"Software\SteamSentinelSelfTest\IFEO-" + Guid.NewGuid().ToString("N");
+        string hijackValue = @"C:\Users\Test\AppData\Local\DeskMateHost\SteamIfeoLoader.exe";
+        try
+        {
+            using (RegistryKey created = Registry.CurrentUser.CreateSubKey(testSubKey, writable: true))
+            {
+                created.SetValue(SteamConfigurationRepair.IfeoValueName, hijackValue, RegistryValueKind.String);
+                ScanReport report = new();
+                SteamSecurityScanner.ScanSteamIfeoKey(created, "HKLM", RegistryView.Registry64, SteamConfigurationRepair.IfeoKeyPath, report);
+                Finding ifeo = report.Findings.Single(f => f.RuleId == "STEAM-IFEO-DEBUGGER-HIJACK");
+                Check("Steam IFEO 扫描检出 Debugger 劫持且可修复",
+                    ifeo is { Category: FindingCategory.Steam, Severity: FindingSeverity.Critical, Score: 95, CanRemediate: true, IsKnownMalware: false } &&
+                    ifeo.ConfigurationKind == SteamConfigurationRepair.Ifeo &&
+                    ifeo.RegistryHive == "HKLM" && ifeo.RegistryView == "Registry64" &&
+                    ifeo.RegistryKey == SteamConfigurationRepair.IfeoKeyPath &&
+                    ifeo.RegistryValueName == SteamConfigurationRepair.IfeoValueName &&
+                    ifeo.SuggestedActions.SequenceEqual([SuggestedActionKind.RepairSteamConfiguration]));
+
+                RegistryKey? OpenTestKey(bool writable) => Registry.CurrentUser.OpenSubKey(testSubKey, writable);
+                RemediationAction action = SteamConfigurationRepairTarget.CaptureIfeoAction(ifeo, () => OpenTestKey(false));
+                BrokerEngine.ValidateSteamConfigurationAction(action, layout);
+                Check("Steam IFEO 动作捕获与验证保留精确原始值且未修复前复核为假",
+                    action.ConfigurationKind == SteamConfigurationRepair.Ifeo &&
+                    action.ExpectedValueData == hijackValue &&
+                    !SteamConfigurationRepairTarget.IsIfeoRepaired(action, () => OpenTestKey(false)));
+
+                // 验证边界拒绝：非 HKLM、错误键名、错误值名、非空 RelatedFilePath 均拒绝。
+                Check("Steam IFEO 拒绝越界目标",
+                    !SteamConfigurationRepairTarget.IsIfeoTarget("HKCU", "Registry64", SteamConfigurationRepair.IfeoKeyPath, "Debugger") &&
+                    !SteamConfigurationRepairTarget.IsIfeoTarget("HKLM", "Registry64", @"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\notepad.exe", "Debugger") &&
+                    !SteamConfigurationRepairTarget.IsIfeoTarget("HKLM", "Registry64", SteamConfigurationRepair.IfeoKeyPath, "OtherValue"));
+
+                bool backedUp = false; int persists = 0;
+                QuarantineRecord record = await BrokerEngine.RepairSteamIfeoValueAsync(action, layout, (saved, _) =>
+                {
+                    persists++;
+                    if (saved.ConfigurationMutationAttempted && !saved.MutationConfirmed)
+                        backedUp = saved.RegistryValueData == hijackValue &&
+                            created.GetValue(SteamConfigurationRepair.IfeoValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string == hijackValue;
+                    return Task.CompletedTask;
+                }, CancellationToken.None, OpenTestKey);
+
+                Check("Steam IFEO 先持久化原值再删除 Debugger 且复核通过",
+                    persists == 3 && backedUp && record.MutationConfirmed &&
+                    created.GetValue(SteamConfigurationRepair.IfeoValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is null &&
+                    SteamConfigurationRepairTarget.IsIfeoRepaired(action, () => OpenTestKey(false)));
+
+                BrokerEngine.RestoreSteamIfeoValue(record, layout, OpenTestKey);
+                BrokerEngine.RestoreSteamIfeoValue(record, layout, OpenTestKey);
+                Check("Steam IFEO 回滚精确恢复原值且可幂等重试",
+                    created.GetValue(SteamConfigurationRepair.IfeoValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string == hijackValue &&
+                    created.GetValueKind(SteamConfigurationRepair.IfeoValueName) == RegistryValueKind.String);
+
+                // 再次删除后若外部写入新值，回滚应拒绝覆盖。
+                record = await BrokerEngine.RepairSteamIfeoValueAsync(action, layout, (_, _) => Task.CompletedTask, CancellationToken.None, OpenTestKey);
+                created.SetValue(SteamConfigurationRepair.IfeoValueName, @"C:\Other\custom.exe", RegistryValueKind.String);
+                bool restoreDenied = false;
+                try { BrokerEngine.RestoreSteamIfeoValue(record, layout, OpenTestKey); } catch (InvalidOperationException) { restoreDenied = true; }
+                Check("Steam IFEO 回滚拒绝覆盖外部新写入的 Debugger 值",
+                    restoreDenied && created.GetValue(SteamConfigurationRepair.IfeoValueName, null, RegistryValueOptions.DoNotExpandEnvironmentNames) as string == @"C:\Other\custom.exe");
+
+                bool captureChangedDenied = false;
+                try { _ = SteamConfigurationRepairTarget.CaptureIfeoAction(ifeo, () => OpenTestKey(false)); } catch (InvalidDataException) { captureChangedDenied = true; }
+                Check("Steam IFEO 捕获阶段拒绝原值已变更的快照", captureChangedDenied);
+            }
+        }
+        finally
+        {
+            Registry.CurrentUser.DeleteSubKeyTree(testSubKey, throwOnMissingSubKey: false);
+        }
     }
 }

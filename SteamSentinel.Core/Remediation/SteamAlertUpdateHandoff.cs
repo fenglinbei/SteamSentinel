@@ -78,25 +78,47 @@ public static class SteamAlertUpdateHandoff
         descriptor = null;
         if (text.Length == 0 || text.Length > MaximumScriptBytes || !IsSafePath(path) || !TryFilePid(path, out int filePid)) return false;
         string[] lines = text.Split("\r\n", StringSplitOptions.None);
-        if (lines.Length != 23) return false;
-        const string waitPrefix = "tasklist /FI \"PID eq ";
-        if (!lines[3].StartsWith(waitPrefix, StringComparison.Ordinal)) return false;
-        int quote = lines[3].IndexOf('"', waitPrefix.Length);
-        if (quote <= waitPrefix.Length || !int.TryParse(lines[3][waitPrefix.Length..quote], NumberStyles.None,
-            CultureInfo.InvariantCulture, out int waitPid) || waitPid != filePid) return false;
-        string[] backupCopy = lines[8].Split('"'), installCopy = lines[9].Split('"');
+        if (lines.Length == 23)
+        {
+            const string waitPrefix = "tasklist /FI \"PID eq ";
+            if (!lines[3].StartsWith(waitPrefix, StringComparison.Ordinal)) return false;
+            int quote = lines[3].IndexOf('"', waitPrefix.Length);
+            if (quote <= waitPrefix.Length || !int.TryParse(lines[3][waitPrefix.Length..quote], NumberStyles.None,
+                CultureInfo.InvariantCulture, out int waitPid) || waitPid != filePid) return false;
+            if (!TryExtractCopyPaths(lines[8], lines[9], out string target, out string staged, out string backup)) return false;
+            SteamAlertUpdateHandoffDescriptor candidate = new(path, waitPid, target, staged, backup);
+            if (!text.Equals(CreateTemplate(candidate), StringComparison.Ordinal)) return false;
+            descriptor = candidate;
+            return true;
+        }
+        if (lines.Length == 19)
+        {
+            // 适配 2026-12-01 新变种的 19 行 taskkill /IM 交接模板。
+            if (!TryExtractCopyPaths(lines[4], lines[5], out string target, out string staged, out string backup)) return false;
+            if (!lines[2].Equals("taskkill /IM \"" + Path.GetFileName(target) + "\" /F >nul 2>&1", StringComparison.Ordinal)) return false;
+            SteamAlertUpdateHandoffDescriptor candidate = new(path, filePid, target, staged, backup);
+            if (!text.Equals(CreateTaskkillTemplate(candidate), StringComparison.Ordinal)) return false;
+            descriptor = candidate;
+            return true;
+        }
+        return false;
+    }
+
+    private static bool TryExtractCopyPaths(string backupLine, string installLine, out string target, out string staged, out string backup)
+    {
+        target = staged = backup = string.Empty;
+        string[] backupCopy = backupLine.Split('"'), installCopy = installLine.Split('"');
         if (backupCopy.Length != 5 || installCopy.Length != 5) return false;
-        string target = backupCopy[1], backup = backupCopy[3], staged = installCopy[1];
+        target = backupCopy[1]; backup = backupCopy[3]; staged = installCopy[1];
         if (!IsSafePath(target) || !IsSafePath(backup) || !IsSafePath(staged) ||
             !Path.GetExtension(target).Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
-            !Path.GetFileName(staged).Equals("Application Frame Host.new.exe", StringComparison.OrdinalIgnoreCase) ||
             !backup.Equals(target + ".bak", StringComparison.OrdinalIgnoreCase) ||
             !string.Equals(Path.GetDirectoryName(target), Path.GetDirectoryName(staged), StringComparison.OrdinalIgnoreCase) ||
             target.Equals(staged, StringComparison.OrdinalIgnoreCase)) return false;
-        SteamAlertUpdateHandoffDescriptor candidate = new(path, waitPid, target, staged, backup);
-        if (!text.Equals(CreateTemplate(candidate), StringComparison.Ordinal)) return false;
-        descriptor = candidate;
-        return true;
+        string stagedName = Path.GetFileName(staged);
+        string expectedNewName = Path.GetFileNameWithoutExtension(target) + ".new.exe";
+        return stagedName.Equals("Application Frame Host.new.exe", StringComparison.OrdinalIgnoreCase) ||
+            stagedName.Equals(expectedNewName, StringComparison.OrdinalIgnoreCase);
     }
 
     public static async Task<SteamAlertUpdateHandoffProof?> VerifyAsync(string path, string expectedHash, CancellationToken token = default)
@@ -173,6 +195,16 @@ public static class SteamAlertUpdateHandoff
         "@echo off\r\nsetlocal enableextensions\r\n:wait\r\ntasklist /FI \"PID eq " + item.WaitProcessId.ToString(CultureInfo.InvariantCulture) +
         "\" 2>nul | find \"" + item.WaitProcessId.ToString(CultureInfo.InvariantCulture) +
         "\" >nul\r\nif not errorlevel 1 (\r\n  timeout /t 1 /nobreak >nul\r\n  goto wait\r\n)\r\ncopy /Y \"" + item.TargetExe + "\" \"" + item.BackupExe +
+        "\" >nul\r\ncopy /Y \"" + item.StagedExe + "\" \"" + item.TargetExe +
+        "\" >nul\r\nif errorlevel 1 goto fail\r\nstart \"\" \"" + item.TargetExe +
+        "\"\r\nif errorlevel 1 goto fail\r\ndel \"" + item.StagedExe +
+        "\" >nul\r\ndel \"%~f0\" >nul\r\nexit /b 0\r\n:fail\r\ncopy /Y \"" + item.BackupExe + "\" \"" + item.TargetExe +
+        "\" >nul\r\nstart \"\" \"" + item.TargetExe + "\"\r\ndel \"" + item.StagedExe + "\" >nul\r\ndel \"%~f0\" >nul\r\nexit /b 1\r\n";
+
+    /// <summary>生成 2026-12-01 新变种 19 行 taskkill /IM 更新交接脚本的精确参考模板。</summary>
+    internal static string CreateTaskkillTemplate(SteamAlertUpdateHandoffDescriptor item) =>
+        "@echo off\r\nping -n 4 127.0.0.1 >nul\r\ntaskkill /IM \"" + Path.GetFileName(item.TargetExe) +
+        "\" /F >nul 2>&1\r\nping -n 2 127.0.0.1 >nul\r\ncopy /Y \"" + item.TargetExe + "\" \"" + item.BackupExe +
         "\" >nul\r\ncopy /Y \"" + item.StagedExe + "\" \"" + item.TargetExe +
         "\" >nul\r\nif errorlevel 1 goto fail\r\nstart \"\" \"" + item.TargetExe +
         "\"\r\nif errorlevel 1 goto fail\r\ndel \"" + item.StagedExe +
