@@ -52,6 +52,7 @@ internal static partial class Program
         Check("Watchdog rebuilt embedded core ID preserves exact resource proof without accepting a CORE prefix wildcard",
             InspectCoreRule("STEAMALERT-CORE-20261117") is not null &&
             InspectCoreRule("STEAMALERT-CORE-20261201") is not null &&
+            InspectCoreRule("STEAMALERT-CORE-20261203") is not null &&
             InspectCoreRule("STEAMALERT-CORE-UNVERIFIED") is null);
         Check("Watchdog 2026-12-01 新变种 8 条哈希规则与 C2 域名均已加载", new[]
         {
@@ -67,6 +68,16 @@ internal static partial class Program
             production.KnownDomains.Contains("dfdsfsdfsd.top", StringComparer.OrdinalIgnoreCase) &&
             production.KnownDomains.Contains("dash.dfdsfsdfsd.top", StringComparer.OrdinalIgnoreCase) &&
             SteamAlertWatchdog.RoleForHash("35E1BB1CC322D90E6A98D6697564996162876C14A57A882033D680FE3B6322BB") is null);
+        Check("Watchdog 2026-12-03 RimWorld 变种三条生产规则与 Roles 映射准确", new[]
+        {
+            (SteamAlertInstallation.RimWorldLoaderRule, SteamAlertWatchdog.RimWorldModLoader20261203Hash),
+            (SteamAlertInstallation.ApplicationFrameHostRule, SteamAlertWatchdog.ApplicationFrameHost20261203Hash),
+            ("STEAMALERT-CORE-20261203", "92ECA7E9ECA78588DEEEBBAE9DB657410BB222B0BD59F8434B34EBB3FF930888")
+        }.All(item => production.KnownHashes.Any(r => r.Malware && r.Id == item.Item1 && r.Sha256 == item.Item2)) &&
+            SteamAlertWatchdog.RoleForHash(SteamAlertWatchdog.RimWorldModLoader20261203Hash) == SteamAlertWatchdog.LoaderRole &&
+            SteamAlertWatchdog.RoleForHash(SteamAlertWatchdog.ApplicationFrameHost20261203Hash) == SteamAlertWatchdog.PayloadRole &&
+            SteamAlertInstallation.FamilyRole(SteamAlertInstallation.RimWorldLoaderRule) == SteamAlertInstallation.LoaderRule &&
+            SteamAlertInstallation.FamilyRole(SteamAlertInstallation.ApplicationFrameHostRule) == SteamAlertInstallation.ResidentRule);
 
         string fixture = Path.Combine(root, "watchdog-discovery-" + Guid.NewGuid().ToString("N"));
         string resident = Path.Combine(fixture, "LocalAppData", "SteamAlertDemo");
@@ -205,5 +216,82 @@ internal static partial class Program
         PowerShellScriptHostSnapshot fakeHost = snapshot with { ImagePath = Path.Combine(downloads, "powershell.exe") };
         Check("Watchdog host refuses a renamed executable outside trusted Windows PowerShell paths",
             RelatedArtifactScanner.CreateScriptHostFinding(fakeHost, fakeHost, inertImageHash, watch, watchHash) is null);
+
+        // 验证 2026-12-03 RimWorld 工坊下载器与 Windows\Caches\cs_*（含精确哈希与跨版本内嵌核心副本）隔离联动展开。
+        string rwFixture = Path.Combine(root, "watchdog-20261203-" + Guid.NewGuid().ToString("N"));
+        string rwResident = Path.Combine(rwFixture, "LocalAppData", "SteamAlertDemo");
+        string rwUpdater = Path.Combine(rwFixture, "ProgramData", "SteamAlertUpdater");
+        string rwCaches = Path.Combine(rwFixture, "LocalAppData", "Microsoft", "Windows", "Caches");
+        string rwWorkshop = Path.Combine(rwFixture, "SteamLibrary", "steamapps", "workshop", "content", "294100");
+        string rwDuskHaven = Path.Combine(rwWorkshop, "3849926760", "Assemblies", "DuskHaven.dll");
+        string rwResidentExe = Path.Combine(rwResident, "Application Frame Host.exe");
+        string rwCacheExact = Path.Combine(rwCaches, "cs_exact_copy");
+        string rwCacheFuture = Path.Combine(rwCaches, "cs_future_copy");
+        string rwCacheBenign = Path.Combine(rwCaches, "cs_benign");
+        string rwCacheDb = Path.Combine(rwCaches, "cversions.2.db");
+        string rwCachePart = Path.Combine(rwCaches, "cs_partial.part");
+        string rwCacheSubdir = Path.Combine(rwCaches, "cs_subdir");
+        foreach (string dir in new[] { rwResident, rwUpdater, rwCaches, Path.GetDirectoryName(rwDuskHaven)!, rwCacheSubdir })
+            Directory.CreateDirectory(dir);
+        await File.WriteAllTextAsync(rwDuskHaven, "inert rimworld dusk haven loader fixture");
+        await File.WriteAllTextAsync(rwResidentExe, "inert 20261203 resident host fixture");
+        File.Copy(rwResidentExe, rwCacheExact);
+        await File.WriteAllBytesAsync(rwCacheFuture, inertHost);
+        await File.WriteAllTextAsync(rwCacheBenign, "benign cache payload");
+        await File.WriteAllTextAsync(rwCacheDb, "benign windows cache index");
+        await File.WriteAllTextAsync(rwCachePart, "partial download");
+        string rwDuskHavenHash = await Hashing.Sha256FileAsync(rwDuskHaven);
+        string rwResidentHash = await Hashing.Sha256FileAsync(rwResidentExe);
+        string rwFutureHash = await Hashing.Sha256FileAsync(rwCacheFuture);
+        RuleSet rwRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = SteamAlertInstallation.RimWorldLoaderRule, Sha256 = rwDuskHavenHash, Malware = true },
+                new() { Id = SteamAlertInstallation.ApplicationFrameHostRule, Sha256 = rwResidentHash, Malware = true },
+                new() { Id = "STEAMALERT-CORE-20261203", Sha256 = Hashing.Sha256Bytes(inertCore), Malware = true }
+            ]
+        };
+        SteamLayout rwLayout = new();
+        rwLayout.WorkshopRoots.Add(rwWorkshop);
+        IReadOnlyList<string> cachePaths = SteamAlertInstallation.DiscoverResurrectionCachePaths(rwResident, rwUpdater, rwCaches);
+        IReadOnlyList<string> cacheCandidates = RelatedArtifactScanner.DiscoverResurrectionCacheCandidates(rwCaches);
+        Check("Watchdog 2026-12-03 Caches 枚举仅纳管顶层 cs_* 普通文件且隔离宿主机",
+            cachePaths.Contains(rwCacheExact) && cachePaths.Contains(rwCacheFuture) && cachePaths.Contains(rwCacheBenign) &&
+            !cachePaths.Contains(rwCacheDb) && !cachePaths.Contains(rwCachePart) && !cachePaths.Contains(rwCacheSubdir) &&
+            cacheCandidates.Count == cachePaths.Count && cacheCandidates.ToHashSet(StringComparer.OrdinalIgnoreCase).SetEquals(cachePaths) &&
+            SteamAlertInstallation.DiscoverResurrectionCachePaths(rwResident).Count == 0 &&
+            !SteamAlertInstallation.IsInstalledResidentPath(rwCacheExact, rwResident) &&
+            SteamAlertInstallation.IsResurrectionCachePath(rwCacheExact, rwResident, rwUpdater, rwCaches));
+
+        Finding RwFinding(string ruleId, string path, string hash, bool knownMalware = true, string? reasonCode = null) => new()
+        {
+            Category = FindingCategory.File,
+            RuleId = ruleId,
+            ReasonCode = reasonCode,
+            Target = path,
+            ContentPath = path,
+            Sha256 = hash,
+            TargetSha256 = hash,
+            CanRemediate = true,
+            IsKnownMalware = knownMalware,
+            Score = 100,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        async Task<RelatedArtifactExpansion> ExpandRw(Finding seed) =>
+            await new RelatedArtifactScanner(rwRules, LiveAssociationProbeMode.InertEmptyHost).ExpandLocalAsync(
+                [seed], new ScanReport { Findings = [seed] }, default, RelatedArtifactScanner.MaximumVerificationBytes,
+                true, rwLayout, rwResident, rwUpdater, Path.Combine(rwFixture, "Temp"), cachesDirectory: rwCaches);
+        bool Covers20261203Family(RelatedArtifactExpansion expansion) =>
+            new[] { rwDuskHaven, rwResidentExe, rwCacheExact, rwCacheFuture }.All(target =>
+                expansion.Findings.Any(f => f.Target == target && f.CanRemediate &&
+                    f.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile))) &&
+            expansion.Findings.Any(f => f.Target == rwCacheFuture && f.RuleId == SteamAlertEmbeddedEvidence.RuleId &&
+                f.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode) &&
+            !expansion.Findings.Any(f => f.Target == rwCacheBenign || f.Target == rwCacheDb || f.Target == rwCachePart || f.Target == rwCacheSubdir);
+        Check("Watchdog 2026-12-03 RimWorld DuskHaven 与 Caches 精确/跨版本恶意副本双向联动拉入且跳过正常缓存",
+            Covers20261203Family(await ExpandRw(RwFinding(SteamAlertInstallation.RimWorldLoaderRule, rwDuskHaven, rwDuskHavenHash))) &&
+            Covers20261203Family(await ExpandRw(RwFinding(SteamAlertInstallation.ApplicationFrameHostRule, rwCacheExact, rwResidentHash))) &&
+            Covers20261203Family(await ExpandRw(RwFinding(SteamAlertEmbeddedEvidence.RuleId, rwCacheFuture, rwFutureHash, false, SteamAlertEmbeddedEvidence.ReasonCode))));
     }
 }

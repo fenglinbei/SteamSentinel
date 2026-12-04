@@ -209,6 +209,60 @@ internal static partial class Program
             dmExe, Path.Combine(deskMate, "DeskMateResident.new.exe"), dmExe + ".bak");
         Check("Closure 2026-12-01: DeskMateHost 更新交接脚本被纳入同安装闭包",
             BrokerEngine.IsSteamAlertHandoffInScope(dmHandoff, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), dmScope, layout));
+
+        // 核验 2026-12-03 RimWorld 与 Windows\Caches\cs_* 闭合边界：恶意 cs_* 必须纳入闭合，未知普通 cs_unrelated 静默跳过且不阻断闭合。
+        string cachesDir = Path.Combine(root, "closure", "caches");
+        Directory.CreateDirectory(cachesDir);
+        string csUnrelated = Path.Combine(cachesDir, "cs_unrelated");
+        string cversionsDb = Path.Combine(cachesDir, "cversions.2.db");
+        string csEvil = Path.Combine(cachesDir, "cs_20261203_evil");
+        System.IO.File.WriteAllText(csUnrelated, "inert unrelated windows cache");
+        System.IO.File.WriteAllText(cversionsDb, "inert cversions db");
+        SteamAlertClosureScope cacheScope = BrokerEngine.BuildSteamAlertClosureScope(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [csEvil] = SteamAlertWatchdog.ApplicationFrameHost20261203Hash },
+            layout, resident, updater, _ => [], caches: cachesDir);
+        SteamAlertClosureScope unisolatedCacheScope = BrokerEngine.BuildSteamAlertClosureScope(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [csEvil] = SteamAlertWatchdog.ApplicationFrameHost20261203Hash },
+            layout, resident, updater, _ => []);
+        Check("Closure 2026-12-03: Caches 恶意驻留副本在指定缓存目录时建立安装闭包且不影响隔离测试",
+            cacheScope.Installed && cacheScope.CachesDirectory == cachesDir && !unisolatedCacheScope.Installed);
+
+        string rwWorkshop = Path.Combine(root, "closure", "SteamLibrary", "steamapps", "workshop", "content", "294100");
+        string duskHaven = Path.Combine(rwWorkshop, "3849926760", "Assemblies", "DuskHaven.dll");
+        SteamLayout rwLayout = new();
+        rwLayout.WorkshopRoots.Add(rwWorkshop);
+        SteamAlertClosureScope rwScope = BrokerEngine.BuildSteamAlertClosureScope(
+            new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { [duskHaven] = SteamAlertWatchdog.RimWorldModLoader20261203Hash },
+            rwLayout, resident, updater, _ => [], caches: cachesDir);
+        Check("Closure 2026-12-03: RimWorld DuskHaven 工坊加载器触发同安装闭包", rwScope.Installed);
+
+        Dictionary<string, string> cacheIdentities = new(StringComparer.OrdinalIgnoreCase);
+        long cacheBytes = 0;
+        BrokerEngine.CollectResurrectionCacheClosure(cachesDir, cacheIdentities, ref cacheBytes);
+        Check("Closure 2026-12-03: 未知普通 Caches\\cs_unrelated 与 cversions.2.db 静默跳过且不阻断闭合",
+            cacheIdentities.Count == 0 && cacheBytes == new FileInfo(csUnrelated).Length &&
+            !Reject(() => BrokerEngine.RequireSteamAlertCoverage(psPlan,
+                new Dictionary<string, string>(bindings, StringComparer.OrdinalIgnoreCase), [ps])));
+        Check("Closure 2026-12-03: Caches 字节配额上限受 MaximumClosureBytes 约束", Reject(() =>
+        {
+            long nearLimit = 64L * 1024 * 1024 - 1;
+            BrokerEngine.CollectResurrectionCacheClosure(cachesDir, new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase), ref nearLimit);
+        }));
+        Check("Closure 2026-12-03: 仅 PayloadRole 哈希的 Caches\\cs_* 纳入闭合，其余未知或非 Payload 哈希静默忽略",
+            !BrokerEngine.TryAddResurrectionCacheIdentity(cacheIdentities, csUnrelated, new string('E', 64)) &&
+            !BrokerEngine.TryAddResurrectionCacheIdentity(cacheIdentities, csEvil, SteamAlertWatchdog.RimWorldModLoader20261203Hash) &&
+            cacheIdentities.Count == 0 &&
+            BrokerEngine.TryAddResurrectionCacheIdentity(cacheIdentities, csEvil, SteamAlertWatchdog.ApplicationFrameHost20261203Hash) &&
+            cacheIdentities.TryGetValue(Path.GetFullPath(csEvil), out string? boundCacheHash) &&
+            boundCacheHash == SteamAlertWatchdog.ApplicationFrameHost20261203Hash);
+        Dictionary<string, string> bindingsWithEvilCache = new(bindings, StringComparer.OrdinalIgnoreCase)
+        {
+            [csEvil] = SteamAlertWatchdog.ApplicationFrameHost20261203Hash
+        };
+        RemediationPlan planWithEvilCache = new() { Actions = [watchFile, payloadFile, File(csEvil, SteamAlertWatchdog.ApplicationFrameHost20261203Hash), stopWatch] };
+        Check("Closure 2026-12-03: 恶意 Caches\\cs_* 遗漏隔离动作时强制阻断，纳入处置后闭合通过",
+            Reject(() => BrokerEngine.RequireSteamAlertCoverage(psPlan, bindingsWithEvilCache, [ps])) &&
+            !Reject(() => BrokerEngine.RequireSteamAlertCoverage(planWithEvilCache, bindingsWithEvilCache, [ps])));
         return Task.CompletedTask;
     }
 }

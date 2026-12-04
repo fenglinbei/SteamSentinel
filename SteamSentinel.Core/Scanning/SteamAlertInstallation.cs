@@ -17,10 +17,14 @@ public static class SteamAlertInstallation
     public const string LnkSetupRule = "STEAMALERT-LNKSETUP-20261201";
     public const string IfeoSetupRule = "STEAMALERT-IFEO-SETUP-20261201";
     public const string IfeoLoaderRule = "STEAMALERT-IFEO-LOADER-20261201";
+    public const string RimWorldLoaderRule = "STEAMALERT-MOD-LOADER-20261203";
+    public const string ApplicationFrameHostRule = "STEAMALERT-RESIDENT-20261203";
     public static string ResidentDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "SteamAlertDemo");
     public static string DeskMateDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "DeskMateHost");
+    public static string CachesDirectory => Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Microsoft", "Windows", "Caches");
     public static string UpdaterDirectory => Path.Combine(
         Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData), "SteamAlertUpdater");
 
@@ -29,8 +33,8 @@ public static class SteamAlertInstallation
 
     internal static string? FamilyRole(string ruleId) => ruleId switch
     {
-        LoaderRule => LoaderRule,
-        ResidentRule or UpdatedResidentRule or DeskMateResidentRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
+        LoaderRule or RimWorldLoaderRule => LoaderRule,
+        ResidentRule or UpdatedResidentRule or DeskMateResidentRule or ApplicationFrameHostRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
         SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" or DeskMateWatchdogRule or DeskMateWatchdogNoBomRule => SteamAlertWatchdog.WatchdogRole,
         SteamAlertWatchdog.UpdaterRole or "STEAMALERT-UPDATER-NOBOM" => SteamAlertWatchdog.UpdaterRole,
         SteamAlertWatchdog.LauncherRole or "STEAMALERT-LAUNCHER-NOBOM" => SteamAlertWatchdog.LauncherRole,
@@ -43,6 +47,36 @@ public static class SteamAlertInstallation
         if (!string.IsNullOrWhiteSpace(deskMateDirectory)) return deskMateDirectory;
         return updaterDirectory is null && RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory)
             ? DeskMateDirectory : null;
+    }
+
+    /// <summary>解析是否应纳入 Windows\Caches 复活缓存目录：仅在显式提供或处于生产默认驻留目录时返回，确保隔离测试不受宿主机影响。</summary>
+    internal static string? ResolveCachesDirectory(string residentDirectory, string? updaterDirectory = null, string? cachesDirectory = null)
+    {
+        if (!string.IsNullOrWhiteSpace(cachesDirectory)) return cachesDirectory;
+        return updaterDirectory is null && RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory)
+            ? CachesDirectory : null;
+    }
+
+    /// <summary>非递归枚举 Windows\Caches 顶层 cs_* 复活缓存文件（跳过目录、重解析点与 .part，最多返回 16 个）。</summary>
+    internal static IReadOnlyList<string> DiscoverResurrectionCachePaths(string residentDirectory,
+        string? updaterDirectory = null, string? cachesDirectory = null)
+    {
+        string? caches = ResolveCachesDirectory(residentDirectory, updaterDirectory, cachesDirectory);
+        return string.IsNullOrWhiteSpace(caches) ? [] : RelatedArtifactScanner.DiscoverResurrectionCacheCandidates(caches);
+    }
+
+    /// <summary>校验路径是否位于已解析的 Windows\Caches 目录顶层且文件名以 cs_ 开头（允许无扩展名）。</summary>
+    public static bool IsResurrectionCachePath(string path, string residentDirectory,
+        string? updaterDirectory = null, string? cachesDirectory = null)
+    {
+        if (!ContentDiscovery.IsLocalSafePath(path)) return false;
+        string? caches = ResolveCachesDirectory(residentDirectory, updaterDirectory, cachesDirectory);
+        if (string.IsNullOrWhiteSpace(caches) || !ContentDiscovery.IsLocalSafePath(caches)) return false;
+        string full = Path.GetFullPath(path);
+        if (!Path.GetFileName(full).StartsWith("cs_", StringComparison.OrdinalIgnoreCase)) return false;
+        string? parent = Path.GetDirectoryName(full);
+        return !string.IsNullOrEmpty(parent) &&
+            RelatedArtifactRelations.SamePath(parent, Path.TrimEndingDirectorySeparator(Path.GetFullPath(caches)));
     }
 
     public static IEnumerable<string> ResidentDirectories(string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null)
@@ -78,8 +112,9 @@ public static class SteamAlertInstallation
     }
 
     internal static IEnumerable<Finding> InstalledPeers(IEnumerable<Finding> findings, IReadOnlyDictionary<string, HashRule> known,
-        SteamLayout layout, string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null) =>
-        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory));
+        SteamLayout layout, string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null,
+        string? cachesDirectory = null) =>
+        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory));
 
     // The system-only phase may finish before Workshop scanning. These paths are probes:
     // only a verified family component identity can add an action to the preview.
@@ -124,6 +159,7 @@ public static class SteamAlertInstallation
             {
                 yield return Path.Combine(root, "3835179592", "PWLoader.dll");
                 yield return Path.Combine(root, "3835252991", "PWLoader.dll");
+                yield return Path.Combine(root, "3849926760", "Assemblies", "DuskHaven.dll");
             }
         }
         else
@@ -156,10 +192,13 @@ public static class SteamAlertInstallation
     }
 
     public static bool IsInstalled(string ruleId, string path, SteamLayout layout, string residentDirectory,
-        string? updaterDirectory = null, string? deskMateDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
-        ? IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) : FamilyRole(ruleId) switch
+        string? updaterDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
+        ? IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) ||
+          IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory)
+        : FamilyRole(ruleId) switch
         {
             ResidentRule => IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) ||
+                IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory) ||
                 ProbePaths(ResidentRule, layout, residentDirectory, updaterDirectory, deskMateDirectory).Any(probe => RelatedArtifactRelations.SamePath(path, probe)),
             SteamAlertWatchdog.WatchdogRole or SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole =>
                 ContentDiscovery.IsLocalSafePath(path) && Path.GetExtension(path).Equals(".ps1", StringComparison.OrdinalIgnoreCase) &&

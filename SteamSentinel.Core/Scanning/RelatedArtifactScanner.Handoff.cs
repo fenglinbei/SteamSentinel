@@ -45,6 +45,38 @@ public sealed partial class RelatedArtifactScanner
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { return []; }
     }
 
+    /// <summary>非递归发现 Windows\Caches 目录下可能残留的 cs_* 复活缓存候选路径（仅作内容哈希扫描输入，绝不无证据隔离）。</summary>
+    internal static IReadOnlyList<string> DiscoverResurrectionCacheCandidates(string directory)
+    {
+        try
+        {
+            if (string.IsNullOrWhiteSpace(directory) || !ContentDiscovery.IsLocalSafePath(directory) ||
+                Validation.ContainsReparsePoint(directory) || !Directory.Exists(directory)) return [];
+            if ((File.GetAttributes(directory) & FileAttributes.Directory) == 0) return [];
+            List<string> results = [];
+            int visited = 0;
+            foreach (string entry in Directory.EnumerateFiles(directory, "cs_*", SearchOption.TopDirectoryOnly))
+            {
+                if (++visited > 256 || results.Count >= MaximumHandoffs) break;
+                string name = Path.GetFileName(entry);
+                if (!name.StartsWith("cs_", StringComparison.OrdinalIgnoreCase) ||
+                    name.EndsWith(".part", StringComparison.OrdinalIgnoreCase)) continue;
+                try
+                {
+                    FileAttributes attributes = File.GetAttributes(entry);
+                    if ((attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
+                        Validation.IsRedirectingReparsePoint(entry) ||
+                        !ContentDiscovery.IsLocalSafePath(entry))
+                        continue;
+                    results.Add(entry);
+                }
+                catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+            }
+            return results;
+        }
+        catch (Exception error) when (error is FileNotFoundException or DirectoryNotFoundException or IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { return []; }
+    }
+
     private async Task CollectUpdateHandoffFilesAsync(HashSet<string> candidates, ScanReport report, CancellationToken token)
     {
         IEnumerable<string> scripts = candidates.Where(path => path.EndsWith(".cmd", StringComparison.OrdinalIgnoreCase)).ToArray();

@@ -31,6 +31,7 @@ public sealed partial class RelatedArtifactScanner(RuleSet rules)
         foreach (string path in DiscoverUpdaterScripts(report)) AddCandidate(path, report);
         foreach (string path in DiscoverHandoffCandidates(_handoffDirectory, report)) AddCandidate(path, report);
         foreach (string path in DiscoverTempPayloadCandidates(_handoffDirectory)) AddCandidate(path, report);
+        foreach (string path in DiscoverResurrectionCacheCandidates(SteamAlertInstallation.CachesDirectory)) AddCandidate(path, report);
         foreach (string path in SteamAlertInstallation.ProbePaths(SteamAlertInstallation.ResidentRule,
             layout, _residentDirectory, _updaterDirectory, _deskMateDirectory)) AddCandidate(path, report);
         foreach (string template in rules.KnownPathTemplates)

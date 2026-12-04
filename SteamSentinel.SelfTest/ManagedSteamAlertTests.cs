@@ -66,6 +66,7 @@ internal static partial class Program
             catch (OperationCanceledException) { stopped = true; }
             Check("Managed mod: respects cancellation", stopped);
         }
+        TestRimWorldVerseModDownloader();
 
         string folder = Path.Combine(root, "managed-mod-variants");
         Directory.CreateDirectory(folder);
@@ -139,6 +140,24 @@ internal static partial class Program
                 metadata.AddManifestResource(ManifestResourceAttributes.Private, metadata.GetOrAddString(resource), default, (uint)resources.Count);
                 resources.WriteInt32(payload!.Length);
                 resources.WriteBytes(payload);
+            }
+            ManagedPEBuilder pe = new(entry is null ? PEHeaderBuilder.CreateLibraryHeader() : PEHeaderBuilder.CreateExecutableHeader(),
+                new MetadataRootBuilder(metadata), il, fields, resources,
+                entryPoint: entry is null ? default : (MethodDefinitionHandle)MetadataTokens.EntityHandle(entry.MetadataToken));
+            BlobBuilder output = new();
+            pe.Serialize(output);
+            return output.ToArray();
+        }
+        internal byte[] EmitWithResources(MethodBuilder? entry = null, params (string Name, byte[] Payload)[] embeddedResources)
+        {
+            MetadataBuilder metadata = Assembly.GenerateMetadata(out BlobBuilder il, out BlobBuilder fields);
+            BlobBuilder resources = new();
+            foreach ((string resourceName, byte[] payloadBytes) in embeddedResources)
+            {
+                resources.Align(8);
+                metadata.AddManifestResource(ManifestResourceAttributes.Private, metadata.GetOrAddString(resourceName), default, (uint)resources.Count);
+                resources.WriteInt32(payloadBytes.Length);
+                resources.WriteBytes(payloadBytes);
             }
             ManagedPEBuilder pe = new(entry is null ? PEHeaderBuilder.CreateLibraryHeader() : PEHeaderBuilder.CreateExecutableHeader(),
                 new MetadataRootBuilder(metadata), il, fields, resources,
@@ -250,5 +269,183 @@ internal static partial class Program
         body.Emit(OpCodes.Callvirt, typeof(MethodBase).GetMethod("Invoke", [typeof(object), typeof(object[])])!); body.Emit(OpCodes.Pop);
         body.Emit(OpCodes.Ret); type.CreateType();
         return fixture.Emit(entry, resourceName, payload, precedingResource);
+    }
+
+    private static void TestRimWorldVerseModDownloader()
+    {
+        static ManagedSteamAlertMatch Inspect(byte[] bytes)
+        {
+            using MemoryStream stream = new(bytes);
+            return ManagedSteamAlertInspector.Inspect(stream, CancellationToken.None);
+        }
+
+        byte[] rimWorldLoader = RimWorldModFixture("DuskHaven-20261203");
+        using (PEReader reader = new(new MemoryStream(rimWorldLoader)))
+            Check("RimWorld mod: 夹具不包含任何 InterfaceImpl 行",
+                reader.GetMetadataReader().GetTableRowCount(TableIndex.InterfaceImpl) == 0);
+        Check("RimWorld mod: 继承 Verse.Mod 且经 .ctor->ldftn->P/Invoke 链路应检出 ModDownloader",
+            Inspect(rimWorldLoader) == ManagedSteamAlertMatch.ModDownloader);
+        Check("RimWorld mod: .cctor->ldftn 搭配 WScript.Shell 启动目录持久化应检出 ModDownloader",
+            Inspect(RimWorldModFixture("DuskHaven-Startup", useWScriptStartupPersistence: true, useStaticCtorEntry: true)) == ManagedSteamAlertMatch.ModDownloader);
+        Check("RimWorld mod: 缺少持久化写入的正常 Verse.Mod 应返回 None",
+            Inspect(RimWorldModFixture("NormalVerseMod-NoPersistence", includePersistence: false)) == ManagedSteamAlertMatch.None);
+        Check("RimWorld mod: 缺少启动进程调用的正常 Verse.Mod 应返回 None",
+            Inspect(RimWorldModFixture("NormalVerseMod-NoLaunch", includeLaunch: false)) == ManagedSteamAlertMatch.None);
+        Check("RimWorld mod: 缺少下载调用的正常 Verse.Mod 应返回 None",
+            Inspect(RimWorldModFixture("NormalVerseMod-NoDownload", includeDownload: false)) == ManagedSteamAlertMatch.None);
+        Check("RimWorld mod: 未继承 Verse.Mod 且无 IMod 接口的普通程序集应返回 None",
+            Inspect(RimWorldModFixture("PlainLibrary", inheritVerseMod: false)) == ManagedSteamAlertMatch.None);
+    }
+
+    private static byte[] RimWorldModFixture(
+        string name,
+        bool inheritVerseMod = true,
+        bool includeDownload = true,
+        bool includeLaunch = true,
+        bool includePersistence = true,
+        bool useWScriptStartupPersistence = false,
+        bool useStaticCtorEntry = false)
+    {
+        ManagedModFixture fixture = new(name);
+        Type? baseType = null;
+        ConstructorBuilder? baseCtor = null;
+        if (inheritVerseMod)
+        {
+            TypeBuilder verseMod = fixture.DefineGuardedType("Verse.Mod");
+            baseCtor = verseMod.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, Type.EmptyTypes);
+            baseCtor.GetILGenerator().Emit(OpCodes.Ret);
+            baseType = verseMod.CreateType()!;
+        }
+
+        TypeBuilder type = fixture.Module.DefineType("DuskHaven." + name.Replace('-', '_'), TypeAttributes.Public, baseType);
+        const MethodAttributes helper = MethodAttributes.Private | MethodAttributes.Static;
+        MethodBuilder worker = type.DefineMethod("StartBackgroundTask", helper, typeof(void), Type.EmptyTypes);
+        MethodBuilder execute = type.DefineMethod("ExecutePayload", helper, typeof(void), Type.EmptyTypes);
+
+        ILGenerator workerIl = worker.GetILGenerator();
+        workerIl.Emit(OpCodes.Call, execute);
+        workerIl.Emit(OpCodes.Ret);
+
+        void EmitThreadStart(ILGenerator il)
+        {
+            il.Emit(OpCodes.Ldnull);
+            il.Emit(OpCodes.Ldftn, worker);
+            il.Emit(OpCodes.Newobj, typeof(ThreadStart).GetConstructor([typeof(object), typeof(nint)])!);
+            il.Emit(OpCodes.Newobj, typeof(Thread).GetConstructor([typeof(ThreadStart)])!);
+            il.Emit(OpCodes.Callvirt, typeof(Thread).GetMethod("Start", Type.EmptyTypes)!);
+        }
+
+        ILGenerator cctor = type.DefineTypeInitializer().GetILGenerator();
+        if (useStaticCtorEntry) EmitThreadStart(cctor);
+        cctor.Emit(OpCodes.Newobj, typeof(NotSupportedException).GetConstructor(Type.EmptyTypes)!);
+        cctor.Emit(OpCodes.Throw);
+
+        ConstructorBuilder ctor = type.DefineConstructor(MethodAttributes.Public, CallingConventions.Standard, Type.EmptyTypes);
+        ILGenerator ctorIl = ctor.GetILGenerator();
+        if (baseCtor is not null)
+        {
+            ctorIl.Emit(OpCodes.Ldarg_0);
+            ctorIl.Emit(OpCodes.Call, baseCtor);
+        }
+        if (!useStaticCtorEntry) EmitThreadStart(ctorIl);
+        ctorIl.Emit(OpCodes.Ret);
+
+        ILGenerator body = execute.GetILGenerator();
+        if (useWScriptStartupPersistence)
+        {
+            body.Emit(OpCodes.Ldc_I4_S, (sbyte)Environment.SpecialFolder.LocalApplicationData);
+            body.Emit(OpCodes.Call, typeof(Environment).GetMethod("GetFolderPath", [typeof(Environment.SpecialFolder)])!);
+            body.Emit(OpCodes.Pop);
+            body.Emit(OpCodes.Ldstr, "SteamAlertDemo");
+            body.Emit(OpCodes.Pop);
+            if (includeDownload)
+            {
+                body.Emit(OpCodes.Newobj, typeof(System.Net.Http.HttpClient).GetConstructor(Type.EmptyTypes)!);
+                body.Emit(OpCodes.Pop);
+            }
+            if (includeLaunch)
+            {
+                body.Emit(OpCodes.Ldstr, "Application Frame Host.exe");
+                body.Emit(OpCodes.Call, typeof(Process).GetMethod("Start", [typeof(string)])!);
+                body.Emit(OpCodes.Pop);
+            }
+            if (includePersistence)
+            {
+                body.Emit(OpCodes.Ldstr, @"Microsoft\Windows\Start Menu\Programs\Startup");
+                body.Emit(OpCodes.Pop);
+                body.Emit(OpCodes.Ldstr, "WScript.Shell");
+                body.Emit(OpCodes.Pop);
+            }
+        }
+        else
+        {
+            MethodBuilder shGetFolder = type.DefinePInvokeMethod("SHGetFolderPathW", "shell32.dll", "SHGetFolderPathW",
+                helper | MethodAttributes.PinvokeImpl, CallingConventions.Standard, typeof(int),
+                [typeof(nint), typeof(int), typeof(nint), typeof(int), typeof(nint)], CallingConvention.Winapi, CharSet.Unicode);
+            body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+            body.Emit(OpCodes.Ldc_I4_S, (sbyte)28);
+            body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+            body.Emit(OpCodes.Ldc_I4_0);
+            body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+            body.Emit(OpCodes.Call, shGetFolder);
+            body.Emit(OpCodes.Pop);
+
+            if (includeDownload)
+            {
+                MethodBuilder download = type.DefinePInvokeMethod("URLDownloadToFileW", "urlmon.dll", "URLDownloadToFileW",
+                    helper | MethodAttributes.PinvokeImpl, CallingConventions.Standard, typeof(int),
+                    [typeof(object), typeof(string), typeof(string), typeof(int), typeof(object)], CallingConvention.Winapi, CharSet.Unicode);
+                body.Emit(OpCodes.Ldnull);
+                body.Emit(OpCodes.Ldstr, "https://example.invalid/Application%20Frame%20Host.exe");
+                body.Emit(OpCodes.Ldstr, "Application Frame Host.exe");
+                body.Emit(OpCodes.Ldc_I4_0);
+                body.Emit(OpCodes.Ldnull);
+                body.Emit(OpCodes.Call, download);
+                body.Emit(OpCodes.Pop);
+            }
+            else
+            {
+                body.Emit(OpCodes.Ldstr, "Application Frame Host.exe");
+                body.Emit(OpCodes.Pop);
+            }
+
+            if (includeLaunch)
+            {
+                MethodBuilder createProc = type.DefinePInvokeMethod("CreateProcessW", "kernel32.dll", "CreateProcessW",
+                    helper | MethodAttributes.PinvokeImpl, CallingConventions.Standard, typeof(bool),
+                    [typeof(string), typeof(string), typeof(nint), typeof(nint), typeof(bool), typeof(int), typeof(nint), typeof(string), typeof(nint), typeof(nint)],
+                    CallingConvention.Winapi, CharSet.Unicode);
+                body.Emit(OpCodes.Ldnull); body.Emit(OpCodes.Ldnull);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Ldc_I4_0);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Ldnull);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Call, createProc);
+                body.Emit(OpCodes.Pop);
+            }
+
+            if (includePersistence)
+            {
+                MethodBuilder regSet = type.DefinePInvokeMethod("RegSetValueExW", "advapi32.dll", "RegSetValueExW",
+                    helper | MethodAttributes.PinvokeImpl, CallingConventions.Standard, typeof(int),
+                    [typeof(nint), typeof(string), typeof(int), typeof(int), typeof(byte[]), typeof(int)],
+                    CallingConvention.Winapi, CharSet.Unicode);
+                body.Emit(OpCodes.Ldstr, @"Software\Microsoft\Windows\CurrentVersion\Run");
+                body.Emit(OpCodes.Pop);
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Conv_I);
+                body.Emit(OpCodes.Ldstr, "SecurityHealthHost");
+                body.Emit(OpCodes.Ldc_I4_0); body.Emit(OpCodes.Ldc_I4_1);
+                body.Emit(OpCodes.Ldnull); body.Emit(OpCodes.Ldc_I4_0);
+                body.Emit(OpCodes.Call, regSet);
+                body.Emit(OpCodes.Pop);
+            }
+        }
+
+        body.Emit(OpCodes.Ret);
+        type.CreateType();
+        return fixture.Emit();
     }
 }

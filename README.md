@@ -2,7 +2,7 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.4 预发布版**，规则版本为 `2026.12.01.1`。本版在 0.4.3 完整适配 `2026-12-01` `DeskMateHost` 变种查杀、IFEO `Debugger` 映像劫持修复及同物理目标联动展示的基础上，通过 `NtQuerySecurityObject` 彻底修复了数据盘或解压目录（非自动继承传统 ACL）在隔离与回滚时的安全描述符哈希跨阶段漂移误报，并优化了处置失败详情弹窗、失败源头默认选中与双击查看完整记录体验。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.5 预发布版**，规则版本为 `2026.12.03.1`。本版在 0.4.4 修复非自动继承传统 ACL 安全描述符跨阶段漂移误报及优化处置失败详情展示的基础上，新增 2026-12-03 RimWorld 创意工坊（`3849926760`）投毒变种检测与处置规则（`DuskHaven.dll`、`ApplicationFrameHost_1.9.93.exe`、`SteamAlertCore.dll v1.9.93`），扩展 `SteamAlertEmbeddedEvidence` 跨版本内嵌已知恶意家族组件双因子静态证明以支持高频重编译变种直接清理，补齐 `%LOCALAPPDATA%\Microsoft\Windows\Caches\cs_*` 断网复活缓存发现、联动展开与 Broker 闭合校验，并在 `ManagedSteamAlertInspector` 中支持 RimWorld `Verse.Mod` 基类与 Win32 P/Invoke 下载驻留行为链检测；全量自检门禁基线更新至 **4098** 项。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -110,7 +110,7 @@ Broker 只接受 `%LOCALAPPDATA%\SteamSentinel\Plans` 下的短时 JSON 计划�
 - 用户计划、报告与 Low Integrity 临时区：`%LOCALAPPDATA%\SteamSentinel`、`%USERPROFILE%\AppData\LocalLow\SteamSentinel`
 - 管理员隔离区：`%PROGRAMDATA%\SteamSentinel\Quarantine`
 - 管理员结果区：`%PROGRAMDATA%\SteamSentinel\Results`
-- 规则：编译进程序集的 `default-rules.json`，当前规则版本 `2026.11.17.1`
+- 规则：编译进程序集的 `default-rules.json`，当前规则版本 `2026.12.03.1`
 
 ## 从源码构建
 

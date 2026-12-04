@@ -3,6 +3,7 @@ using System.IO.Compression;
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using Microsoft.Win32;
@@ -160,6 +161,7 @@ internal static partial class Program
         await TestEmbeddedBrokerBoundariesAsync(directory, host);
         await TestEmbeddedQuarantineRequestAsync(directory, host);
         TestXorLoadFromEmbeddedEvidence(core, coreHash);
+        TestCrossVersionEmbeddedResourceProof();
     }
 
     private enum XorHostCase { ValidLoadFrom, ValidWithReaper, WrongKey, SkipXor, MutateAfterXor, DeleteBeforeLoadFrom, LeakBytesToHelper }
@@ -574,5 +576,100 @@ internal static partial class Program
         }
         il.MarkLabel(done); il.Emit(OpCodes.Ret); type.CreateType();
         return fixture.Emit(entry, "renamed.payload", core);
+    }
+
+    private static void TestCrossVersionEmbeddedResourceProof()
+    {
+        byte[] comp1 = Encoding.UTF8.GetBytes("STEAMALERT-STEAMWRAP-20261201-INERT-" + new string('A', 96));
+        byte[] comp2 = Encoding.UTF8.GetBytes("STEAMALERT-LNKSETUP-20261201-INERT-" + new string('B', 96));
+        byte[] benign = Encoding.UTF8.GetBytes("INERT-BENIGN-RESOURCE-" + new string('C', 110));
+        string h1 = Hashing.Sha256Bytes(comp1);
+        string h2 = Hashing.Sha256Bytes(comp2);
+        byte[] key = [0x5A, 0x3C, 0x91, 0xE7, 0x24, 0xB8, 0x6D, 0x13];
+
+        RuleSet componentRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "STEAMALERT-STEAMWRAP-20261201", Sha256 = h1, Malware = true, Severity = FindingSeverity.Critical },
+                new() { Id = "STEAMALERT-LNKSETUP-20261201", Sha256 = h2, Malware = true, Severity = FindingSeverity.Critical }
+            ]
+        };
+
+        static SteamAlertEmbeddedProof? Inspect(byte[] hostBytes, RuleSet rules)
+        {
+            using MemoryStream stream = new(hostBytes);
+            return SteamAlertEmbeddedEvidence.Inspect(stream, rules);
+        }
+
+        byte[] unknownCore = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1), ("LnkSetup.exe", comp2));
+        string unknownCoreHash = Hashing.Sha256Bytes(unknownCore);
+        SteamAlertEmbeddedProof? plainProof = Inspect(EmbeddedHostFixture(unknownCore), componentRules);
+        Check("Embedded Core 跨版本证明: 未知 Core 整包哈希内嵌 >= 2 个已知恶意组件经明文宿主应通过",
+            plainProof is { RuleId: SteamAlertEmbeddedEvidence.RuleId, ResourceName: "renamed.payload" } &&
+            plainProof.PayloadSha256 == unknownCoreHash);
+
+        SteamAlertEmbeddedProof? xorProof = Inspect(XorEmbeddedHostFixture(unknownCore, key, XorHostCase.ValidLoadFrom), componentRules);
+        Check("Embedded Core 跨版本证明: 未知 Core 整包哈希内嵌 >= 2 个已知恶意组件经 XOR+LoadFrom 宿主应通过",
+            xorProof is { RuleId: SteamAlertEmbeddedEvidence.RuleId, ResourceName: "SteamAlertCore.dat" } &&
+            xorProof.PayloadSha256 == unknownCoreHash);
+
+        byte[] exactCore = EmbeddedCoreFixture();
+        string exactCoreHash = Hashing.Sha256Bytes(exactCore);
+        RuleSet rule20261203 = new()
+        {
+            KnownHashes = [new() { Id = "STEAMALERT-CORE-20261203", Sha256 = exactCoreHash, Malware = true, Severity = FindingSeverity.Critical }]
+        };
+        Check("Embedded Core 跨版本证明: STEAMALERT-CORE-20261203 显式规则在明文与 XOR 宿主中均应通过",
+            Inspect(EmbeddedHostFixture(exactCore), rule20261203)?.PayloadSha256 == exactCoreHash &&
+            Inspect(XorEmbeddedHostFixture(exactCore, key, XorHostCase.ValidLoadFrom), rule20261203)?.PayloadSha256 == exactCoreHash);
+
+        byte[] oneMaliciousOneBenign = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1), ("benign.bin", benign));
+        byte[] onlyOneResource = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1));
+        byte[] duplicateSameResource = CrossVersionCoreFixture(includeRun: true, ("copy1.exe", comp1), ("copy2.exe", comp1));
+        Check("Embedded Core 跨版本证明: 仅 1 个或重复同一已知恶意组件资源必须返回 null",
+            Inspect(EmbeddedHostFixture(oneMaliciousOneBenign), componentRules) is null &&
+            Inspect(XorEmbeddedHostFixture(oneMaliciousOneBenign, key, XorHostCase.ValidLoadFrom), componentRules) is null &&
+            Inspect(EmbeddedHostFixture(onlyOneResource), componentRules) is null &&
+            Inspect(EmbeddedHostFixture(duplicateSameResource), componentRules) is null);
+
+        RuleSet nonMalwareRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "STEAMALERT-STEAMWRAP-20261201", Sha256 = h1, Malware = false },
+                new() { Id = "STEAMALERT-LNKSETUP-20261201", Sha256 = h2, Malware = false }
+            ]
+        };
+        Check("Embedded Core 跨版本证明: 2 个资源均为 Malware=false 时必须返回 null",
+            Inspect(EmbeddedHostFixture(unknownCore), nonMalwareRules) is null &&
+            Inspect(XorEmbeddedHostFixture(unknownCore, key, XorHostCase.ValidLoadFrom), nonMalwareRules) is null);
+
+        RuleSet nonWhitelistRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "OTHER-FAMILY-1", Sha256 = h1, Malware = true },
+                new() { Id = "OTHER-FAMILY-2", Sha256 = h2, Malware = true }
+            ]
+        };
+        Check("Embedded Core 跨版本证明: 非白名单规则 ID（如 OTHER-FAMILY-1/2）必须返回 null",
+            Inspect(EmbeddedHostFixture(unknownCore), nonWhitelistRules) is null &&
+            Inspect(XorEmbeddedHostFixture(unknownCore, key, XorHostCase.ValidLoadFrom), nonWhitelistRules) is null);
+
+        byte[] missingRunCore = CrossVersionCoreFixture(includeRun: false, ("steamwrap.exe", comp1), ("LnkSetup.exe", comp2));
+        Check("Embedded Core 跨版本证明: 缺少 Run(string) 入口时即使内嵌 2 个已知恶意组件也必须返回 null",
+            Inspect(EmbeddedHostFixture(missingRunCore), componentRules) is null &&
+            Inspect(XorEmbeddedHostFixture(missingRunCore, key, XorHostCase.ValidLoadFrom), componentRules) is null);
+    }
+
+    private static byte[] CrossVersionCoreFixture(bool includeRun, params (string Name, byte[] Payload)[] resources)
+    {
+        ManagedModFixture fixture = new("inert-cross-core-" + Guid.NewGuid().ToString("N"));
+        TypeBuilder type = fixture.DefineGuardedType("SteamAlertCore.Core");
+        if (includeRun)
+            type.DefineMethod("Run", MethodAttributes.Public | MethodAttributes.Static, typeof(void), [typeof(string)]).GetILGenerator().Emit(OpCodes.Ret);
+        type.CreateType();
+        return fixture.EmitWithResources(null, resources);
     }
 }

@@ -12130,6 +12130,12 @@ DER SHA-256：{3}
   <data name="Rule.STEAMALERT-IFEO-SETUP-20261201.evidence" xml:space="preserve"><value>精确命中内嵌的 SA_Setup.exe 安装器，负责释放 SteamIfeoLoader.exe 并写入 steam.exe 的 IFEO Debugger 注册表劫持项。</value></data>
   <data name="Rule.STEAMALERT-IFEO-LOADER-20261201.label" xml:space="preserve"><value>SteamAlert IFEO 调试器劫持加载器（SteamIfeoLoader.exe）</value></data>
   <data name="Rule.STEAMALERT-IFEO-LOADER-20261201.evidence" xml:space="preserve"><value>精确命中 SteamIfeoLoader.exe，通过 Image File Execution Options Debugger 劫持 steam.exe 启动并强制注入远程调试参数。</value></data>
+  <data name="Rule.STEAMALERT-MOD-LOADER-20261203.label" xml:space="preserve"><value>RimWorld 工坊假红信下载器（DuskHaven.dll，2026-12-03 样本）</value></data>
+  <data name="Rule.STEAMALERT-MOD-LOADER-20261203.evidence" xml:space="preserve"><value>继承 Verse.Mod，通过 Win32 API 下载释放 Application Frame Host.exe 至 SteamAlertDemo 与 Windows\Caches 缓存并配置 Run 键与启动快捷方式。</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261203.label" xml:space="preserve"><value>SteamAlert 假红信驻留宿主 v1.9.93（2026-12-03 样本）</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261203.evidence" xml:space="preserve"><value>精确命中已核验的 ApplicationFrameHost_1.9.93.exe（亦伪装为 Caches\cs_* 副本），XOR 解密内嵌核心载荷并调用 SteamAlertCore.Core.Run。</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261203.label" xml:space="preserve"><value>SteamAlert 假红信核心载荷 v1.9.93（2026-12-03 样本）</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261203.evidence" xml:space="preserve"><value>精确命中解密后的 SteamAlertCore.dll（v1.9.93），含假客服页面、CDP 注入、SecurityHealthHost Run 键及 LnkSetup/SA_Setup 组件。</value></data>
   <data name="SteamConfig.IfeoTitle" xml:space="preserve"><value>Steam 主程序被 IFEO Debugger 映像劫持</value></data>
   <data name="SteamConfig.IfeoDescription" xml:space="preserve"><value>注册表 Image File Execution Options（IFEO）中的 Debugger 项正在拦截 steam.exe 启动并重定向至其他程序。</value></data>
   <data name="SteamConfig.IfeoHandling" xml:space="preserve"><value>记录原始值以支持撤回后，仅删除 steam.exe 的 IFEO Debugger 劫持项。</value></data>

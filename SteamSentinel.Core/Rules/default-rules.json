@@ -1,8 +1,38 @@
 {
   "schemaVersion": "1",
-  "version": "2026.12.01.1",
-  "publishedAtUtc": "2026-12-01T00:00:00Z",
+  "version": "2026.12.03.1",
+  "publishedAtUtc": "2026-12-03T00:00:00Z",
   "knownHashes": [
+    {
+      "id": "STEAMALERT-MOD-LOADER-20261203",
+      "sha256": "A75A6F906859059EED9E34B5CD3651483A983257C06D9DA1FF3B7D94BC25BF67",
+      "label": "RimWorld 工坊假红信下载器（DuskHaven.dll，2026-12-03 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "继承 Verse.Mod，通过 Win32 API 下载释放 Application Frame Host.exe 至 SteamAlertDemo 与 Windows\\Caches 缓存并配置 Run 键与启动快捷方式。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-MOD-LOADER-20261203.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-MOD-LOADER-20261203.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-RESIDENT-20261203",
+      "sha256": "9D5380FAAC3D4AC7F8F4FD4FDBB7409645F8BD8699448F7790E9D6E406EDA901",
+      "label": "SteamAlert 假红信驻留宿主 v1.9.93（2026-12-03 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中已核验的 ApplicationFrameHost_1.9.93.exe（亦伪装为 Caches\\cs_* 副本），XOR 解密内嵌核心载荷并调用 SteamAlertCore.Core.Run。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261203.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261203.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-CORE-20261203",
+      "sha256": "92ECA7E9ECA78588DEEEBBAE9DB657410BB222B0BD59F8434B34EBB3FF930888",
+      "label": "SteamAlert 假红信核心载荷 v1.9.93（2026-12-03 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中解密后的 SteamAlertCore.dll（v1.9.93），含假客服页面、CDP 注入、SecurityHealthHost Run 键及 LnkSetup/SA_Setup 组件。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261203.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261203.evidence", "Arguments": [] }
+    },
     {
       "id": "STEAMALERT-RESIDENT-20261201",
       "sha256": "9E97E5464CC047C7E99620C577C676331213F9536CD2E8D6B09B99D52752E05F",

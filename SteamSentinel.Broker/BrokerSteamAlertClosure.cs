@@ -64,7 +64,7 @@ internal sealed partial class BrokerEngine
         }
         SteamAlertClosureScope scope = BuildSteamAlertClosureScope(scopeSeeds, _steamLayout, resident,
             SteamAlertInstallation.UpdaterDirectory, directory => EnumerateClosureFiles(directory, "*.ps1", MaximumClosureScripts),
-            SteamAlertInstallation.DeskMateDirectory);
+            SteamAlertInstallation.DeskMateDirectory, SteamAlertInstallation.CachesDirectory);
         foreach (string path in scope.CandidateFiles)
         {
             if (reads.ContainsKey(path)) continue;
@@ -75,6 +75,8 @@ internal sealed partial class BrokerEngine
             // review when their bytes are unknown. They must never be silently skipped.
             AddSteamAlertClosureIdentity(identities, path, current.Hash);
         }
+        if (scope.Installed)
+            CollectResurrectionCacheClosureCore(scope.CachesDirectory, identities, reads, ref bytes);
         bool inspectRuntime = scope.Installed || family.Any(action => action.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess);
         IReadOnlyList<PowerShellScriptHostSnapshot> hosts = inspectRuntime &&
             identities.Values.Concat(scopeSeeds.Values).Any(SteamAlertWatchdog.IsScriptHash)
@@ -193,10 +195,10 @@ internal sealed partial class BrokerEngine
 
     internal static SteamAlertClosureScope BuildSteamAlertClosureScope(IReadOnlyDictionary<string, string> seeds,
         SteamLayout layout, string resident, string updater, Func<string, IReadOnlyList<string>> enumerateScripts,
-        string? deskMate = null)
+        string? deskMate = null, string? caches = null)
     {
         bool installed = seeds.Any(pair => SteamAlertWatchdog.RoleForHash(pair.Value) is { } role &&
-            ContentDiscovery.IsLocalSafePath(pair.Key) && SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater, deskMate));
+            ContentDiscovery.IsLocalSafePath(pair.Key) && SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater, deskMate, caches));
         HashSet<string> candidates = seeds.Keys.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (installed)
         {
@@ -218,7 +220,7 @@ internal sealed partial class BrokerEngine
             }
         }
         if (candidates.Count > MaximumClosureFiles) throw WatchdogClosureFailure();
-        return new(installed, resident, updater, candidates.ToArray(), deskMate);
+        return new(installed, resident, updater, candidates.ToArray(), deskMate, caches);
     }
 
     internal static void AddSteamAlertClosureIdentity(IDictionary<string, string> identities, string path, string? hash)
@@ -230,11 +232,37 @@ internal sealed partial class BrokerEngine
         identities[path] = hash;
     }
 
+    internal static void CollectResurrectionCacheClosure(string? cachesDirectory, IDictionary<string, string> identities, ref long bytes) =>
+        CollectResurrectionCacheClosureCore(cachesDirectory, identities, null, ref bytes);
+
+    internal static bool TryAddResurrectionCacheIdentity(IDictionary<string, string> identities, string path, string? hash)
+    {
+        if (SteamAlertWatchdog.RoleForHash(hash) != SteamAlertWatchdog.PayloadRole) return false;
+        AddSteamAlertClosureIdentity(identities, path, hash);
+        return true;
+    }
+
+    private static void CollectResurrectionCacheClosureCore(string? cachesDirectory, IDictionary<string, string> identities,
+        IDictionary<string, ClosureFileRead>? reads, ref long bytes)
+    {
+        if (string.IsNullOrWhiteSpace(cachesDirectory)) return;
+        foreach (string path in EnumerateClosureFiles(cachesDirectory, "cs_*", MaximumClosureHandoffs))
+        {
+            string fullPath = Path.GetFullPath(path);
+            if (reads is not null && reads.ContainsKey(fullPath)) continue;
+            ClosureFileRead? current = ReadClosureFile(fullPath, 16 * 1024 * 1024, false, ref bytes);
+            if (current is null) continue;
+            if (reads is not null) reads[fullPath] = current;
+            // Windows\Caches 属于系统共享目录：仅已知恶意驻留载荷纳入闭合检查，未知或正常 cs_* 文件必须静默跳过。
+            TryAddResurrectionCacheIdentity(identities, fullPath, current.Hash);
+        }
+    }
+
     internal static bool IsSteamAlertHandoffInScope(SteamAlertUpdateHandoffDescriptor descriptor, IReadOnlyDictionary<string, string> identities,
         SteamAlertClosureScope scope, SteamLayout layout) =>
         new[] { descriptor.TargetExe, descriptor.StagedExe, descriptor.BackupExe }.Any(path =>
             identities.Any(pair => SteamAlertWatchdog.RoleForHash(pair.Value) == SteamAlertWatchdog.PayloadRole && PathsEquivalent(pair.Key, path)) ||
-            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory, scope.DeskMateDirectory));
+            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory, scope.DeskMateDirectory, scope.CachesDirectory));
 
     private static IReadOnlyList<string> EnumerateClosureFiles(string directory, string pattern, int maximum)
     {
@@ -436,5 +464,5 @@ internal sealed partial class BrokerEngine
 }
 
 internal sealed record SteamAlertClosureScope(bool Installed, string ResidentDirectory, string UpdaterDirectory,
-    IReadOnlyList<string> CandidateFiles, string? DeskMateDirectory = null);
+    IReadOnlyList<string> CandidateFiles, string? DeskMateDirectory = null, string? CachesDirectory = null);
 internal sealed record SteamAlertClosureRunEntry(string Hive, string View, string Key, string Name, string Command);

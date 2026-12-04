@@ -50,6 +50,7 @@ public sealed partial class RelatedArtifactScanner
     private string _residentDirectory = SteamAlertInstallation.ResidentDirectory;
     private string _updaterDirectory = SteamAlertInstallation.UpdaterDirectory;
     private string? _deskMateDirectory = SteamAlertInstallation.DeskMateDirectory;
+    private string? _cachesDirectory = SteamAlertInstallation.CachesDirectory;
     private bool _installedFamilyScope;
     private readonly HashSet<string> _explicitFileTargets = new(StringComparer.OrdinalIgnoreCase);
 
@@ -71,7 +72,7 @@ public sealed partial class RelatedArtifactScanner
 
     internal async Task<RelatedArtifactExpansion> ExpandLocalAsync(IEnumerable<Finding> selectedFindings, ScanReport report, CancellationToken token,
         long maximumVerificationBytes, bool requestExplicitFileTargets, SteamLayout? layout, string residentDirectory,
-        string? updaterDirectory = null, string? handoffDirectory = null, string? deskMateDirectory = null)
+        string? updaterDirectory = null, string? handoffDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null)
     {
         RelatedArtifactScanner session = new(rules, _liveProbeMode)
         {
@@ -79,6 +80,7 @@ public sealed partial class RelatedArtifactScanner
             _residentDirectory = residentDirectory,
             _updaterDirectory = updaterDirectory ?? SteamAlertInstallation.UpdaterDirectory,
             _deskMateDirectory = SteamAlertInstallation.ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory),
+            _cachesDirectory = SteamAlertInstallation.ResolveCachesDirectory(residentDirectory, updaterDirectory, cachesDirectory),
             _handoffDirectory = handoffDirectory ?? Path.GetTempPath()
         };
         Finding[] selected = selectedFindings.Take(257).ToArray();
@@ -218,17 +220,7 @@ public sealed partial class RelatedArtifactScanner
             {
                 _installedFamilyScope = true;
                 familyLayout ??= layout ?? SteamLocator.Discover();
-                foreach (string role in SteamAlertInstallation.FamilyRoles)
-                    foreach (string peer in SteamAlertInstallation.ProbePaths(role, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory))
-                    {
-                        if (candidates.Contains(peer) || !File.Exists(peer)) continue;
-                        if (candidates.Count >= 64)
-                        { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
-                        string? hash = await HashAsync(peer, report, token);
-                        if (hash is not null && MatchesFamilyRole(peer, hash, role)) candidates.Add(peer);
-                    }
-                foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory).Take(64 - candidates.Count))
-                    candidates.Add(Path.GetFullPath(peer.Target));
+                await AddInstalledFamilyPeersAsync(candidates, familyLayout, residentDirectory, report, token);
             }
             foreach (Finding seed in selected)
             {
@@ -240,26 +232,9 @@ public sealed partial class RelatedArtifactScanner
                 if ((seed.RuleId == SteamAlertEmbeddedEvidence.RuleId || seed.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode) &&
                     ReadEmbeddedProof(seedPath, identity.Hash) is null) continue;
                 familyLayout ??= layout ?? SteamLocator.Discover();
-                if (!SteamAlertInstallation.IsInstalled(role, seedPath, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory)) continue;
+                if (!SteamAlertInstallation.IsInstalled(role, seedPath, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)) continue;
                 _installedFamilyScope = true;
-                foreach (string targetRole in SteamAlertInstallation.FamilyRoles)
-                    foreach (string peer in SteamAlertInstallation.ProbePaths(targetRole, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory))
-                    {
-                        token.ThrowIfCancellationRequested();
-                        if (candidates.Contains(peer) || !File.Exists(peer)) continue;
-                        if (candidates.Count >= 64)
-                        { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
-                        string? hash = await HashAsync(peer, report, token);
-                        if (hash is not null && MatchesFamilyRole(peer, hash, targetRole))
-                            candidates.Add(peer);
-                    }
-                foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory))
-                {
-                    string peerPath = Path.GetFullPath(peer.Target);
-                    if (candidates.Count >= 64 && !candidates.Contains(peerPath))
-                    { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
-                    candidates.Add(peerPath);
-                }
+                await AddInstalledFamilyPeersAsync(candidates, familyLayout, residentDirectory, report, token);
                 await AddInstalledScriptPeersAsync(candidates, report, token);
                 report.AddScopeNote(MessageText.Create("SteamAlert.Plan.ModSources"));
                 break;
@@ -281,7 +256,7 @@ public sealed partial class RelatedArtifactScanner
             Finding? source = sources.Where(f => string.Equals(RelatedArtifactRelations.FileHash(f), hash, StringComparison.OrdinalIgnoreCase))
                 .OrderByDescending(IsActionableFileSource).ThenByDescending(f => f.Score).FirstOrDefault();
             if (source is null && !_known.ContainsKey(hash) &&
-                !(SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) && ReadEmbeddedProof(path, hash) is not null))
+                !(IsEmbeddedProofCandidatePath(path) && ReadEmbeddedProof(path, hash) is not null))
             { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.15") + path); continue; }
             Finding? current = RegisterVerifiedFileFinding(path, hash, source);
             if (current is not null && (RemediationEvidencePolicy.CanRemediate(current) || !report.Findings.Any(f => f.Id == source?.Id)))
@@ -292,7 +267,7 @@ public sealed partial class RelatedArtifactScanner
 
         if (familyLayout is not null && SteamSecurityScanner.IsCurrentUserReport(input) &&
             _proofs.Values.Any(f => SteamAlertInstallation.IsFamilyFile(f, _known) &&
-                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory)))
+                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)))
         {
             ScanReport scripts = new();
             foreach (string steamRoot in familyLayout.SteamRoots)
@@ -310,7 +285,7 @@ public sealed partial class RelatedArtifactScanner
         }
 
         if (familyLayout is not null && _proofs.Values.Any(f => SteamAlertInstallation.FamilyRole(f.RuleId) == SteamAlertInstallation.ResidentRule &&
-            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory)))
+            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)))
             foreach (string patch in _previous.Where(f => f.RuleId == "STEAM-UI-LOOPBACK-SCRIPT" && f.ReasonCode == "SteamAlertResidentCorrelated" &&
                 f.Category == FindingCategory.Steam && ContentDiscovery.IsLocalSafePath(f.Target) &&
                 familyLayout.SteamRoots.Any(root => ContentDiscovery.IsWithin(f.Target, Path.Combine(root, "steamui")) ||
@@ -371,7 +346,7 @@ public sealed partial class RelatedArtifactScanner
              !string.Equals(RelatedArtifactRelations.FileHash(source), hash, StringComparison.OrdinalIgnoreCase))) return null;
         bool known = _known.TryGetValue(hash, out HashRule? knownRule);
         bool requestsEmbedded = !known && (source?.RuleId == SteamAlertEmbeddedEvidence.RuleId ||
-            source is null && SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory));
+            source is null && IsEmbeddedProofCandidatePath(path));
         SteamAlertEmbeddedProof? embedded = requestsEmbedded ? ReadEmbeddedProof(path, hash) : null;
         if (requestsEmbedded && embedded is null || source is null && !known && embedded is null) return null;
         bool actionable = known || embedded is not null || source is not null && IsActionableFileSource(source);
@@ -415,9 +390,47 @@ public sealed partial class RelatedArtifactScanner
         (RelatedArtifactRelations.SupportsHeuristicEntry(proof) || allowEmbedded && RelatedArtifactRelations.SupportsBoundEntry(proof, _residentDirectory, _deskMateDirectory)) &&
         BoundContentEvidence.IsDirectInvocation(Environment.ExpandEnvironmentVariables(command), path);
 
+    private bool IsEmbeddedProofCandidatePath(string path) =>
+        SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) ||
+        SteamAlertInstallation.IsResurrectionCachePath(path, _residentDirectory, _updaterDirectory, _cachesDirectory);
+
+    private async Task AddInstalledFamilyPeersAsync(HashSet<string> candidates, SteamLayout familyLayout,
+        string residentDirectory, ScanReport report, CancellationToken token)
+    {
+        foreach (string targetRole in SteamAlertInstallation.FamilyRoles)
+            foreach (string peer in SteamAlertInstallation.ProbePaths(targetRole, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory))
+            {
+                token.ThrowIfCancellationRequested();
+                if (candidates.Contains(peer) || !File.Exists(peer)) continue;
+                if (candidates.Count >= 64)
+                { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
+                string? hash = await HashAsync(peer, report, token);
+                if (hash is not null && MatchesFamilyRole(peer, hash, targetRole))
+                    candidates.Add(peer);
+            }
+        foreach (string cachePeer in SteamAlertInstallation.DiscoverResurrectionCachePaths(residentDirectory, _updaterDirectory, _cachesDirectory))
+        {
+            token.ThrowIfCancellationRequested();
+            string peer = Path.GetFullPath(cachePeer);
+            if (candidates.Contains(peer) || !File.Exists(peer)) continue;
+            if (candidates.Count >= 64)
+            { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
+            string? hash = await HashAsync(peer, report, token);
+            if (hash is not null && MatchesFamilyRole(peer, hash, SteamAlertInstallation.ResidentRule))
+                candidates.Add(peer);
+        }
+        foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory))
+        {
+            string peerPath = Path.GetFullPath(peer.Target);
+            if (candidates.Count >= 64 && !candidates.Contains(peerPath))
+            { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
+            candidates.Add(peerPath);
+        }
+    }
+
     private bool MatchesFamilyRole(string path, string hash, string role) =>
         _known.TryGetValue(hash, out HashRule? rule) && SteamAlertInstallation.FamilyRole(rule.Id) == role ||
-        role == SteamAlertInstallation.ResidentRule && SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) &&
+        role == SteamAlertInstallation.ResidentRule && IsEmbeddedProofCandidatePath(path) &&
         ReadEmbeddedProof(path, hash) is not null;
 
     private SteamAlertEmbeddedProof? ReadEmbeddedProof(string path, string hash)

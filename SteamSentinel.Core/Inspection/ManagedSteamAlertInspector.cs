@@ -55,16 +55,31 @@ internal static class ManagedSteamAlertInspector
 
         internal bool HasModDownloader()
         {
+            int interfaceImplCount = _metadata.GetTableRowCount(TableIndex.InterfaceImpl);
             if (_metadata.TypeDefinitions.Count > 4096 || _metadata.MethodDefinitions.Count > 8192 ||
-                _metadata.GetTableRowCount(TableIndex.InterfaceImpl) is 0 or > 8192) return false;
+                interfaceImplCount > 8192) return false;
+            bool hasInterfaces = interfaceImplCount > 0;
             Queue<MethodDefinitionHandle> pending = new();
+            Queue<MethodDefinitionHandle> rimWorldPending = new();
             foreach (TypeDefinitionHandle handle in _metadata.TypeDefinitions)
             {
                 token.ThrowIfCancellationRequested();
                 TypeDefinition type = _metadata.GetTypeDefinition(handle);
-                if (!type.GetInterfaceImplementations().Any(i => IsMod(_metadata.GetInterfaceImplementation(i).Interface))) continue;
-                foreach (MethodDefinitionHandle method in type.GetMethods())
-                    if (_metadata.StringComparer.Equals(_metadata.GetMethodDefinition(method).Name, "Init")) pending.Enqueue(method);
+                if (hasInterfaces && type.GetInterfaceImplementations().Any(i => IsMod(_metadata.GetInterfaceImplementation(i).Interface)))
+                {
+                    foreach (MethodDefinitionHandle method in type.GetMethods())
+                        if (_metadata.StringComparer.Equals(_metadata.GetMethodDefinition(method).Name, "Init")) pending.Enqueue(method);
+                }
+                if (!type.BaseType.IsNil && IsRimWorldMod(type.BaseType))
+                {
+                    foreach (MethodDefinitionHandle method in type.GetMethods())
+                    {
+                        StringHandle methodName = _metadata.GetMethodDefinition(method).Name;
+                        if (_metadata.StringComparer.Equals(methodName, ".cctor") ||
+                            _metadata.StringComparer.Equals(methodName, ".ctor"))
+                            rimWorldPending.Enqueue(method);
+                    }
+                }
             }
             HashSet<MethodDefinitionHandle> seen = [];
             while (pending.TryDequeue(out MethodDefinitionHandle method) && seen.Count < 128)
@@ -75,6 +90,27 @@ internal static class ManagedSteamAlertInspector
                 foreach (MethodDefinitionHandle callee in facts.Calls)
                     if (!seen.Contains(callee) && pending.Count < 512) pending.Enqueue(callee);
             }
+            // 检测继承 Verse.Mod 的无接口实现下载器（如 2026-12-03 RimWorld 样本 DuskHaven.dll）。
+            bool anyDownloadApi = false, anyLaunchApi = false, anyProfileApi = false, anyExeTarget = false;
+            bool anyRunKey = false, anyRegSetApi = false, anyStartupFolder = false, anyWScriptShell = false;
+            HashSet<MethodDefinitionHandle> rimWorldSeen = [];
+            while (rimWorldPending.TryDequeue(out MethodDefinitionHandle method) && rimWorldSeen.Count < 128)
+            {
+                if (!rimWorldSeen.Add(method)) continue;
+                Facts facts = ReadMethod(method);
+                anyDownloadApi |= facts.HasDownloadApi;
+                anyLaunchApi |= facts.HasLaunchApi;
+                anyProfileApi |= facts.HasProfileApi;
+                anyExeTarget |= facts.HasExeTarget;
+                anyRunKey |= facts.RunKey;
+                anyRegSetApi |= facts.HasRegSetApi;
+                anyStartupFolder |= facts.HasStartupFolder;
+                anyWScriptShell |= facts.HasWScriptShell;
+                bool hasPersistence = (anyRunKey && anyRegSetApi) || (anyStartupFolder && anyWScriptShell);
+                if (anyDownloadApi && anyLaunchApi && hasPersistence && anyProfileApi && anyExeTarget) return true;
+                foreach (MethodDefinitionHandle callee in facts.Calls)
+                    if (!rimWorldSeen.Contains(callee) && rimWorldPending.Count < 512) rimWorldPending.Enqueue(callee);
+            }
             return false;
         }
 
@@ -84,6 +120,24 @@ internal static class ManagedSteamAlertInspector
             HandleKind.TypeDefinition => _metadata.StringComparer.Equals(_metadata.GetTypeDefinition((TypeDefinitionHandle)type).Name, "IMod"),
             _ => false
         };
+
+        /// <summary>判断类型基类是否为 RimWorld Mod 入口基类 Verse.Mod。</summary>
+        private bool IsRimWorldMod(EntityHandle baseType)
+        {
+            if (baseType.Kind == HandleKind.TypeReference)
+            {
+                TypeReference typeRef = _metadata.GetTypeReference((TypeReferenceHandle)baseType);
+                return _metadata.StringComparer.Equals(typeRef.Namespace, "Verse") &&
+                       _metadata.StringComparer.Equals(typeRef.Name, "Mod");
+            }
+            if (baseType.Kind == HandleKind.TypeDefinition)
+            {
+                TypeDefinition typeDef = _metadata.GetTypeDefinition((TypeDefinitionHandle)baseType);
+                return _metadata.StringComparer.Equals(typeDef.Namespace, "Verse") &&
+                       _metadata.StringComparer.Equals(typeDef.Name, "Mod");
+            }
+            return false;
+        }
 
         internal bool HasResidentHost()
         {
@@ -265,6 +319,14 @@ internal static class ManagedSteamAlertInspector
                     facts.CefFlag |= literal.Contains("-cef-enable-debugging", StringComparison.OrdinalIgnoreCase);
                     facts.Steam |= literal.Equals("Steam", StringComparison.OrdinalIgnoreCase) || literal.EndsWith(@"\steam.exe", StringComparison.OrdinalIgnoreCase);
                     facts.Evaluate |= literal.Contains("Runtime.evaluate", StringComparison.Ordinal);
+                    facts.HasProfileApi |= literal.Equals("LOCALAPPDATA", StringComparison.OrdinalIgnoreCase) ||
+                        literal.Equals("APPDATA", StringComparison.OrdinalIgnoreCase) ||
+                        literal.Contains("%LOCALAPPDATA%", StringComparison.OrdinalIgnoreCase) ||
+                        literal.Contains("%APPDATA%", StringComparison.OrdinalIgnoreCase);
+                    facts.HasExeTarget |= literal.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ||
+                        literal.Contains("SteamAlertDemo", StringComparison.OrdinalIgnoreCase);
+                    facts.HasStartupFolder |= literal.Contains(@"Start Menu\Programs\Startup", StringComparison.OrdinalIgnoreCase);
+                    facts.HasWScriptShell |= literal.Equals("WScript.Shell", StringComparison.OrdinalIgnoreCase);
                 }
                 if (code is 0x28 or 0x6f or 0x73 or 0xfe06 or 0xfe07)
                 {
@@ -280,14 +342,28 @@ internal static class ManagedSteamAlertInspector
                             if (!import.Module.IsNil)
                             {
                                 StringHandle module = _metadata.GetModuleReference(import.Module).Name;
-                                if (NativeApi(module, import.Name, "urlmon", "URLDownloadToFile") && Previous(4).RemoteUrl &&
-                                    Previous(3).LoadLocal is int download && facts.Executables.Contains(download)) facts.Downloaded.Add(download);
-                                if (NativeApi(module, import.Name, "shell32", "ShellExecute") && Previous(4).LoadLocal is int launch &&
-                                    facts.Downloaded.Contains(launch)) facts.LaunchesDownload = true;
+                                if (NativeApi(module, import.Name, "urlmon", "URLDownloadToFile"))
+                                {
+                                    facts.HasDownloadApi = true;
+                                    if (Previous(4).RemoteUrl && Previous(3).LoadLocal is int download && facts.Executables.Contains(download))
+                                        facts.Downloaded.Add(download);
+                                }
+                                if (NativeApi(module, import.Name, "shell32", "ShellExecute"))
+                                {
+                                    facts.HasLaunchApi = true;
+                                    if (Previous(4).LoadLocal is int launch && facts.Downloaded.Contains(launch))
+                                        facts.LaunchesDownload = true;
+                                }
+                                if (NativeApi(module, import.Name, "kernel32", "CreateProcess"))
+                                    facts.HasLaunchApi = true;
+                                if (NativeApi(module, import.Name, "shell32", "SHGetFolderPath"))
+                                    facts.HasProfileApi = true;
+                                if (NativeApi(module, import.Name, "advapi32", "RegSetValueEx"))
+                                    facts.HasRegSetApi = true;
                             }
                         }
                     }
-                    else if (target.Kind == HandleKind.MemberReference && code is 0x28 or 0x6f)
+                    else if (target.Kind == HandleKind.MemberReference && code is 0x28 or 0x6f or 0x73)
                     {
                         MemberReference member = _metadata.GetMemberReference((MemberReferenceHandle)target);
                         if (member.Parent.Kind == HandleKind.TypeReference)
@@ -295,26 +371,37 @@ internal static class ManagedSteamAlertInspector
                             TypeReference owner = _metadata.GetTypeReference((TypeReferenceHandle)member.Parent);
                             bool Api(string ns, string type, string name) => _metadata.StringComparer.Equals(owner.Namespace, ns) &&
                                 _metadata.StringComparer.Equals(owner.Name, type) && _metadata.StringComparer.Equals(member.Name, name);
-                            current.ProfilePath = Api("System", "Environment", "GetFolderPath") && Previous(1) is { Code: 0x1f or 0x20, Operand: 26 or 28 };
-                            if (Api("System.IO", "Path", "Combine") && Previous(1).Literal is string leaf && !Path.IsPathRooted(leaf) &&
-                                !leaf.Split('\\', '/').Contains("..", StringComparer.Ordinal))
+                            if (code is 0x28 or 0x6f)
                             {
-                                current.ProfilePath = Previous(2).ProfilePath || Previous(2).LoadLocal is int local && facts.ProfilePaths.Contains(local);
-                                current.Executable = current.ProfilePath && leaf.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                                current.ProfilePath = Api("System", "Environment", "GetFolderPath") && Previous(1) is { Code: 0x1f or 0x20, Operand: 26 or 28 };
+                                if (Api("System.IO", "Path", "Combine") && Previous(1).Literal is string leaf && !Path.IsPathRooted(leaf) &&
+                                    !leaf.Split('\\', '/').Contains("..", StringComparer.Ordinal))
+                                {
+                                    current.ProfilePath = Previous(2).ProfilePath || Previous(2).LoadLocal is int local && facts.ProfilePaths.Contains(local);
+                                    current.Executable = current.ProfilePath && leaf.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
+                                }
+                                if (Api("System.Net", "WebClient", "DownloadFile") && Previous(2).RemoteUrl &&
+                                    Previous(1).LoadLocal is int download && facts.Executables.Contains(download)) facts.Downloaded.Add(download);
+                                if (Api("System.Diagnostics", "Process", "Start") && IsStaticSingleArgument(member) &&
+                                    Previous(1).LoadLocal is int launch && facts.Downloaded.Contains(launch))
+                                    facts.LaunchesDownload = true;
+                                if (Api("System.Reflection", "Assembly", "GetManifestResourceStream") && Previous(1).Literal is string name && facts.ResourceNames.Count < 8)
+                                    facts.ResourceNames.Add(name);
+                                facts.LoadsAssembly |= facts.ResourceNames.Count != 0 &&
+                                    (Api("System.Reflection", "Assembly", "Load") || Api("System.Reflection", "Assembly", "LoadFrom"));
+                                facts.InvokesMethod |= facts.LoadsAssembly && (Api("System.Reflection", "MethodBase", "Invoke") || Api("System.Reflection", "MethodInfo", "Invoke"));
+                                facts.SetRegistryValue |= Api("Microsoft.Win32", "RegistryKey", "SetValue");
+                                facts.ConnectSocket |= Api("System.Net.WebSockets", "ClientWebSocket", "ConnectAsync");
+                                facts.SendSocket |= Api("System.Net.WebSockets", "WebSocket", "SendAsync") || Api("System.Net.WebSockets", "ClientWebSocket", "SendAsync");
+
+                                facts.HasDownloadApi |= Api("System.Net", "WebClient", "DownloadFile") ||
+                                    Api("System.Net", "WebRequest", "Create");
+                                facts.HasLaunchApi |= Api("System.Diagnostics", "Process", "Start");
+                                facts.HasProfileApi |= Api("System", "Environment", "GetFolderPath");
+                                facts.HasRegSetApi |= Api("Microsoft.Win32", "RegistryKey", "SetValue");
                             }
-                            if (Api("System.Net", "WebClient", "DownloadFile") && Previous(2).RemoteUrl &&
-                                Previous(1).LoadLocal is int download && facts.Executables.Contains(download)) facts.Downloaded.Add(download);
-                            if (Api("System.Diagnostics", "Process", "Start") && IsStaticSingleArgument(member) &&
-                                Previous(1).LoadLocal is int launch && facts.Downloaded.Contains(launch))
-                                facts.LaunchesDownload = true;
-                            if (Api("System.Reflection", "Assembly", "GetManifestResourceStream") && Previous(1).Literal is string name && facts.ResourceNames.Count < 8)
-                                facts.ResourceNames.Add(name);
-                            facts.LoadsAssembly |= facts.ResourceNames.Count != 0 &&
-                                (Api("System.Reflection", "Assembly", "Load") || Api("System.Reflection", "Assembly", "LoadFrom"));
-                            facts.InvokesMethod |= facts.LoadsAssembly && (Api("System.Reflection", "MethodBase", "Invoke") || Api("System.Reflection", "MethodInfo", "Invoke"));
-                            facts.SetRegistryValue |= Api("Microsoft.Win32", "RegistryKey", "SetValue");
-                            facts.ConnectSocket |= Api("System.Net.WebSockets", "ClientWebSocket", "ConnectAsync");
-                            facts.SendSocket |= Api("System.Net.WebSockets", "WebSocket", "SendAsync") || Api("System.Net.WebSockets", "ClientWebSocket", "SendAsync");
+                            facts.HasDownloadApi |= _metadata.StringComparer.Equals(owner.Namespace, "System.Net.Http") &&
+                                _metadata.StringComparer.Equals(owner.Name, "HttpClient");
                         }
                     }
                 }
@@ -375,6 +462,7 @@ internal static class ManagedSteamAlertInspector
         internal readonly HashSet<int> ProfilePaths = [], Executables = [], Downloaded = [];
         internal readonly HashSet<string> ResourceNames = new(StringComparer.Ordinal);
         internal bool LaunchesDownload, LoadsAssembly, InvokesMethod, RunKey, SetRegistryValue, CefFlag, Steam, Evaluate, ConnectSocket, SendSocket;
+        internal bool HasDownloadApi, HasLaunchApi, HasProfileApi, HasExeTarget, HasRegSetApi, HasStartupFolder, HasWScriptShell;
     }
 
     private static int ReadOperand(ref BlobReader il, OperandType type)

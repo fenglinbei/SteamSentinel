@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.4.5] - 2026-12-04
+
+- **规则集升级至 `2026.12.03.1`（新增 2026-12-03 RimWorld 创意工坊 `3849926760` 投毒变种检测与处置规则）**：
+  - 覆盖 `DuskHaven.dll`、`ApplicationFrameHost_1.9.93.exe` 与 `SteamAlertCore.dll v1.9.93` 等投毒变种组件。
+- **跨版本内嵌已知恶意家族组件双因子静态证明（`SteamAlertEmbeddedEvidence`）**：
+  - 新增跨版本内嵌已知恶意家族组件的双因子静态证明，解决载荷高频重编译后降级为只读提示而无法直接清理的问题。
+- **补齐断网复活缓存发现、联动展开与 Broker 闭合校验**：
+  - 完整覆盖 `%LOCALAPPDATA%\Microsoft\Windows\Caches\cs_*` 断网复活缓存的扫描发现、联动展开及 Broker 闭合校验链路。
+- **扩展托管深层行为链检测（`ManagedSteamAlertInspector`）**：
+  - 新增支持 RimWorld `Verse.Mod` 基类与 Win32 P/Invoke 下载驻留行为链检测，全量自检门禁基线更新至 **4098** 项。
+
 ## 0.4.4 修复非自动继承目录隔离校验误报与处置失败详情展示 — 自签名预发布 - 2026-12-04
 
 - **修复非自动继承（非 `AI`）传统 ACL 文件隔离安全校验误报（`BrokerFileMetadata`）**：

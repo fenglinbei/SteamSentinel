@@ -360,33 +360,93 @@ public static class SteamAlertEmbeddedEvidence
         private string? VerifyCoreBytes(ReadOnlySpan<byte> data)
         {
             if (data.Length < 128 || data.Length > MaximumResourceBytes) return null;
+            if (data[0] != (byte)'M' || data[1] != (byte)'Z') return null;
             string hash = Convert.ToHexString(SHA256.HashData(data));
-            if (!rules.KnownHashes.Any(rule =>
-                rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" or "STEAMALERT-CORE-20261201" && rule.Malware &&
-                rule.Sha256.Equals(hash, StringComparison.OrdinalIgnoreCase))) return null;
-            using PEReader core = new(ImmutableArray.Create(data));
-            if (!core.HasMetadata || core.PEHeaders.CorHeader is not { MetadataDirectory.Size: > 0 and <= 2 * 1024 * 1024 }) return null;
-            MetadataReader payload = core.GetMetadataReader(MetadataReaderOptions.None);
-            if (payload.TypeDefinitions.Count > 4096 || payload.MethodDefinitions.Count > 8192) return null;
-            Types types = new(payload);
-            int methods = 0;
-            foreach (TypeDefinitionHandle typeHandle in payload.TypeDefinitions)
+            bool exactCoreMatch = rules.KnownHashes.Any(rule =>
+                rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" or "STEAMALERT-CORE-20261201" or "STEAMALERT-CORE-20261203" &&
+                rule.Malware && rule.Sha256.Equals(hash, StringComparison.OrdinalIgnoreCase));
+            try
             {
-                TypeDefinition type = payload.GetTypeDefinition(typeHandle);
-                if (!payload.StringComparer.Equals(type.Namespace, "SteamAlertCore") || !payload.StringComparer.Equals(type.Name, "Core")) continue;
-                foreach (MethodDefinitionHandle methodHandle in type.GetMethods())
+                using PEReader core = new(ImmutableArray.Create(data));
+                if (!core.HasMetadata || core.PEHeaders.CorHeader is not { MetadataDirectory.Size: > 0 and <= 2 * 1024 * 1024 }) return null;
+                MetadataReader payload = core.GetMetadataReader(MetadataReaderOptions.None);
+                if (payload.TypeDefinitions.Count > 4096 || payload.MethodDefinitions.Count > 8192) return null;
+                Types types = new(payload);
+                int methods = 0;
+                foreach (TypeDefinitionHandle typeHandle in payload.TypeDefinitions)
                 {
-                    MethodDefinition method = payload.GetMethodDefinition(methodHandle);
-                    if (!payload.StringComparer.Equals(method.Name, "Run") || !method.Attributes.HasFlag(MethodAttributes.Public)) continue;
-                    MethodSignature<string> signature = method.DecodeSignature(types, (object?)null);
-                    // GetMethod(string) 必须解析到唯一公开静态的 Run(string)。
-                    if (!method.Attributes.HasFlag(MethodAttributes.Static) || signature.Header.IsGeneric || signature.Header.IsInstance ||
-                        signature.ReturnType != "System.Void" || !signature.ParameterTypes.SequenceEqual(["System.String"]) || method.RelativeVirtualAddress == 0) return null;
-                    methods++;
+                    TypeDefinition type = payload.GetTypeDefinition(typeHandle);
+                    if (!payload.StringComparer.Equals(type.Namespace, "SteamAlertCore") || !payload.StringComparer.Equals(type.Name, "Core")) continue;
+                    foreach (MethodDefinitionHandle methodHandle in type.GetMethods())
+                    {
+                        MethodDefinition method = payload.GetMethodDefinition(methodHandle);
+                        if (!payload.StringComparer.Equals(method.Name, "Run") || !method.Attributes.HasFlag(MethodAttributes.Public)) continue;
+                        MethodSignature<string> signature = method.DecodeSignature(types, (object?)null);
+                        // GetMethod(string) 必须解析到唯一公开静态的 Run(string)。
+                        if (!method.Attributes.HasFlag(MethodAttributes.Static) || signature.Header.IsGeneric || signature.Header.IsInstance ||
+                            signature.ReturnType != "System.Void" || !signature.ParameterTypes.SequenceEqual(["System.String"]) || method.RelativeVirtualAddress == 0) return null;
+                        methods++;
+                    }
+                }
+                if (methods != 1) return null;
+                return exactCoreMatch || HasConfirmedEmbeddedFamilyResources(core, payload) ? hash : null;
+            }
+            catch (Exception error) when (error is BadImageFormatException or ArgumentException or InvalidOperationException or OverflowException or IndexOutOfRangeException)
+            {
+                return null;
+            }
+        }
+
+        /// <summary>
+        /// 跨版本内嵌资源双因子静态证明：当 Core 整包哈希因重编译变化而未精确命中时，
+        /// 要求除唯一 Run(string) 入口外，还内嵌至少 2 个不同已确认的家族恶意组件资源。
+        /// </summary>
+        private bool HasConfirmedEmbeddedFamilyResources(PEReader core, MetadataReader payload)
+        {
+            const int maximumSingleResourceBytes = 2 * 1024 * 1024;
+            if (payload.ManifestResources.Count is < 2 or > 64) return false;
+            DirectoryEntry directory = core.PEHeaders.CorHeader!.ResourcesDirectory;
+            if (directory.RelativeVirtualAddress <= 0 || directory.Size < 4 || directory.Size > MaximumBytes) return false;
+            PEMemoryBlock block = core.GetSectionData(directory.RelativeVirtualAddress);
+            int available = Math.Min(directory.Size, block.Length);
+            if (available < 4) return false;
+            int totalBytes = 0;
+            HashSet<string> matchedComponents = new(StringComparer.OrdinalIgnoreCase);
+            foreach (ManifestResourceHandle handle in payload.ManifestResources)
+            {
+                token.ThrowIfCancellationRequested();
+                ManifestResource resource = payload.GetManifestResource(handle);
+                if (!resource.Implementation.IsNil || resource.Offset < 0 || resource.Offset > available - 4) continue;
+                int offset = (int)resource.Offset;
+                int length = block.GetReader(offset, 4).ReadInt32();
+                if (length is < 128 or > maximumSingleResourceBytes || length > available - offset - 4 ||
+                    length > MaximumResourceBytes - totalBytes) continue;
+                totalBytes += length;
+                ImmutableArray<byte> resourceBytes = block.GetContent(offset + 4, length);
+                string resourceHash = Convert.ToHexString(SHA256.HashData(resourceBytes.AsSpan()));
+                if (rules.KnownHashes.Any(rule => rule.Malware && IsKnownSteamAlertEmbeddedComponentRule(rule.Id) &&
+                    rule.Sha256.Equals(resourceHash, StringComparison.OrdinalIgnoreCase)) &&
+                    matchedComponents.Add(resourceHash) && matchedComponents.Count >= 2)
+                {
+                    return true;
                 }
             }
-            return methods == 1 ? hash : null;
+            return false;
         }
+
+        private static bool IsKnownSteamAlertEmbeddedComponentRule(string id) => id is
+            "STEAMALERT-STEAMWRAP-20261201" or
+            "STEAMALERT-LNKSETUP-20261201" or
+            "STEAMALERT-IFEO-SETUP-20261201" or
+            "STEAMALERT-IFEO-LOADER-20261201" or
+            "STEAMALERT-WATCHDOG-NOBOM" or
+            "STEAMALERT-UPDATER-NOBOM" or
+            "STEAMALERT-LAUNCHER-NOBOM" or
+            "STEAMALERT-WATCHDOG-20261201-NOBOM" or
+            "STEAMALERT-WATCHDOG" or
+            "STEAMALERT-UPDATER" or
+            "STEAMALERT-LAUNCHER" or
+            "STEAMALERT-WATCHDOG-20261201";
 
         /// <summary>从入口类型静态构造函数解析通过 FieldRVA 初始化的只读静态字节数组密钥。</summary>
         private void LoadStaticByteArrayKeys()

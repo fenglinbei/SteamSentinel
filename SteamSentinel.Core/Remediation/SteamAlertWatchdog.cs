@@ -23,6 +23,8 @@ public static class SteamAlertWatchdog
     public const string LnkSetupHash = "260D4B8024BF847DDC12AEF30030CC8631E0BBB977E06911870B6323A6A3DE41";
     public const string IfeoSetupHash = "93782B92BD3DDE097CDCAAABD4F4BF4118151A0989E4500B1855784951B0E0BA";
     public const string IfeoLoaderHash = "E72629FEDDC97E6CD145FC5D6788E43E548BD60F0768B43BC05E80B30E722F8C";
+    public const string RimWorldModLoader20261203Hash = "A75A6F906859059EED9E34B5CD3651483A983257C06D9DA1FF3B7D94BC25BF67";
+    public const string ApplicationFrameHost20261203Hash = "9D5380FAAC3D4AC7F8F4FD4FDBB7409645F8BD8699448F7790E9D6E406EDA901";
 
     private static readonly IReadOnlyDictionary<string, string> Roles = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
     {
@@ -39,6 +41,8 @@ public static class SteamAlertWatchdog
         [LnkSetupHash] = PayloadRole,
         [IfeoSetupHash] = PayloadRole,
         [IfeoLoaderHash] = PayloadRole,
+        [ApplicationFrameHost20261203Hash] = PayloadRole,
+        [RimWorldModLoader20261203Hash] = LoaderRole,
         ["86E0D69C3F7A0B376D88BFDF9DBEFDDA314541A8389FB66E399E4DD2A06C290B"] = PayloadRole,
         ["20510416665705F7D3B55DE60F22B6072295B8A5BFB51139FE972E916B53F272"] = LoaderRole
     };
