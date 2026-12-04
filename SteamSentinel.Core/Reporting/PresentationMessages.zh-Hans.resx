@@ -11782,6 +11782,18 @@ DER SHA-256：{3}
   <data name="Scope.UnsupportedMetadata" xml:space="preserve">
     <value>此文件包含无法完整恢复的数据流或特殊属性，当前仅支持检查，已保留原文件。</value>
   </data>
+  <data name="Scope.UnsupportedMetadata.Attributes" xml:space="preserve">
+    <value>此文件包含无法完整恢复的特殊文件属性（{0}），当前仅支持检查，已保留原文件。</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.ExtendedAttributes" xml:space="preserve">
+    <value>此文件包含无法完整恢复的 NTFS 扩展属性（{0} 字节），当前仅支持检查，已保留原文件。</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.AlternateStream" xml:space="preserve">
+    <value>此文件包含无法完整恢复的备用数据流（{0}），当前仅支持检查，已保留原文件。</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.SystemAclAce" xml:space="preserve">
+    <value>此文件包含无法完整恢复的系统审计 ACL 条目（AceType：{0}），当前仅支持检查，已保留原文件。</value>
+  </data>
   <data name="Scope.MetadataUnavailable" xml:space="preserve">
     <value>无法读取或验证此文件的原始安全信息，已保留原文件。</value>
   </data>

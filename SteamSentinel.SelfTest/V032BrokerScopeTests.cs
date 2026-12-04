@@ -135,6 +135,7 @@ internal static partial class Program
         await ScopeRoundtripAsync(fixture, Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
             "0.3.2 Broker Program Files quarantine-restore", withSecurityMetadata: false);
         await ScopeMetadataInheritanceMatrixAsync(fixture);
+        await ScopeResourceAttributeRoundtripAsync(fixture);
         await ScopeLateStreamAsync(fixture);
         await ScopeDownloadZoneIdentifierRoundtripAsync(fixture);
         await ScopeReadOnlyCancellationAsync(fixture);
@@ -414,13 +415,19 @@ internal static partial class Program
         using (SafeFileHandle handle = File.OpenHandle(file, FileMode.Open, FileAccess.Write, FileShare.Read))
             status = ScopeNtSetEaFile(handle, out _, ea, (uint)ea.Length);
         bool refused = false;
+        string eaErrorMessage = string.Empty;
         if (status == 0)
         {
             RemediationPlan plan = new() { Mode = RemediationMode.Aggressive, ExplicitFileTargetsRequested = true, Actions = [await ScopeFileActionAsync(file, RemediationActionType.QuarantineFile, userSelectedRisk: true)] };
             try { await new BrokerEngine(new FixtureTrustStore(null), new FixtureIncidentStateSecurity()).PrepareForConfirmationAsync(plan); }
-            catch (UnauthorizedAccessException) { refused = true; }
+            catch (UnauthorizedAccessException ex)
+            {
+                refused = true;
+                eaErrorMessage = ex.Message;
+            }
         }
         Check("0.3.2 Broker extended attributes retain original before mutation", status == 0 && refused &&
+            eaErrorMessage.Contains(ea.Length.ToString(), StringComparison.Ordinal) &&
             await File.ReadAllTextAsync(file) == "Inert extended-attribute fixture.");
 
         if (status == 0)
@@ -434,13 +441,99 @@ internal static partial class Program
         await File.WriteAllTextAsync(unknownAdsFile, "Inert unknown ADS fixture.");
         await File.WriteAllTextAsync(unknownAdsFile + ":inert_unknown", "unknown-stream-data");
         bool unknownAdsRefused = false;
+        string unknownAdsMessage = string.Empty;
         try
         {
             RemediationPlan adsPlan = new() { ExplicitFileTargetsRequested = true, Actions = [await ScopeFileActionAsync(unknownAdsFile, RemediationActionType.QuarantineFile)] };
             await new BrokerEngine(new FixtureTrustStore(null), new FixtureIncidentStateSecurity()).PrepareForConfirmationAsync(adsPlan);
         }
-        catch (UnauthorizedAccessException) { unknownAdsRefused = true; }
-        Check("0.3.2 Broker 自动范围仍拒绝非 Zone.Identifier 未知 ADS", unknownAdsRefused);
+        catch (UnauthorizedAccessException ex)
+        {
+            unknownAdsRefused = true;
+            unknownAdsMessage = ex.Message;
+        }
+        Check("0.3.2 Broker 自动范围仍拒绝非 Zone.Identifier 未知 ADS 并保留具体流名诊断",
+            unknownAdsRefused && unknownAdsMessage.Contains(":inert_unknown:$DATA", StringComparison.Ordinal));
+    }
+
+    private static async Task ScopeResourceAttributeRoundtripAsync(string evidence)
+    {
+        string sid = WindowsIdentity.GetCurrent().User!.Value;
+        foreach (bool autoInheritedSacl in new[] { false, true })
+        {
+            string gate = $"0.4.6 Broker 完整保留并往返恢复 NTFS 资源属性 RA ACE (autoInheritedSacl={autoInheritedSacl})";
+            string directory = Path.Combine(evidence, "ra-roundtrip-" + Guid.NewGuid().ToString("N"));
+            Directory.CreateDirectory(directory);
+            new DirectoryInfo(directory).SetAccessControl(MachineStateSecurity.BuildProtectedDirectorySecurity());
+            string file = Path.Combine(directory, "inert-ra-sample.zip");
+            string backup = Path.Combine(evidence, "inert-ra-" + Guid.NewGuid().ToString("N") + ".quarantined");
+            const string contents = "Inert NTFS RA (IMAGELOAD) quarantine-restore fixture. Never executed.";
+            try
+            {
+                await File.WriteAllTextAsync(file, contents);
+                using (BrokerRestorePrivilege security = BrokerRestorePrivilege.EnableSecurity())
+                using (BrokerRestorePrivilege restore = BrokerRestorePrivilege.EnableWhenAvailable())
+                {
+                    RawSecurityDescriptor descriptor = new($"O:{sid}G:BAD:P(A;;FA;;;{sid})(A;;FA;;;BA)S:P(RA;;;;;WD;(\"IMAGELOAD\",TU,0x0,1))");
+                    if (autoInheritedSacl)
+                    {
+                        descriptor.DiscretionaryAcl = new RawSecurityDescriptor(new FileInfo(file)
+                            .GetAccessControl(AccessControlSections.Access).GetSecurityDescriptorBinaryForm(), 0).DiscretionaryAcl;
+                    }
+                    byte[] bytes = new byte[descriptor.BinaryLength];
+                    descriptor.GetBinaryForm(bytes, 0);
+                    if (!ScopeSetFileSecurity(file, 1 | 2 | 4 | 8 | 0x10 | 0x20, bytes))
+                        throw new Win32Exception(Marshal.GetLastWin32Error(), "Cannot set inert RA fixture security.");
+                    if (autoInheritedSacl)
+                    {
+                        ScopeSetFixtureAutoInheritance(file, descriptor.DiscretionaryAcl!, discretionary: true, protect: false);
+                        byte[] aclBytes = new byte[descriptor.SystemAcl!.BinaryLength];
+                        descriptor.SystemAcl.GetBinaryForm(aclBytes, 0);
+                        IntPtr buffer = Marshal.AllocHGlobal(aclBytes.Length);
+                        try
+                        {
+                            Marshal.Copy(aclBytes, 0, buffer, aclBytes.Length);
+                            uint error = ScopeSetNamedSecurityInfo(file, 1, 8 | 0x10 | 0x20 | 0x10000000u,
+                                IntPtr.Zero, IntPtr.Zero, IntPtr.Zero, buffer);
+                            if (error != 0) throw new Win32Exception(checked((int)error), "Cannot set auto-inherited RA SACL.");
+                        }
+                        finally { Marshal.FreeHGlobal(buffer); }
+                    }
+                }
+
+                RemediationAction action = await ScopeFileActionAsync(file, RemediationActionType.QuarantineFile);
+                RemediationPlan plan = new() { ExplicitFileTargetsRequested = true, Actions = [action] };
+                BrokerEngine engine = new(new FixtureTrustStore(null), new FixtureIncidentStateSecurity());
+                BrokerFileScopeAuthorization prepared = (await engine.PrepareForConfirmationAsync(plan))!;
+                VerifiedBrokerFileTarget verified = prepared.Targets.Single();
+                engine.ConfirmFileTargets(plan, prepared);
+                prepared.BeginExecution(plan);
+                QuarantineRecord record = await BrokerEngine.QuarantineExplicitFileAsync(action, prepared, backup,
+                    (_, _) => Task.CompletedTask, ScopeProtectPayload, CancellationToken.None);
+                bool quarantined = !File.Exists(file) && File.Exists(backup) && record.ExplicitFileAuthorization;
+                await BrokerEngine.RestoreExplicitFileAsync(record, CancellationToken.None);
+                BrokerFileMetadata restored;
+                await using (SecureFileLease lease = SecureFileLease.OpenWithSecurity(file))
+                    restored = BrokerFileMetadata.CaptureLocked(lease.Handle);
+                Check(gate, quarantined && !File.Exists(backup) &&
+                    await File.ReadAllTextAsync(file) == contents &&
+                    verified.Metadata == restored &&
+                    restored.SecurityDescriptor.Contains("(RA;", StringComparison.Ordinal) &&
+                    restored.SecurityDescriptor.Contains("IMAGELOAD", StringComparison.Ordinal));
+            }
+            catch (Exception ex)
+            {
+                if (ex.Data["ScopeMetadataDiagnostic"] is string diagnostic)
+                    await File.WriteAllTextAsync(Path.Combine(evidence, $"ra-diagnostic-{autoInheritedSacl}.json"), diagnostic);
+                Check(gate + " [" + ex.GetType().Name + ": " + ex.Message + "]", false);
+            }
+            finally
+            {
+                if (File.Exists(file)) { File.SetAttributes(file, FileAttributes.Normal); File.Delete(file); }
+                if (Directory.Exists(directory)) Directory.Delete(directory, recursive: false);
+                if (File.Exists(backup)) File.Delete(backup);
+            }
+        }
     }
 
     private static async Task ScopeDownloadZoneIdentifierPreparedAsync(string fixture)

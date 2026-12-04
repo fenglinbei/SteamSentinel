@@ -2,7 +2,7 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.5 预发布版**，规则版本为 `2026.12.03.1`。本版在 0.4.4 修复非自动继承传统 ACL 安全描述符跨阶段漂移误报及优化处置失败详情展示的基础上，新增 2026-12-03 RimWorld 创意工坊（`3849926760`）投毒变种检测与处置规则（`DuskHaven.dll`、`ApplicationFrameHost_1.9.93.exe`、`SteamAlertCore.dll v1.9.93`），扩展 `SteamAlertEmbeddedEvidence` 跨版本内嵌已知恶意家族组件双因子静态证明以支持高频重编译变种直接清理，补齐 `%LOCALAPPDATA%\Microsoft\Windows\Caches\cs_*` 断网复活缓存发现、联动展开与 Broker 闭合校验，并在 `ManagedSteamAlertInspector` 中支持 RimWorld `Verse.Mod` 基类与 Win32 P/Invoke 下载驻留行为链检测；全量自检门禁基线更新至 **4098** 项。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.6 预发布版**，规则版本为 `2026.12.03.1`。本版在 0.4.5 的基础上重点修复了自定义目录样本因携带 NTFS 系统资源属性 ACE（`RA` / `AceType = 18`）被 Broker 拒杀的问题，完善 `ATTRIBUTE_SECURITY_INFORMATION (0x20)` 读取、保存、写回与往返校验；同时细化了特殊属性/EA/未知 ADS/不支持 ACE 类型的具体报错诊断，并修复批次在执行前准备阶段失败（`NotStarted`）时自动弹窗与结果列未透传底层异常且重复展示通用文案的问题；全量自检门禁基线更新至 **4103** 项。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 

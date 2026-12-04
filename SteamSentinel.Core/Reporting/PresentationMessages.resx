@@ -11782,6 +11782,18 @@ Open the report now? You can review it before sharing it for troubleshooting.</v
   <data name="Scope.UnsupportedMetadata" xml:space="preserve">
     <value>This file has streams or special attributes that cannot be fully restored. Inspection is supported; the original is retained.</value>
   </data>
+  <data name="Scope.UnsupportedMetadata.Attributes" xml:space="preserve">
+    <value>This file has special attributes ({0}) that cannot be fully restored. Inspection is supported; the original is retained.</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.ExtendedAttributes" xml:space="preserve">
+    <value>This file has NTFS extended attributes ({0} bytes) that cannot be fully restored. Inspection is supported; the original is retained.</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.AlternateStream" xml:space="preserve">
+    <value>This file has an alternate data stream ({0}) that cannot be fully restored. Inspection is supported; the original is retained.</value>
+  </data>
+  <data name="Scope.UnsupportedMetadata.SystemAclAce" xml:space="preserve">
+    <value>This file has unsupported SACL entries (AceType: {0}) that cannot be fully restored. Inspection is supported; the original is retained.</value>
+  </data>
   <data name="Scope.MetadataUnavailable" xml:space="preserve">
     <value>The original file security information could not be read or verified; the original is retained.</value>
   </data>

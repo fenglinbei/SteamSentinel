@@ -15,6 +15,14 @@ internal static class BrokerScopeText
     internal static MessageText NotAuthorized => MessageText.Create("Scope.NotAuthorized");
     internal static MessageText HardLinks => MessageText.Create("Scope.HardLinks");
     internal static MessageText UnsupportedMetadata => MessageText.Create("Scope.UnsupportedMetadata");
+    internal static MessageText UnsupportedAttributes(string attributeMask) =>
+        MessageText.Create("Scope.UnsupportedMetadata.Attributes", DiagnosticValue(attributeMask));
+    internal static MessageText UnsupportedExtendedAttributes(uint bytes) =>
+        MessageText.Create("Scope.UnsupportedMetadata.ExtendedAttributes", bytes.ToString(CultureInfo.InvariantCulture));
+    internal static MessageText UnsupportedAlternateStream(string streamName) =>
+        MessageText.Create("Scope.UnsupportedMetadata.AlternateStream", DiagnosticValue(streamName));
+    internal static MessageText UnsupportedSystemAclAce(string aceTypes) =>
+        MessageText.Create("Scope.UnsupportedMetadata.SystemAclAce", DiagnosticValue(aceTypes));
     internal static MessageText MetadataUnavailable => MessageText.Create("Scope.MetadataUnavailable");
     internal static MessageText RestoreMetadataInvalid => MessageText.Create("Scope.RestoreMetadataInvalid");
     internal static MessageText ProtectedPath => MessageText.Create("Scope.ProtectedPath");

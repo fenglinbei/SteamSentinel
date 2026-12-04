@@ -459,6 +459,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
     {
         Dictionary<Guid, RemediationActionResult> results = session.Results.SelectMany(r => r.Actions).GroupBy(a => a.ActionId).ToDictionary(g => g.Key, g => g.Last());
         RemediationResultPresentation.TargetPresentationIndex? presentation = null;
+        Dictionary<Guid, RemediationRunResult>? runsByActionId = null;
         foreach (RemediationTargetOutcome target in session.Targets.Where(t => t.ActionIds.Count > 0))
         {
             var executed = target.ActionIds.Where(results.ContainsKey).Select(id => results[id]).ToArray();
@@ -477,11 +478,57 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             else if (target.MissingActions.Count > 0)
                 target.SetState(RemediationTargetState.PartiallyIncluded, ReasonCodes.ActionsNotIncluded, target.ReasonDetailsText);
             else if (executed.Length < target.ActionIds.Count)
-                target.SetState(RemediationTargetState.NotExecuted, session.InterruptionReasonCode ?? ReasonCodes.WaitingBatches, session.InterruptionText);
+            {
+                string reasonCode = session.InterruptionReasonCode ?? ReasonCodes.WaitingBatches;
+                runsByActionId ??= BuildRunsByActionId(session);
+                MessageText[] runErrors = CollectTargetRunErrors(target, runsByActionId);
+                MessageText? details = runErrors.Length > 0
+                    ? MessageText.Join("\n", runErrors).RedactSecrets().Limit(RemediationResultPresentation.MaximumTargetSummaryCharacters)
+                    : string.Equals(session.InterruptionText.OriginalText, MessageText.Status(reasonCode).OriginalText, StringComparison.Ordinal)
+                        ? null
+                        : session.InterruptionText;
+                target.SetState(RemediationTargetState.NotExecuted, reasonCode, details);
+            }
             else if (executed.Any(a => a.VerificationStatus is not (RemediationVerificationStatus.Verified or RemediationVerificationStatus.NoResidual)))
                 target.SetState(RemediationTargetState.ReviewRequired, ReasonCodes.VerificationIncomplete, MessageText.Join("\n", executed.Select(a => a.VerificationSummaryText)));
             else target.SetState(RemediationTargetState.Completed, ReasonCodes.ActionsVerified);
         }
+    }
+
+    private static Dictionary<Guid, RemediationRunResult> BuildRunsByActionId(RemediationBatchSession session)
+    {
+        Dictionary<Guid, RemediationRunResult> map = [];
+        if (session.Results.Count == 0 || session.Plans.Count == 0) return map;
+        Dictionary<Guid, RemediationRunResult> latestRuns = [];
+        foreach (RemediationRunResult run in session.Results)
+            latestRuns[run.PlanId] = run;
+        foreach (RemediationPlan plan in session.Plans)
+        {
+            if (!latestRuns.TryGetValue(plan.PlanId, out RemediationRunResult? run)) continue;
+            foreach (RemediationAction action in plan.Actions)
+                map[action.ActionId] = run;
+        }
+        return map;
+    }
+
+    private static MessageText[] CollectTargetRunErrors(RemediationTargetOutcome target,
+        IReadOnlyDictionary<Guid, RemediationRunResult> runsByActionId)
+    {
+        if (runsByActionId.Count == 0) return [];
+        HashSet<Guid> seenRuns = [];
+        List<MessageText> errors = [];
+        foreach (Guid actionId in target.ActionIds)
+        {
+            if (!runsByActionId.TryGetValue(actionId, out RemediationRunResult? run) || !seenRuns.Add(run.PlanId)) continue;
+            foreach (MessageText error in run.ErrorTexts)
+            {
+                if (string.IsNullOrWhiteSpace(error.OriginalText)) continue;
+                if (errors.Any(existing => string.Equals(existing.OriginalText, error.OriginalText, StringComparison.Ordinal))) continue;
+                errors.Add(error);
+                if (errors.Count >= 4) return [.. errors];
+            }
+        }
+        return [.. errors];
     }
 
     public static async Task ExecuteAsync(RemediationBatchSession session,

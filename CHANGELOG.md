@@ -1,5 +1,17 @@
 # Changelog
 
+## [0.4.6] - 2026-12-04
+
+- **支持 NTFS 资源属性 SACL ACE（`RA` / `AceType = 18`）完整隔离与回滚（`BrokerFileMetadata`）**：
+  - 将 `SecurityInformation` 扩展包含 `ATTRIBUTE_SECURITY_INFORMATION (0x20)`，并在 `ReadSecurityDescriptor` 白名单中放行 `SYSTEM_RESOURCE_ATTRIBUTE_ACE_TYPE (18)`，解决自定义目录中携带系统资源属性（如 `S:AI(RA;;;;;WD;("IMAGELOAD",TU,0x0,1))`）的文件被执行前预检误拒的问题；
+  - 同步升级 `Apply` 与 `RestoreAutoInheritedAcl`：当原始 `SACL` 包含资源属性 ACE 时，在 `SetFileSecurity` 与 `SetSecurityInfo` 阶段一并传递 `0x20` 并完成严格往返核验；
+  - 新增 `ScopeResourceAttributeRoundtripAsync`（同时覆盖常规与 `D:AI + S:AI` 自动继承共存场景）回归测试。
+- **细化元数据不兼容诊断信息（`BrokerScopeText`）**：
+  - 新增 `Scope.UnsupportedMetadata.Attributes`、`ExtendedAttributes`、`AlternateStream` 与 `SystemAclAce` 双语诊断资源，在拒杀无法恢复的文件时直接汇报具体不支持的文件属性掩码、EA 字节数、未知 ADS 流名或 `AceType` 编号。
+- **修复批次执行前失败（`NotStarted`）错误展示与重复文案问题（`RemediationBatchPlanner` / `MainWindow`）**：
+  - 修复 `RemediationBatchPlanner.RefreshOutcomes` 在目标因前置准备/校验失败处于 `NotExecuted` 时仅展示通用中断提示、隐藏 `run.Errors` 真实异常且导致同一句 `BatchIncomplete` 重复显示两遍的问题；
+  - 优化 `RemediationTargetOutcome.Reason` 主次文案去重逻辑及 `MainWindow.FormatIncompleteTargetDetails` 弹窗级错误提取，新增中英文及旧记录回归测试，全量自检门禁基线更新至 **4103** 项。
+
 ## [0.4.5] - 2026-12-04
 
 - **规则集升级至 `2026.12.03.1`（新增 2026-12-03 RimWorld 创意工坊 `3849926760` 投毒变种检测与处置规则）**：

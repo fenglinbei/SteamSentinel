@@ -82,8 +82,22 @@ public sealed class RemediationTargetOutcome
     [JsonIgnore]
     public string Reason
     {
-        get => string.Join("\n", new[] { ReasonMessage is null ? LegacyReason : StatusPresentation.Format(ReasonMessage), ReasonDetailsText.Display }
-            .Where(s => !string.IsNullOrWhiteSpace(s)));
+        get
+        {
+            string? primary = ReasonMessage is null ? LegacyReason : StatusPresentation.Format(ReasonMessage);
+            string? details = ReasonDetailsText.Display;
+            if (string.IsNullOrWhiteSpace(primary)) return details ?? string.Empty;
+            if (string.IsNullOrWhiteSpace(details)) return primary;
+            // 若补充详情与主状态文案完全一致或以主状态文案开头，避免在界面弹窗和表格中重复输出同一句话。
+            string trimmedPrimary = primary.Trim();
+            string trimmedDetails = details.Trim();
+            if (trimmedDetails.Equals(trimmedPrimary, StringComparison.Ordinal))
+                return primary;
+            if (trimmedDetails.StartsWith(trimmedPrimary + "\n", StringComparison.Ordinal) ||
+                trimmedDetails.StartsWith(trimmedPrimary + "\r\n", StringComparison.Ordinal))
+                return details;
+            return primary + "\n" + details;
+        }
     }
 
     public void SetState(RemediationTargetState state, string reason, MessageText? details = null)

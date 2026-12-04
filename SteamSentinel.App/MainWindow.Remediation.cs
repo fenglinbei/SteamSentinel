@@ -394,14 +394,30 @@ public partial class MainWindow
                 : target.State == RemediationTargetState.SkippedDependency ? 2 : 1)
             .Take(16)
             .ToArray();
-        if (incomplete.Length == 0) return string.Empty;
+        string[] targetReasons = incomplete
+            .Select(target => string.IsNullOrWhiteSpace(target.Reason) ? target.Status : target.Reason)
+            .ToArray();
+        // 当批次在执行前准备阶段被拒签或部分中止而目标文案尚未包含底层异常时，直接补充批次级错误摘要。
+        string[] surfacedBatchErrors = batch.Results
+            .Where(run => !run.Success || run.Disposition != RemediationRunDisposition.Completed)
+            .SelectMany(run => run.DisplayErrors)
+            .Where(error => !string.IsNullOrWhiteSpace(error))
+            .Distinct(StringComparer.Ordinal)
+            .Where(error => !targetReasons.Any(reason => reason.Contains(error, StringComparison.Ordinal)))
+            .Take(8)
+            .ToArray();
+        if (incomplete.Length == 0 && surfacedBatchErrors.Length == 0) return string.Empty;
 
         System.Text.StringBuilder builder = new();
         builder.AppendLine();
-        foreach (RemediationTargetOutcome target in incomplete)
+        foreach (string batchError in surfacedBatchErrors)
+            builder.AppendLine(batchError);
+        if (surfacedBatchErrors.Length > 0 && incomplete.Length > 0)
+            builder.AppendLine();
+        for (int i = 0; i < incomplete.Length; i++)
         {
-            string reason = string.IsNullOrWhiteSpace(target.Reason) ? target.Status : target.Reason;
-            builder.AppendLine(DisplayText.Format("Result.TargetSummary", target.Target, target.Status, reason));
+            RemediationTargetOutcome target = incomplete[i];
+            builder.AppendLine(DisplayText.Format("Result.TargetSummary", target.Target, target.Status, targetReasons[i]));
         }
         return builder.ToString();
     }

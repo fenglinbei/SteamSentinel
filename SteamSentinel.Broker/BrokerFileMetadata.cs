@@ -11,7 +11,9 @@ namespace SteamSentinel.Broker;
 internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attributes,
     DateTimeOffset CreationTimeUtc, DateTimeOffset LastWriteTimeUtc)
 {
-    private const uint SecurityInformation = 1 | 2 | 4 | 8 | 0x10;
+    private const uint AttributeSecurityInformation = 0x20;
+    private const uint SecurityInformation = 1 | 2 | 4 | 8 | 0x10 | AttributeSecurityInformation;
+    private const int SystemResourceAttributeAceType = 18;
     private const int MaximumSecurityDescriptorBytes = 65536;
     private const FileAttributes RestorableAttributes = FileAttributes.ReadOnly | FileAttributes.Hidden |
         FileAttributes.System | FileAttributes.Archive | FileAttributes.Normal | FileAttributes.NotContentIndexed |
@@ -36,8 +38,9 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
     {
         if (!GetFileInformationByHandle(handle, out ByHandleInformation info))
             throw BrokerScopeText.Native(Marshal.GetLastWin32Error(), BrokerScopeText.MetadataUnavailable);
-        if (((FileAttributes)info.Attributes & ~RestorableAttributes) != 0)
-            throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedMetadata);
+        FileAttributes unsupportedAttributes = (FileAttributes)info.Attributes & ~RestorableAttributes;
+        if (unsupportedAttributes != 0)
+            throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedAttributes($"0x{(uint)unsupportedAttributes:X8}"));
         EnsureOnlyDefaultStream(handle);
         return new(ReadSecurityDescriptor(handle), checked((int)info.Attributes),
             new DateTimeOffset(DateTime.FromFileTimeUtc(info.Creation.ToLong())),
@@ -96,9 +99,10 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
         RawSecurityDescriptor descriptor = new(SecurityDescriptor);
         byte[] bytes = new byte[descriptor.BinaryLength];
         descriptor.GetBinaryForm(bytes, 0);
+        bool hasResourceAttributes = HasResourceAttributeAce(descriptor);
         uint information = 1 | 2 | 4;
         if (descriptor.ControlFlags.HasFlag(ControlFlags.SystemAclPresent))
-            information |= 8 | 0x10;
+            information |= 8 | 0x10 | (hasResourceAttributes ? AttributeSecurityInformation : 0u);
         // SetFileSecurity preserves legacy ACLs without imposing auto-inheritance, while
         // SetSecurityInfo converts each selected ACL to the current inheritance model.
         // Restore the complete descriptor first, then convert only originally auto-inherited
@@ -113,7 +117,7 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
                 descriptor.ControlFlags.HasFlag(ControlFlags.DiscretionaryAclProtected));
         if (descriptor.ControlFlags.HasFlag(ControlFlags.SystemAclAutoInherited))
             RestoreAutoInheritedAcl(handle, descriptor.SystemAcl, discretionary: false,
-                descriptor.ControlFlags.HasFlag(ControlFlags.SystemAclProtected));
+                descriptor.ControlFlags.HasFlag(ControlFlags.SystemAclProtected), hasResourceAttributes);
         FileScopeSafety.ValidateHandlePath(handle, boundPath);
         pathIdentity = FileScopeSafety.CaptureIdentity(boundPath);
         if (!pathIdentity.Equals(destinationIdentity, StringComparison.Ordinal))
@@ -139,7 +143,8 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
         }
     }
 
-    private static void RestoreAutoInheritedAcl(SafeFileHandle handle, RawAcl? acl, bool discretionary, bool protect)
+    private static void RestoreAutoInheritedAcl(SafeFileHandle handle, RawAcl? acl, bool discretionary, bool protect,
+        bool includeResourceAttributes = false)
     {
         IntPtr buffer = IntPtr.Zero;
         try
@@ -153,7 +158,8 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
             }
             uint information = discretionary
                 ? 4 | (protect ? 0x80000000u : 0x20000000u)
-                : 8 | 0x10 | (protect ? 0x40000000u : 0x10000000u);
+                : 8 | 0x10 | (includeResourceAttributes ? AttributeSecurityInformation : 0u) |
+                  (protect ? 0x40000000u : 0x10000000u);
             uint error = SetSecurityInfo(handle, 1, information, IntPtr.Zero, IntPtr.Zero,
                 discretionary ? buffer : IntPtr.Zero, discretionary ? IntPtr.Zero : buffer);
             if (error != 0)
@@ -161,6 +167,10 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
         }
         finally { if (buffer != IntPtr.Zero) Marshal.FreeHGlobal(buffer); }
     }
+
+    private static bool HasResourceAttributeAce(RawSecurityDescriptor descriptor) =>
+        descriptor.SystemAcl is not null &&
+        descriptor.SystemAcl.Cast<GenericAce>().Any(ace => (int)ace.AceType == SystemResourceAttributeAceType);
 
     private static string ReadSecurityDescriptor(SafeFileHandle handle)
     {
@@ -197,11 +207,19 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
             Marshal.Copy(descriptor, bytes, 0, bytes.Length);
             RawSecurityDescriptor raw = new(bytes, 0);
             if (raw.Owner is null || raw.Group is null) throw BrokerScopeText.Invalid(BrokerScopeText.MetadataUnavailable);
-            if (raw.SystemAcl is not null && raw.SystemAcl.Cast<GenericAce>().Any(ace =>
-                    (int)ace.AceType is not (2 or 3 or 7 or 8 or 13 or 14 or 15 or 16 or 17)))
-                throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedMetadata);
-            // .NET GetSddlForm(AccessControlSections.All) omits LABEL_SECURITY_INFORMATION.
-            // Include it explicitly so a mandatory integrity ACE is not lost from the snapshot.
+            if (raw.SystemAcl is not null)
+            {
+                int[] unsupportedAceTypes = raw.SystemAcl.Cast<GenericAce>()
+                    .Select(ace => (int)ace.AceType)
+                    .Where(type => type is not (2 or 3 or 7 or 8 or 13 or 14 or 15 or 16 or 17 or SystemResourceAttributeAceType))
+                    .Distinct()
+                    .Order()
+                    .ToArray();
+                if (unsupportedAceTypes.Length > 0)
+                    throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedSystemAclAce(string.Join(", ", unsupportedAceTypes)));
+            }
+            // .NET GetSddlForm(AccessControlSections.All) 同时省略 LABEL_SECURITY_INFORMATION 与 ATTRIBUTE_SECURITY_INFORMATION，
+            // 在此显式传入 0x10 | 0x20 以完整保留强制完整性标签与 NTFS 资源属性（RA）。
             if (!ConvertSecurityDescriptorToStringSecurityDescriptor(descriptor, 1, SecurityInformation,
                     out IntPtr text, out uint characters))
                 throw BrokerScopeText.Native(Marshal.GetLastWin32Error(), BrokerScopeText.MetadataUnavailable);
@@ -251,8 +269,10 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
                 throw BrokerScopeText.Invalid(BrokerScopeText.UnsupportedMetadata);
             status = unchecked((int)ioStatus.Status.ToInt64());
         }
-        if (status != 0 || ioStatus.Information.ToUInt64() != 4 || (!allowExtendedAttributes && eaBytes != 0))
+        if (status != 0 || ioStatus.Information.ToUInt64() != 4)
             throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedMetadata);
+        if (!allowExtendedAttributes && eaBytes != 0)
+            throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedExtendedAttributes(eaBytes));
         for (int size = 4096; size <= 1024 * 1024; size *= 2)
         {
             IntPtr buffer = Marshal.AllocHGlobal(size);
@@ -276,7 +296,7 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
                     string name = Marshal.PtrToStringUni(IntPtr.Add(buffer, offset + 24), nameBytes / 2)!;
                     // 忽略浏览器/即时通讯工具下载时系统附加的 Zone.Identifier (MOTW) 备用流，仍拒绝其他任意备用流。
                     if (!name.Equals("::$DATA", StringComparison.OrdinalIgnoreCase) && !IsIgnorableDownloadStream(name))
-                        throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedMetadata);
+                        throw BrokerScopeText.Denied(BrokerScopeText.UnsupportedAlternateStream(name));
                     if (next == 0) return;
                     if (next < 24 + nameBytes || next > size - offset)
                         throw BrokerScopeText.Invalid(BrokerScopeText.UnsupportedMetadata);

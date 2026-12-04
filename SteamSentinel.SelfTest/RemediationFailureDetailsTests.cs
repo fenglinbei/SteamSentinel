@@ -257,7 +257,91 @@ internal static partial class Program
             RemediationResultPresentation.DescribeTarget(oldAggregate, manyTarget).Contains(
                 DisplayText.Format("Result.TargetDetailsLimit", RemediationResultPresentation.MaximumTargetDetailActions), StringComparison.Ordinal));
         TestRemediationDependencyAttribution();
+        TestPreExecutionBatchFailureDisplay();
         TestRemediationFailureDetailsLargeBatch();
+    }
+
+    private static void TestPreExecutionBatchFailureDisplay()
+    {
+        RemediationAction zipOne = new() { Type = RemediationActionType.QuarantineFile, Target = @"I:\Inert\a.zip", ExpectedSha256 = new string('1', 64) };
+        RemediationAction zipTwo = new() { Type = RemediationActionType.QuarantineFile, Target = @"I:\Inert\b.zip", ExpectedSha256 = new string('2', 64) };
+        RemediationAction hosts = new() { Type = RemediationActionType.BlockKnownDomains, Target = "hosts" };
+        RemediationAction nextBatchFile = new() { Type = RemediationActionType.QuarantineFile, Target = @"I:\Inert\later.zip", ExpectedSha256 = new string('3', 64) };
+        RemediationPlan planOne = new() { Actions = [zipOne, zipTwo, hosts] };
+        RemediationPlan planTwo = new() { Actions = [nextBatchFile] };
+        RemediationBatchSession batch = new()
+        {
+            SelectedFindingCount = 3,
+            Plans = [planOne, planTwo],
+            Targets =
+            [
+                new() { Key = "a", Target = zipOne.Target, ActionIds = [zipOne.ActionId] },
+                new() { Key = "b", Target = zipTwo.Target, ActionIds = [zipTwo.ActionId] },
+                new() { Key = "hosts", Target = "hosts", AddedByAssociation = true, ActionIds = [hosts.ActionId] },
+                new() { Key = "later", Target = nextBatchFile.Target, ActionIds = [nextBatchFile.ActionId] }
+            ]
+        };
+        MessageText exceptionMessage = MessageText.Create("Backend.Exception", nameof(UnauthorizedAccessException),
+            MessageText.Create("Scope.UnsupportedMetadata.SystemAclAce", "99"));
+        RemediationBatchPlanner.ExecuteAsync(batch, plan =>
+        {
+            RemediationRunResult result = new()
+            {
+                PlanId = plan.PlanId,
+                Disposition = RemediationRunDisposition.NotStarted,
+                Success = false
+            };
+            result.AddError(exceptionMessage);
+            return Task.FromResult(result);
+        }).GetAwaiter().GetResult();
+
+        static int CountOccurrences(string haystack, string needle)
+        {
+            int count = 0, index = 0;
+            while ((index = haystack.IndexOf(needle, index, StringComparison.Ordinal)) >= 0)
+            {
+                count++;
+                index += needle.Length;
+            }
+            return count;
+        }
+
+        foreach (var culture in new[] { DisplayText.Chinese, DisplayText.English })
+        {
+            using IDisposable language = DisplayText.UseCulture(culture);
+            string batchIncompleteText = StatusPresentation.Text(ReasonCodes.BatchIncomplete, culture);
+            string expectedExceptionText = exceptionMessage.Display;
+            RemediationTargetOutcome firstTarget = batch.Targets[0];
+            RemediationTargetOutcome laterTarget = batch.Targets[3];
+            string modalDetails = SteamSentinel.App.MainWindow.FormatIncompleteTargetDetails(batch);
+            Check($"0.4.6 批次前置失败透传真实异常并消除重复文案 ({culture.Name})",
+                firstTarget.State == RemediationTargetState.NotExecuted &&
+                firstTarget.ReasonCode == ReasonCodes.BatchIncomplete &&
+                firstTarget.Reason.Contains(expectedExceptionText, StringComparison.Ordinal) &&
+                CountOccurrences(firstTarget.Reason, batchIncompleteText) == 1 &&
+                laterTarget.State == RemediationTargetState.NotExecuted &&
+                string.Equals(laterTarget.Reason, batchIncompleteText, StringComparison.Ordinal) &&
+                modalDetails.Contains(expectedExceptionText, StringComparison.Ordinal) &&
+                modalDetails.Contains("AceType", StringComparison.Ordinal));
+        }
+
+        RemediationTargetOutcome legacyDuplicate = new()
+        {
+            Target = @"I:\Inert\legacy.zip",
+            State = RemediationTargetState.NotExecuted,
+            ReasonCode = ReasonCodes.BatchIncomplete,
+            ReasonMessage = StatusMessage.Create(ReasonCodes.BatchIncomplete),
+            ReasonDetails = StatusPresentation.Text(ReasonCodes.BatchIncomplete, DisplayText.Chinese)
+        };
+        string legacyBatchText = StatusPresentation.Text(ReasonCodes.BatchIncomplete, DisplayText.Chinese);
+        RemediationBatchSession legacySession = new()
+        {
+            Targets = [legacyDuplicate],
+            Results = [new() { PlanId = Guid.NewGuid(), Disposition = RemediationRunDisposition.NotStarted, Success = false, Errors = ["INERT_LEGACY_UNBOUND_ERROR"] }]
+        };
+        Check("0.4.6 旧记录重复主因细节去重且弹窗补齐批次错误",
+            CountOccurrences(legacyDuplicate.Reason, legacyBatchText) == 1 &&
+            SteamSentinel.App.MainWindow.FormatIncompleteTargetDetails(legacySession).Contains("INERT_LEGACY_UNBOUND_ERROR", StringComparison.Ordinal));
     }
 
     private static void TestFirewallBestEffortDecoupling(string executable)

@@ -84,6 +84,9 @@ public sealed partial class RemediationRunResult
     [JsonIgnore]
     public IEnumerable<string> DisplayErrors => Errors.Select((text, index) =>
         MessageText.Render(ErrorMessages is not null && index < ErrorMessages.Count ? ErrorMessages[index] : null, text));
+    [JsonIgnore]
+    public IEnumerable<MessageText> ErrorTexts => Errors.Select((text, index) =>
+        new MessageText(text, ErrorMessages is not null && index < ErrorMessages.Count ? ErrorMessages[index] : null));
 }
 
 public sealed partial class WorkerMessage
