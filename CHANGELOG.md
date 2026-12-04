@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.4.4 修复非自动继承目录隔离校验误报与处置失败详情展示 — 自签名预发布 - 2026-12-04
+
+- **修复非自动继承（非 `AI`）传统 ACL 文件隔离安全校验误报（`BrokerFileMetadata`）**：
+  - 修复高层 `advapi32!GetSecurityInfo` 受线程 `SeSecurityPrivilege` 开关状态影响而对无 `AI` 标志的传统 ACL 文件动态合成 `ID` / `S:P` 标记、进而导致确认前准备阶段与执行前复验/删除后复验/回滚校验之间出现「安全描述 SHA-256 不一致」拒绝隔离样本的跨阶段漂移 Bug；
+  - 将 `BrokerFileMetadata.ReadSecurityDescriptor` 升级为通过 `ntdll!NtQuerySecurityObject` 直读文件句柄真实的磁盘安全描述符，并在 `Capture` 中将 `SeSecurityPrivilege` 收敛至仅打开 SACL 句柄，消除隔离、删除后复验、回滚及 Steam 配置回滚全链路的同类风险；
+  - 新增 `ScopeDiagnosticLegacyAclPrivilegeConsistencyAsync` 端到端回归测试，在无 `AI` 且含空 SACL 的传统 ACL 夹具上完整覆盖准备、隔离、删除复验与回滚全过程。
+- **修复「处置结果」页失败原因不可见/默认选中被跳过项的问题**：
+  - 保持「处置结果」表格既有 2 行紧凑行高不变，新增支持双击数据行直接打开「完整记录」弹窗；
+  - 处置未全部完成时自动弹出的详情窗口现在按「失败源头优先」顺序直接列出未完成目标的完整路径、状态与具体失败原因；
+  - 进入「处置结果」或点「查看详细记录」时默认优先定位首个 `Failed` 失败源头目标（而非被前置跳过的从属目标），并优化 `Ui.BatchOutcome.WarningDetail` 双语指引，自检门禁基线更新至 **4075** 项。
+
 ## 0.4.3 DeskMateHost 新变种查杀与 IFEO 映像劫持修复 — 自签名预发布 - 2026-12-01
 
 - **规则集升级至 `2026.12.01.1`**：

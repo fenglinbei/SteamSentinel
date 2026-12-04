@@ -449,7 +449,7 @@
                                 </StackPanel>
                             </DockPanel>
                             <DataGrid x:Name="BatchResultsGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"
-                                      SelectionChanged="BatchResults_SelectionChanged">
+                                      SelectionChanged="BatchResults_SelectionChanged" MouseDoubleClick="BatchResultsGrid_MouseDoubleClick">
                                 <DataGrid.Columns>
                                     <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.052}" Binding="{Binding Status}" Width="95" ElementStyle="{StaticResource GridCellText}"/>
                                     <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.053}" Binding="{Binding Target}" Width="*" MinWidth="160">

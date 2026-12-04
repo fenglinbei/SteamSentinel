@@ -12097,7 +12097,7 @@ DER SHA-256：{3}
   <data name="Ui.BatchOutcome.SuccessDetail" xml:space="preserve"><value>所有选中的问题均已清理并完成复查，详细记录已保存在下方列表。</value></data>
   <data name="Ui.BatchOutcome.SuccessSteamSelfCheckDetail" xml:space="preserve"><value>已清理假红信界面文件；点击右侧「打开 Steam 自动补全」即可让客户端自动补齐文件。</value></data>
   <data name="Ui.BatchOutcome.WarningTitle" xml:space="preserve"><value>⚠️ 修复已执行，仍有待关注项</value></data>
-  <data name="Ui.BatchOutcome.WarningDetail" xml:space="preserve"><value>部分项目未完全完成或复扫仍有残留提示，请查看下方状态或点击右侧按钮处理。</value></data>
+  <data name="Ui.BatchOutcome.WarningDetail" xml:space="preserve"><value>部分项目未完成或仍有残留，可双击条目或点「查看详细记录」。</value></data>
   <data name="Ui.BatchOutcome.ViewDetails" xml:space="preserve"><value>查看详细记录</value></data>
   <data name="Ui.BatchOutcome.SuccessModalBody" xml:space="preserve"><value>✅ 已成功修复所有问题，Steam 客户端已恢复正常，可以直接打开 Steam 使用！详细核验记录已保存在「处置结果」页中。</value></data>
   <data name="Ui.P2C.AggressiveBadge" xml:space="preserve"><value>激进模式</value></data>

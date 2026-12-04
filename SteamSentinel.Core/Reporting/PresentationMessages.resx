@@ -12097,7 +12097,7 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="Ui.BatchOutcome.SuccessDetail" xml:space="preserve"><value>All selected issues were cleaned and verified. Full records are listed below.</value></data>
   <data name="Ui.BatchOutcome.SuccessSteamSelfCheckDetail" xml:space="preserve"><value>Tampered UI files were removed. Click "Open Steam to Restore Files" on the right so Steam restores clean assets.</value></data>
   <data name="Ui.BatchOutcome.WarningTitle" xml:space="preserve"><value>⚠️ Repair finished with items needing attention</value></data>
-  <data name="Ui.BatchOutcome.WarningDetail" xml:space="preserve"><value>Some items did not finish or still need attention after rescanning. Check details below.</value></data>
+  <data name="Ui.BatchOutcome.WarningDetail" xml:space="preserve"><value>Some items failed or remain. Click View Details or double-click a row.</value></data>
   <data name="Ui.BatchOutcome.ViewDetails" xml:space="preserve"><value>View details</value></data>
   <data name="Ui.BatchOutcome.SuccessModalBody" xml:space="preserve"><value>✅ All selected issues were fixed cleanly and Steam is ready to use. Detailed verification records are saved in the Results tab.</value></data>
   <data name="Ui.P2C.AggressiveBadge" xml:space="preserve"><value>Aggressive mode</value></data>

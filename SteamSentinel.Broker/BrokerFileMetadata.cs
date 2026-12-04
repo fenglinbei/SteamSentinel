@@ -25,9 +25,11 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
     {
         if (hasSecurityAccess) return CaptureLocked(handle);
         EnsureOnlyDefaultStream(handle);
-        using BrokerRestorePrivilege securityPrivilege = BrokerRestorePrivilege.EnableSecurity();
-        using SafeFileHandle securityHandle = OpenSecurityHandle(path, handle, stage);
-        return CaptureLocked(securityHandle);
+        SafeFileHandle securityHandle;
+        using (BrokerRestorePrivilege securityPrivilege = BrokerRestorePrivilege.EnableSecurity())
+            securityHandle = OpenSecurityHandle(path, handle, stage);
+        using (securityHandle)
+            return CaptureLocked(securityHandle);
     }
 
     internal static BrokerFileMetadata CaptureLocked(SafeFileHandle handle)
@@ -162,17 +164,36 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
 
     private static string ReadSecurityDescriptor(SafeFileHandle handle)
     {
-        // Query all concrete descriptor components, including newer SACL types. The aggregate
-        // BACKUP_SECURITY_INFORMATION flag is rejected by GetSecurityInfo on supported hosts.
-        // Reject components this restoration format cannot round-trip instead of omitting them.
-        uint error = GetSecurityInfo(handle, 1, 0x000001FF, out _, out _, out _, out _, out IntPtr descriptor);
-        if (error != 0) throw BrokerScopeText.Native(checked((int)error), BrokerScopeText.MetadataUnavailable);
+        // 直接通过内核 NtQuerySecurityObject 读取持久化在磁盘上的安全描述符，
+        // 避免高层 advapi32!GetSecurityInfo 受线程 SeSecurityPrivilege 开关影响而为传统 ACL 动态合成 ID/S:P 标记导致前后哈希漂移。
+        const int statusBufferTooSmall = unchecked((int)0xC0000023);
+        int status = NtQuerySecurityObject(handle, 0x000001FF, IntPtr.Zero, 0, out uint length);
+        if (status != statusBufferTooSmall && status != 0)
+            throw BrokerScopeText.Native(checked((int)RtlNtStatusToDosError(status)), BrokerScopeText.MetadataUnavailable);
+
+        IntPtr descriptor = IntPtr.Zero;
         try
         {
-            uint length = GetSecurityDescriptorLength(descriptor);
-            if (length is < 20 or > MaximumSecurityDescriptorBytes)
+            for (int attempt = 0; attempt < 3; attempt++)
+            {
+                if (length is < 20 or > MaximumSecurityDescriptorBytes)
+                    throw BrokerScopeText.Invalid(BrokerScopeText.MetadataUnavailable);
+                uint allocated = length;
+                descriptor = Marshal.AllocHGlobal(checked((int)allocated));
+                status = NtQuerySecurityObject(handle, 0x000001FF, descriptor, allocated, out length);
+                if (status == 0) break;
+                Marshal.FreeHGlobal(descriptor);
+                descriptor = IntPtr.Zero;
+                if (status != statusBufferTooSmall)
+                    throw BrokerScopeText.Native(checked((int)RtlNtStatusToDosError(status)), BrokerScopeText.MetadataUnavailable);
+            }
+            if (descriptor == IntPtr.Zero)
                 throw BrokerScopeText.Invalid(BrokerScopeText.MetadataUnavailable);
-            byte[] bytes = new byte[length];
+
+            uint actualLength = GetSecurityDescriptorLength(descriptor);
+            if (actualLength is < 20 or > MaximumSecurityDescriptorBytes)
+                throw BrokerScopeText.Invalid(BrokerScopeText.MetadataUnavailable);
+            byte[] bytes = new byte[actualLength];
             Marshal.Copy(descriptor, bytes, 0, bytes.Length);
             RawSecurityDescriptor raw = new(bytes, 0);
             if (raw.Owner is null || raw.Group is null) throw BrokerScopeText.Invalid(BrokerScopeText.MetadataUnavailable);
@@ -194,7 +215,7 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
             }
             finally { if (text != IntPtr.Zero) _ = LocalFree(text); }
         }
-        finally { if (descriptor != IntPtr.Zero) _ = LocalFree(descriptor); }
+        finally { if (descriptor != IntPtr.Zero) Marshal.FreeHGlobal(descriptor); }
     }
 
     private static SafeFileHandle OpenSecurityHandle(string path, SafeFileHandle original, BrokerFileValidationStage stage)
@@ -314,9 +335,11 @@ internal sealed record BrokerFileMetadata(string SecurityDescriptor, int Attribu
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]
     private static extern bool SetFileInformationByHandle(SafeFileHandle file, int infoClass, ref FileBasicInformation info, uint size);
-    [DllImport("advapi32.dll", SetLastError = true)]
-    private static extern uint GetSecurityInfo(SafeFileHandle handle, int objectType, uint securityInfo,
-        out IntPtr owner, out IntPtr group, out IntPtr dacl, out IntPtr sacl, out IntPtr descriptor);
+    [DllImport("ntdll.dll")]
+    private static extern int NtQuerySecurityObject(SafeFileHandle handle, uint securityInformation,
+        IntPtr securityDescriptor, uint length, out uint lengthNeeded);
+    [DllImport("ntdll.dll")]
+    private static extern uint RtlNtStatusToDosError(int status);
     [DllImport("advapi32.dll")]
     private static extern uint SetSecurityInfo(SafeFileHandle handle, int objectType, uint securityInfo,
         IntPtr owner, IntPtr group, IntPtr dacl, IntPtr sacl);

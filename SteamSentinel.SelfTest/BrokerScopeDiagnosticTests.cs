@@ -143,6 +143,7 @@ internal static partial class Program
         }
         await ScopeDiagnosticStableAttributesAsync(fixture);
         await ScopeDiagnosticMetadataDriftAsync(fixture, contents);
+        await ScopeDiagnosticLegacyAclPrivilegeConsistencyAsync(fixture, contents);
         _scopeNativeMetadataVerified = true;
     }
 
@@ -348,5 +349,50 @@ internal static partial class Program
             }
             finally { if (File.Exists(file)) File.SetAttributes(file, FileAttributes.Normal); }
         }
+    }
+
+    private static async Task ScopeDiagnosticLegacyAclPrivilegeConsistencyAsync(string fixture, string contents)
+    {
+        // 构造不带 AI (SE_DACL_AUTO_INHERITED) 且含空 SACL (S:P / SystemAclPresent) 的传统 ACL 文件，
+        // 复现非自动继承目录（如数据盘解压目录）跨 SeSecurityPrivilege 状态时的隔离与回滚完整流程。
+        string file = Path.Combine(fixture, "legacy-acl-consistency.ps1");
+        string backup = file + ".quarantined";
+        await File.WriteAllTextAsync(file, contents);
+        string? ownerSid = WindowsIdentity.GetCurrent().User?.Value;
+        RawSecurityDescriptor legacySd = new($"O:{ownerSid ?? "BA"}G:BAD:(A;;FA;;;BA)(A;;FA;;;SY)(A;;0x1301bf;;;AU)S:P");
+        byte[] sdBytes = new byte[legacySd.BinaryLength];
+        legacySd.GetBinaryForm(sdBytes, 0);
+        using (BrokerRestorePrivilege security = BrokerRestorePrivilege.EnableSecurity())
+        {
+            if (!ScopeSetFileSecurity(file, 1 | 2 | 4 | 8 | 0x10, sdBytes))
+                throw new Win32Exception(System.Runtime.InteropServices.Marshal.GetLastWin32Error(), "Cannot initialize legacy ACL fixture.");
+        }
+
+        await using (SecureFileLease readLease = SecureFileLease.OpenWithSecurity(file))
+        {
+            BrokerFileMetadata capturedWithoutPriv = BrokerFileMetadata.CaptureLocked(readLease.Handle);
+            ControlFlags flags = new RawSecurityDescriptor(capturedWithoutPriv.SecurityDescriptor).ControlFlags;
+            BrokerFileMetadata capturedWithPriv;
+            using (BrokerRestorePrivilege security = BrokerRestorePrivilege.EnableSecurity())
+                capturedWithPriv = BrokerFileMetadata.Capture(readLease.Handle, readLease.FinalPath, hasSecurityAccess: false, BrokerFileValidationStage.Prepare);
+
+            CheckScopeDiagnostic("legacy non-AI ACL with SACL captures identically with or without SeSecurityPrivilege",
+                !flags.HasFlag(ControlFlags.DiscretionaryAclAutoInherited) &&
+                flags.HasFlag(ControlFlags.SystemAclPresent) &&
+                capturedWithPriv == capturedWithoutPriv);
+        }
+
+        RemediationAction action = await DiagnosticFileActionAsync(file, RemediationActionType.QuarantineFile);
+        BrokerFileScopeAuthorization authorization = await PrepareScopeDiagnosticAsync(action);
+        QuarantineRecord record = await BrokerEngine.QuarantineExplicitFileAsync(action, authorization, backup,
+            (_, _) => Task.CompletedTask, _ => { }, CancellationToken.None);
+        await BrokerEngine.RestoreExplicitFileAsync(record, CancellationToken.None);
+        BrokerFileMetadata restored;
+        await using (SecureFileLease restoredLease = SecureFileLease.OpenWithSecurity(file))
+            restored = BrokerFileMetadata.CaptureLocked(restoredLease.Handle);
+
+        CheckScopeDiagnostic("legacy non-AI ACL file quarantines and restores cleanly across prepare/execute/final/restore",
+            !File.Exists(backup) && await File.ReadAllTextAsync(file) == contents &&
+            restored == authorization.Targets.Single().Metadata);
     }
 }

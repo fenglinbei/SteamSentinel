@@ -2,7 +2,7 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.3 预发布版**，规则版本为 `2026.12.01.1`。本轮在 0.4.2 全链路三层安全恢复体系（自动安全退场目标 Steam 进程、本地/CDN 官方分包原位覆盖还原 `PackageRestore`、`Valve Corp.` 验签 `SteamSetup.exe` 保留游戏库兜底及安全降权自检拉起）基础上，新增对 `2026-12-01` `DeskMateHost` 变种的完整适配查杀：覆盖 `DeskMateResident.exe` 与 `watchdog.ps1` 家族守护闭包、静态 `FieldRVA` 密钥 XOR 解密 + `Assembly.LoadFrom` 内嵌核心证明、19 行 `taskkill /IM` 更新交接模板，以及 `steam.exe` IFEO `Debugger` 映像劫持的检测、可逆清除与复核。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.4 预发布版**，规则版本为 `2026.12.01.1`。本版在 0.4.3 完整适配 `2026-12-01` `DeskMateHost` 变种查杀、IFEO `Debugger` 映像劫持修复及同物理目标联动展示的基础上，通过 `NtQuerySecurityObject` 彻底修复了数据盘或解压目录（非自动继承传统 ACL）在隔离与回滚时的安全描述符哈希跨阶段漂移误报，并优化了处置失败详情弹窗、失败源头默认选中与双击查看完整记录体验。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 

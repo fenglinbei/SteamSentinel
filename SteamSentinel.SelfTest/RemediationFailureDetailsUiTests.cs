@@ -120,11 +120,17 @@ internal static partial class Program
                     typeof(MainWindow).GetField("_caseBatch", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(window, identityFailures);
                     typeof(MainWindow).GetMethod("UpdateBatchResults", BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(window, null);
                     RemediationTargetOutcome skippedExecutable = identityFailures.Targets.Single(item => item.Key == "executable");
+                    RemediationTargetOutcome failedScript = identityFailures.Targets.First(item => item.State == RemediationTargetState.Failed);
+                    string incompleteTargetDetails = MainWindow.FormatIncompleteTargetDetails(identityFailures);
+                    Check(label + " defaults selection to the first failed target rather than a skipped dependent",
+                        ReferenceEquals(grid.SelectedItem, failedScript) &&
+                        ReferenceEquals(MainWindow.SelectPreferredBatchTarget(identityFailures), failedScript) &&
+                        incompleteTargetDetails.Contains(failedScript.Target, StringComparison.Ordinal) &&
+                        incompleteTargetDetails.Contains(DisplayText.Get("Scope.IdentityChanged"), StringComparison.Ordinal));
                     grid.SelectedItem = skippedExecutable;
                     grid.ScrollIntoView(skippedExecutable);
                     layout.Refresh();
                     TextBlock? skippedStatus = grid.Columns[0].GetCellContent(skippedExecutable) as TextBlock;
-                    RemediationTargetOutcome failedScript = identityFailures.Targets.First(item => item.State == RemediationTargetState.Failed);
                     Check(label + " distinguishes failed scripts from the executable skipped because of a prerequisite",
                         skippedExecutable.State == RemediationTargetState.SkippedDependency &&
                         skippedStatus?.Text == skippedExecutable.Status && layout.IsFullyVisible(skippedStatus) &&

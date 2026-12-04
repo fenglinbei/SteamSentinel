@@ -19,6 +19,8 @@ namespace SteamSentinel.App;
 public partial class MainWindow
 {
     private RemediationBatchSession? _caseBatch;
+    private Guid? _lastUpdatedBatchSessionId;
+    private bool _lastBatchExecutionFinished;
     private ScanReport? _caseContentFollowUp;
 
     // 处置模式切换入口已从普通用户界面隐藏（默认锁定保守模式），正常流程不会展示 AggressiveModeBadge；
@@ -210,7 +212,8 @@ public partial class MainWindow
             HeaderStatusText.Text = incompleteBatch ? DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.14") : DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.15");
             HeaderDetailText.Text = batch.Summary;
             UpdateHeaderStatusTone(incompleteBatch ? HeaderStatusTone.Warning : HeaderStatusTone.Success);
-            string details = HeaderDetailText.Text + "\n" + batch.InterruptionText.Display + "\n" + BatchFollowUpText.Text + guidance;
+            string details = HeaderDetailText.Text + "\n" + batch.InterruptionText.Display + "\n" + BatchFollowUpText.Text +
+                FormatIncompleteTargetDetails(batch) + guidance;
             if (batch.Results.SelectMany(r => r.Actions).Any(a => a.Success &&
                 a.Type is RemediationActionType.QuarantineFile or RemediationActionType.QuarantineDirectory &&
                 original.Findings.Any(f => f.Category == FindingCategory.Steam && string.Equals(f.Target, a.Target, StringComparison.OrdinalIgnoreCase))))
@@ -279,11 +282,18 @@ public partial class MainWindow
             UpdateBatchOutcomeBanner();
             return;
         }
-        string? selectedKey = (BatchResultsGrid.SelectedItem as RemediationTargetOutcome)?.Key;
+        // 同一批次且执行阶段未切换时保留用户当前点击行；新批次或执行刚结束时优先定位首个失败源头。
+        bool preserveSelection = _lastUpdatedBatchSessionId == _caseBatch.SessionId &&
+                                 _lastBatchExecutionFinished == _caseBatch.ExecutionFinished;
+        string? selectedKey = preserveSelection ? (BatchResultsGrid.SelectedItem as RemediationTargetOutcome)?.Key : null;
+        _lastUpdatedBatchSessionId = _caseBatch.SessionId;
+        _lastBatchExecutionFinished = _caseBatch.ExecutionFinished;
         BatchSummaryText.Text = _caseBatch.Summary;
         BatchResultsGrid.ItemsSource = null; BatchResultsGrid.ItemsSource = _caseBatch.Targets;
-        BatchResultsGrid.SelectedItem = _caseBatch.Targets.FirstOrDefault(target => target.Key == selectedKey)
-            ?? _caseBatch.Targets.FirstOrDefault();
+        BatchResultsGrid.SelectedItem = (selectedKey is not null
+            ? _caseBatch.Targets.FirstOrDefault(target => target.Key == selectedKey)
+            : null)
+            ?? SelectPreferredBatchTarget(_caseBatch);
         UpdateBatchActionDetailsAvailability();
         UpdateSteamRecoveryActions();
         UpdateBatchOutcomeBanner();
@@ -363,9 +373,52 @@ public partial class MainWindow
                 break;
             case "view-details":
                 if (BatchResultsGrid.SelectedItem is null && _caseBatch?.Targets.Count > 0)
-                    BatchResultsGrid.SelectedItem = _caseBatch.Targets[0];
+                    BatchResultsGrid.SelectedItem = SelectPreferredBatchTarget(_caseBatch);
                 BatchActionDetails_Click(sender, e);
                 break;
+        }
+    }
+
+    /// <summary>在处置结果列表中优先定位首个失败源头目标（而非被跳过的从属项），便于一眼排查报错。</summary>
+    internal static RemediationTargetOutcome? SelectPreferredBatchTarget(RemediationBatchSession batch) =>
+        batch.Targets.FirstOrDefault(target => target.State == RemediationTargetState.Failed)
+        ?? batch.Targets.FirstOrDefault(target => target.State != RemediationTargetState.Completed)
+        ?? batch.Targets.FirstOrDefault();
+
+    /// <summary>按失败源头优先顺序提取未完成目标的完整目标名、状态与报错原因，用于处置未完成自动弹窗展示。</summary>
+    internal static string FormatIncompleteTargetDetails(RemediationBatchSession batch)
+    {
+        RemediationTargetOutcome[] incomplete = batch.Targets
+            .Where(target => target.State != RemediationTargetState.Completed)
+            .OrderBy(target => target.State == RemediationTargetState.Failed ? 0
+                : target.State == RemediationTargetState.SkippedDependency ? 2 : 1)
+            .Take(16)
+            .ToArray();
+        if (incomplete.Length == 0) return string.Empty;
+
+        System.Text.StringBuilder builder = new();
+        builder.AppendLine();
+        foreach (RemediationTargetOutcome target in incomplete)
+        {
+            string reason = string.IsNullOrWhiteSpace(target.Reason) ? target.Status : target.Reason;
+            builder.AppendLine(DisplayText.Format("Result.TargetSummary", target.Target, target.Status, reason));
+        }
+        return builder.ToString();
+    }
+
+    private void BatchResultsGrid_MouseDoubleClick(object sender, System.Windows.Input.MouseButtonEventArgs e)
+    {
+        // 仅当双击落在有效数据行且存在选中目标时弹出完整记录，避免双击表头或空白区误触发。
+        if (e.OriginalSource is not DependencyObject source) return;
+        for (DependencyObject? cursor = source; cursor is not null; cursor = VisualTreeHelper.GetParent(cursor))
+        {
+            if (cursor is DataGridRow)
+            {
+                BatchActionDetails_Click(sender, e);
+                return;
+            }
+            if (cursor is System.Windows.Controls.Primitives.DataGridColumnHeader or DataGrid)
+                return;
         }
     }
 
