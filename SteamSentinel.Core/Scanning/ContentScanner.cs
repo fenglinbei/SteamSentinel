@@ -140,6 +140,7 @@ public sealed partial class ContentScanner : IDisposable
             return;
         }
 
+        _ = ContainerBudget(report, options, cancellationToken);
         Stack<(string Directory, string? TopBucket)> pending = new();
         pending.Push((fullRoot, null));
         Dictionary<string, int> bucketPendingCounts = new(StringComparer.OrdinalIgnoreCase);
@@ -217,7 +218,7 @@ public sealed partial class ContentScanner : IDisposable
                 {
                     initializedTopBuckets = true;
                     topFiles = Directory.EnumerateFiles(directory)
-                        .Where(file => !IsExcluded(file, options.ExcludedRoots))
+                        .Where(file => !IsExcluded(file, options.ExcludedRoots) && !IsCompletedTopLevelFile(file))
                         .ToArray();
                     topTotal = immediateSubdirs.Count + topFiles.Length;
                     ReportProgressIfDue(directory, force: true);
@@ -240,7 +241,7 @@ public sealed partial class ContentScanner : IDisposable
                 int parallelism = FileParallelism(options);
                 IEnumerable<string> fileSequence = topFiles is not null
                     ? topFiles
-                    : Directory.EnumerateFiles(directory).Where(file => !IsExcluded(file, options.ExcludedRoots));
+                    : Directory.EnumerateFiles(directory).Where(file => !IsExcluded(file, options.ExcludedRoots) && !IsCompletedTopLevelFile(file));
                 foreach (string[] group in fileSequence
                     .Chunk(512).SelectMany(chunk => chunk.OrderBy(ContentPriority)).Chunk(parallelism))
                 {

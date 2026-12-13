@@ -140,7 +140,7 @@ public sealed class ScanLimitSettings
         Bytes("ContainerLimits.ReservedDiskBytes", DisplayText.Get("ScanLimitSettings.Fields.30"), 1024, 1024, DisplayText.Get("ScanLimitSettings.Fields.31"), true),
         Count("ContainerLimits.MaximumDepth", DisplayText.Get("ScanLimitSettings.Fields.32"), 4, 12, DisplayText.Get("ScanLimitSettings.Fields.33"), DisplayText.Get("ScanLimitSettings.Fields.34")),
         Count("ContainerLimits.MaximumEntries", DisplayText.Get("ScanLimitSettings.Fields.35"), 20000, 20000, DisplayText.Get("ScanLimitSettings.Fields.36")),
-        Count("ContainerLimits.MaximumNodes", DisplayText.Get("ScanLimitSettings.Fields.37"), 20000, 20000, DisplayText.Get("ScanLimitSettings.Fields.38")),
+        Count("ContainerLimits.MaximumNodes", DisplayText.Get("ScanLimitSettings.Fields.37"), 250000, 250000, DisplayText.Get("ScanLimitSettings.Fields.38")),
         Count("ContainerLimits.MaximumMetadataAttempts", DisplayText.Get("ScanLimitSettings.Fields.39"), 80000, 80000, DisplayText.Get("ScanLimitSettings.Fields.40"), DisplayText.Get("ScanLimitSettings.Fields.41")),
         Count("ContainerLimits.MaximumPasswordAttempts", DisplayText.Get("ScanLimitSettings.Fields.42"), 512, 512, DisplayText.Get("ScanLimitSettings.Fields.43"), DisplayText.Get("ScanLimitSettings.Fields.44")),
         Count("ContainerLimits.MaximumVolumes", DisplayText.Get("ScanLimitSettings.Fields.45"), 128, 128, DisplayText.Get("ScanLimitSettings.Fields.46")),

@@ -82,7 +82,10 @@ public static class ScanResourcePlanner
             long current = ScanLimitAccess.Get(options, key);
             if (minimum <= current) return;
             ScanLimitDefinition field = ScanLimitAccess.Definition(key);
-            decimal increment = request.DemandKnown ? minimum : Math.Max((decimal)minimum, current + Math.Max(1m, current / 2m));
+            bool cumulativeBudget = key is "MaximumContentBytes" or "ContainerLimits.MaximumExpandedBytes" or "ContainerLimits.MaximumWorkBytes";
+            decimal increment = request.DemandKnown && !cumulativeBudget
+                ? minimum
+                : Math.Max((decimal)minimum, current + Math.Max(1m, current / 2m));
             decimal rounded = field.Scale > 1 ? decimal.Ceiling(increment / MiB) * MiB : decimal.Ceiling(increment);
             long after = checked((long)rounded);
             ScanLimitChange change = new(key, current, after);

@@ -185,6 +185,11 @@ public sealed partial class ContentScanner
             foreach (ContainerEngineObservation engine in part.Containers!.Nodes.SelectMany(n => n.Engines).Where(e => e.Engine == "AMSI" && e.Status == ContainerStageStatus.Failed))
                 AddAmsiCoverage(report, engine.DetailText);
         if (part.Containers is null) return;
-        foreach (ContainerScanNode node in part.Containers.Nodes) { report.Containers!.Nodes.Add(node); IndexContainer(node); }
+        foreach (ContainerScanNode node in part.Containers.Nodes)
+        {
+            report.Containers!.Nodes.Add(node);
+            IndexContainer(node);
+            RecordCompletedTopLevelFile(node);
+        }
     }
 }

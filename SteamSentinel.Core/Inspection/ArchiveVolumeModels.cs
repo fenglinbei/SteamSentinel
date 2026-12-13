@@ -27,7 +27,7 @@ public sealed record ArchiveVolumeLimits
     // These two limits are snapshots of the scan's work/metadata budgets. An
     // approved increase must also reach format validation before decoding starts.
     internal bool AllowsTotalBytes(long required) => required <= MaximumTotalBytes ||
-        ScanResourceSession.Allow("ContainerLimits.MaximumWorkBytes", required);
+        ScanResourceSession.Allow("ContainerLimits.MaximumWorkBytes", required, Math.Max(0, required - 1), known: false);
     internal bool AllowsEntries(long required, bool known = true) => required <= MaximumEntries ||
         ScanResourceSession.Allow("ContainerLimits.MaximumMetadataAttempts", required, Math.Max(0, required - 1), known);
 

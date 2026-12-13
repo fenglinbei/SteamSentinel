@@ -281,6 +281,58 @@ try{
   $null=Reject {[SteamSentinelPayloadMaintenance]::RunForTestWithPrevious('RetireAndVerify',$f.root,$f.manifest,$f.manifestHash,[LegacyEntry[]]@(),$null,$prevSnap,(Hash $prevSnap),$null)} @('UnknownFile')
   AssertUnchanged $extra $hExtra
  }
+ Test 'Weak parent permissions allow fresh preflight and atomic protected installation directory creation' {
+  $f=Fixture 'weak-parent-fresh';[IO.Directory]::Delete($f.root,$true)
+  $weakParent=Join-Path $f.base 'weak-parent';[IO.Directory]::CreateDirectory($weakParent)|Out-Null
+  $f.root=Join-Path $weakParent 'app'
+  $parentSecurity=Get-Acl -LiteralPath $weakParent
+  $parentSecurity.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new([Security.Principal.SecurityIdentifier]::new('S-1-5-32-545'),[Security.AccessControl.FileSystemRights]::Write,([Security.AccessControl.InheritanceFlags]::ContainerInherit-bor[Security.AccessControl.InheritanceFlags]::ObjectInherit),[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow))
+  Set-Acl -LiteralPath $weakParent -AclObject $parentSecurity
+  $parentAcl=(Get-Acl -LiteralPath $weakParent).Sddl
+  $preflight=RunCore $f 'Preflight'
+  Check (-not(Test-Path -LiteralPath $f.root)) 'Preflight created the installation directory.'
+  Check (@($preflight|Where-Object{$_.Contains('ParentAclWarning:')-and$_.Contains('Reason=UntrustedWriteAce')-and$_.Contains('Sid=S-1-5-32-545')}).Count-eq1) 'Missing parent ACL warning.'
+  $prep=RunCore $f 'PrepareInstallDir'
+  Check (Test-Path -LiteralPath $f.root -PathType Container) 'PrepareInstallDir did not create the installation root.'
+  $rootAcl=Get-Acl -LiteralPath $f.root
+  Check ($rootAcl.AreAccessRulesProtected-and$rootAcl.Sddl.Contains('D:P')) ('Installation directory was not isolated from parent inheritance: '+$rootAcl.Sddl)
+  $usersRules=@($rootAcl.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier])|Where-Object{$_.IdentityReference.Value-eq'S-1-5-32-545'-and$_.AccessControlType-eq[Security.AccessControl.AccessControlType]::Allow-and(([int]$_.FileSystemRights)-band0x500D0156)-ne0})
+  Check ($usersRules.Count-eq0) ('Protected root ACL still allows Users write: '+$rootAcl.Sddl)
+  Check ((Get-Acl -LiteralPath $weakParent).Sddl-ceq$parentAcl) 'Parent ACL was modified.'
+  WriteBytes (Join-Path $f.root 'current.dll') (Bytes 'inert current payload, never executable')
+  WriteBytes (Join-Path $f.root 'docs\guide.txt') (Bytes 'inert guide')
+  [IO.File]::Copy($f.manifest,(Join-Path $f.root 'SHA256SUMS.txt'))
+  $null=RunCore $f 'RetireAndVerify'
+  Check ((Get-Acl -LiteralPath $weakParent).Sddl-ceq$parentAcl) 'Parent ACL changed after RetireAndVerify.'
+ }
+ Test 'Weak parent permissions still allow upgrades when existing installation root is protected' {
+  $f=Fixture 'weak-parent-protected-root';$old=AddLegacy $f
+  $rootAclBefore=Get-Acl -LiteralPath $f.root;$rootAclBefore.SetAccessRuleProtection($true,$true);Set-Acl -LiteralPath $f.root -AclObject $rootAclBefore
+  $rootSddlBefore=(Get-Acl -LiteralPath $f.root).Sddl
+  AddUsersWrite $f.base;$parentAcl=(Get-Acl -LiteralPath $f.base).Sddl
+  $null=RunCore $f 'Preflight';$null=RunCore $f 'PrepareInstallDir';$null=RunCore $f 'Retire';$null=RunCore $f 'Verify'
+  Check (-not(Test-Path -LiteralPath $old)) 'Approved old bytes remain.'
+  Check ((Get-Acl -LiteralPath $f.root).Sddl-ceq$rootSddlBefore) 'Protected root ACL was rewritten.'
+  Check ((Get-Acl -LiteralPath $f.base).Sddl-ceq$parentAcl) 'Parent ACL was modified.'
+ }
+ Test 'Weak parent permissions reject existing installation root that grants Users write and include diagnostic detail' {
+  $f=Fixture 'weak-parent-unsafe-root';$p=AddLegacy $f;$h=Hash $p
+  AddUsersWrite $f.base;AddUsersWrite $f.root;$rootSddl=(Get-Acl -LiteralPath $f.root).Sddl
+  foreach($mode in @('Preflight','PrepareInstallDir','Retire')){
+   try{$null=RunCore $f $mode;throw 'Unsafe installation root was accepted.'}catch{
+    $e=$_.Exception;while($null-ne$e-and$e.GetType().Name-ne'MaintenanceException'){$e=$e.InnerException}
+    Check ($null-ne$e-and$e.Code-eq'UnsafePermissions') ('Unexpected error: '+$_.Exception.Message)
+    Check ($e.Message.Contains('Reason=UntrustedWriteAce')-and$e.Message.Contains('Sid=S-1-5-32-545')-and$e.Message.Contains('Mask=0x')) ('Missing detailed ACL diagnostic: '+$e.Message)
+   }
+  }
+  AssertUnchanged $p $h;Check ((Get-Acl -LiteralPath $f.root).Sddl-ceq$rootSddl) 'Unsafe root ACL was rewritten.'
+ }
+ Test 'PrepareInstallDir rejects a junction installation root without altering target' {
+  $f=Fixture 'prepare-dir-junction';$target=Join-Path $f.base 'real-target';[IO.Directory]::CreateDirectory($target)|Out-Null
+  $sentinel=Join-Path $target 'sentinel.txt';WriteBytes $sentinel (Bytes 'must remain untouched');$h=Hash $sentinel
+  $link=Join-Path $f.base 'junction-app';New-Item -ItemType Junction -Path $link -Target $target|Out-Null;$f.root=$link
+  $null=Reject {RunCore $f 'PrepareInstallDir'} @('UnsafePath');AssertUnchanged $sentinel $h
+ }
 }finally{
  $clock.Stop();$failed=@($results.ToArray()|Where-Object{-not$_.passed}).Count;$passed=$results.Count-$failed
  $report=[ordered]@{schema='SteamSentinel.InstallerPayloadMaintenanceTests/1';startedUtc=$started.ToString('o');completedUtc=[DateTime]::UtcNow.ToString('o');passed=$passed;failed=$failed;skipped=0;elapsedMs=$clock.ElapsedMilliseconds;sourcePath=$source;sourceSha256=$sourceHash;testScriptSha256=(Hash $PSCommandPath);powershell=$PSVersionTable.PSVersion.ToString();fixtureRoot=$fixtureRoot;fixturesPreserved=$true;productionRootTouched=$false;vmOperated=$false;testOnlyCompilationSymbol='STEAMSENTINEL_INSTALLER_TESTS';shortPathExamples=$shortPathExamples.ToArray();tests=$results.ToArray()}

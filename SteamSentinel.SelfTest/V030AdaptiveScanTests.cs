@@ -289,5 +289,50 @@ internal static partial class Program
                 Check("自适应 动态状态和原因资源齐全 " + culture.Name, keys.All(key => DisplayText.Get(key) != key));
             }
         await TestV030ResourceDialogAsync(directory, proposal);
+
+        ScanOptions cumulativeOptions = Options(directory, ("MaximumContentBytes", 1024m));
+        ScanLimitRequest cumulativeRequest = new(Guid.NewGuid().ToString("N"), "MaximumContentBytes",
+            1024L * MiB, 1025L * MiB, 1024L * MiB, true, "workshop.wav", 128 * MiB, 0, 0, 0);
+        ScanResourceProposal cumulativeProposal = ScanResourcePlanner.Propose(cumulativeOptions, cumulativeRequest, machine);
+        Check("自适应 整轮累计哈希预算按阶梯扩增而非单文件1MiB挤牙膏",
+            cumulativeProposal.Assessment == ResourceAssessmentKind.EstimatedAvailable &&
+            cumulativeProposal.Changes.Any(c => c.LimitKey == "MaximumContentBytes" && c.After == 1536L * MiB));
+
+        string stepCorpus = Path.Combine(directory, "cumulative-step");
+        Directory.CreateDirectory(stepCorpus);
+        for (int i = 0; i < 20; i++)
+            await File.WriteAllBytesAsync(Path.Combine(stepCorpus, $"asset-{i:D2}.bin"), new byte[MiB]);
+        ScanOptions stepOptions = Options(stepCorpus, ("MaximumContentBytes", 2m));
+        int cumulativePrompts = 0;
+        using (ScanResourceSession session = new(stepOptions, r => { cumulativePrompts++; return Approve(stepOptions, r); }, default))
+        {
+            ScanReport stepReport = await new ScanCoordinator().RunAsync(stepOptions);
+            Check("自适应 多文件超出累计哈希预算时提额次数按倍增收敛",
+                stepReport.Coverage == ScanCoverage.Complete &&
+                stepReport.Metrics.FilesVisited == 20 &&
+                cumulativePrompts <= 8);
+        }
+
+        Check("自适应 默认容器节点上限不低于文件遍历上限且设为250000",
+            new ContainerResourceLimits().MaximumNodes >= new ScanOptions().MaximumFiles &&
+            new ScanLimitSettings().Apply(new()).ContainerLimits!.MaximumNodes == 250_000);
+
+        string dedupDir = Path.Combine(directory, "dedup-related");
+        Directory.CreateDirectory(dedupDir);
+        string dedupFile = Path.Combine(dedupDir, "suspected.txt");
+        await File.WriteAllTextAsync(dedupFile, rules.KnownDomains[0] + "\n" + rules.SuspiciousStrings[0].Value);
+        ScanOptions dedupOptions = new()
+        {
+            Mode = ScanMode.Custom,
+            IncludeSystem = false,
+            IncludeSteam = false,
+            IncludeWorkshop = false,
+            UseAmsi = false,
+            RelatedRoots = [dedupFile, dedupDir]
+        };
+        ScanReport dedupReport = await new ScanCoordinator().RunAsync(dedupOptions);
+        Check("自适应 优先单文件与所属父目录同轮扫描不产生重复发现或重复节点",
+            dedupReport.Findings.Count(f => string.Equals(f.Target, dedupFile, StringComparison.OrdinalIgnoreCase) && f.RuleId == "CONTENT-SUSPICIOUS-STRINGS") == 1 &&
+            dedupReport.Containers!.Nodes.Count(n => string.Equals(n.OriginalTarget, dedupFile, StringComparison.OrdinalIgnoreCase) && n.Kind == ContainerNodeKind.File) == 1);
     }
 }

@@ -108,7 +108,7 @@ public sealed partial class ContentScanner
                 (context.Options.Mode == ScanMode.Quick ? context.Report.Metrics.QuickPriorityBytesHashed : 0));
             long remaining = context.Options.MaximumContentBytes == long.MaxValue ? long.MaxValue :
                 Math.Max(0, context.Options.MaximumContentBytes - charged);
-            if (range.Length > remaining && range.Length <= long.MaxValue - charged && ScanResourceSession.Allow("MaximumContentBytes", charged + range.Length, charged))
+            if (range.Length > remaining && range.Length <= long.MaxValue - charged && ScanResourceSession.Allow("MaximumContentBytes", charged + range.Length, charged, known: false))
                 remaining = context.Options.MaximumContentBytes - charged;
             if (context.Options.Mode == ScanMode.Quick && range.Length > context.Options.MaximumQuickFileBytes)
                 ScanResourceSession.Allow("MaximumQuickFileBytes", range.Length);
@@ -349,7 +349,7 @@ public sealed partial class ContentScanner
                         throw new ContainerEntryLimitException("ARCHIVE-RATIO-LIMIT", MessageText.Create("Backend.Core.ContentScanner.ArchiveGraph.DecodeContainerAttemptAsync.07"));
                     }
                     if (entry.Size > context.Budget.Limits.MaximumExpandedBytes - context.Budget.AcceptedExpandedBytes &&
-                        !ScanResourceSession.Allow("ContainerLimits.MaximumExpandedBytes", checked(context.Budget.AcceptedExpandedBytes + entry.Size), context.Budget.AcceptedExpandedBytes))
+                        !ScanResourceSession.Allow("ContainerLimits.MaximumExpandedBytes", checked(context.Budget.AcceptedExpandedBytes + entry.Size), context.Budget.AcceptedExpandedBytes, known: false))
                         throw MessageExceptions.Create(MessageText.Create("Backend.Core.ContentScanner.ArchiveGraph.DecodeContainerAttemptAsync.08"), sourceText => new ScanResourceLimitException(sourceText));
                     using ArchiveIntegrityEntryVerifier verifier = ArchiveIntegrity.Begin(session, entry);
                     if (!verifier.Requirement.Supported)

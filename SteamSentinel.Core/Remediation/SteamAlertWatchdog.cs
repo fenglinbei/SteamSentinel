@@ -19,6 +19,8 @@ public static class SteamAlertWatchdog
     public const string LauncherResourceHash = "DFD442A5B61AF0607A94F5E2AEFF69E8F68F3B89264C424A91BFEA6D2184FD4B";
     public const string DeskMateWatchdogHash = "C539EB8BBCEFF7C58B8F42F5F81D55F4BF9569361ED023DABA6D2A64DC8A3817";
     public const string DeskMateWatchdogNoBomHash = "CA8C0D8722793F841CDDD9CE94973D3AB67C73A0CD38D0C488A917C9991DF541";
+    public const string DeskMateWatchdog20261213Hash = "6DF3B37FEF13B3178EB941A428DB2089C8A90AE42BEA6ED22E55327D6444F850";
+    public const string DeskMateWatchdog20261213NoBomHash = "A9D71FC248A1264F05CCDCBDB97D5A6957CB6FB5D45BA508AF05F54945551800";
     public const string DeskMateResidentHash = "9E97E5464CC047C7E99620C577C676331213F9536CD2E8D6B09B99D52752E05F";
     public const string LnkSetupHash = "260D4B8024BF847DDC12AEF30030CC8631E0BBB977E06911870B6323A6A3DE41";
     public const string IfeoSetupHash = "93782B92BD3DDE097CDCAAABD4F4BF4118151A0989E4500B1855784951B0E0BA";
@@ -36,6 +38,8 @@ public static class SteamAlertWatchdog
         [LauncherResourceHash] = LauncherRole,
         [DeskMateWatchdogHash] = WatchdogRole,
         [DeskMateWatchdogNoBomHash] = WatchdogRole,
+        [DeskMateWatchdog20261213Hash] = WatchdogRole,
+        [DeskMateWatchdog20261213NoBomHash] = WatchdogRole,
         [ResidentHash] = PayloadRole,
         [DeskMateResidentHash] = PayloadRole,
         [LnkSetupHash] = PayloadRole,

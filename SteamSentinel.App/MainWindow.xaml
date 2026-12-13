@@ -427,9 +427,9 @@
                         </Grid>
                     </TabItem>
                     <TabItem x:Name="BatchResultsTab" Style="{StaticResource ModernSubTabItem}" Header="{ui:Text Ui.Xaml.MainWindow.049}">
-                        <Grid Margin="10">
+                        <Grid Margin="10,6,10,6">
                             <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
-                            <Border x:Name="BatchOutcomeBanner" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,6" Padding="10,7" CornerRadius="8" BorderThickness="1">
+                            <Border x:Name="BatchOutcomeBanner" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,4" Padding="10,5" CornerRadius="8" BorderThickness="1">
                                 <DockPanel LastChildFill="True">
                                     <Button x:Name="BatchOutcomeActionButton" DockPanel.Dock="Right" Style="{StaticResource SubtleCompactButton}"
                                             Margin="10,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Click="BatchOutcomeAction_Click" />
@@ -444,8 +444,8 @@
                                 <Button x:Name="BatchActionDetailsButton" DockPanel.Dock="Right" Content="{ui:Text Ui.Xaml.MainWindow.083}"
                                         Click="BatchActionDetails_Click" IsEnabled="False" VerticalAlignment="Top" Margin="8,0,0,0"/>
                                 <StackPanel>
-                                    <TextBlock x:Name="BatchSummaryText" Text="{ui:Text Ui.Xaml.MainWindow.050}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,4"/>
-                                    <TextBlock x:Name="BatchFollowUpText" Text="{ui:Text Ui.Xaml.MainWindow.051}" TextTrimming="CharacterEllipsis" MaxHeight="18" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,6"/>
+                                    <TextBlock x:Name="BatchSummaryText" Text="{ui:Text Ui.Xaml.MainWindow.050}" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,2"/>
+                                    <TextBlock x:Name="BatchFollowUpText" Text="{ui:Text Ui.Xaml.MainWindow.051}" TextTrimming="CharacterEllipsis" MaxHeight="18" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" Margin="0,0,0,4"/>
                                 </StackPanel>
                             </DockPanel>
                             <DataGrid x:Name="BatchResultsGrid" Grid.Row="2" AutoGenerateColumns="False" IsReadOnly="True" CanUserAddRows="False"

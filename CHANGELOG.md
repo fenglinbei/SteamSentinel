@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.4.7] - 2026-12-13
+
+- **规则集升级至 `2026.12.13.1`（新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 新变体检测）**：
+  - 新增 `STEAMALERT-WATCHDOG-20261213`（含 UTF-8 BOM）与 `STEAMALERT-WATCHDOG-20261213-NOBOM`（无 BOM）精确哈希规则及 `WatchdogRole` 看门狗家族角色映射；
+  - 新增 `STEAMRED-STR-DESKMATE-MUTEX`（`Global\DeskMateHostWatch`）与 `STEAMRED-STR-DESKMATE-RESIDENT`（`DeskMateResident.exe`）启发式特征字符串规则。
+- **安装器父目录权限兼容与受保护目录原子初始化（`PayloadMaintenance` / `SteamSentinel.iss`）**：
+  - 新增 `InspectParentAcl` 对 `{app}` 父目录仅执行句柄锁定、防重解析点及 `NullDacl`（fail-closed）校验，将弱权限/非白名单所有者警告记入日志而不阻断安装；
+  - 新增 `PrepareInstallDir` 模式与 `CreateProtectedInstallDirectory`，于 `ssInstall` 文件解包前使用断开继承的 `SDDL`（`D:P`）原子创建受保护 `{app}` 目录并回读校验，细化 `VerifyAcl` 诊断输出。
+- **自适应扫描累计预算阶梯扩增与默认节点上限对齐（`ScanResourcePlanner` / `ContainerScanModels` / `ScanLimitSettings`）**：
+  - 修复整轮累计预算（`MaximumContentBytes`、`MaximumExpandedBytes`、`MaximumWorkBytes`）申请未传 `known: false` 导致的 1 MiB 逐次提额问题，强制按至少 `1.5×` 阶梯扩增避免耗尽 64 次决策上限；
+  - 将 `ContainerLimits.MaximumNodes` 默认上限由 `20,000` 调整为 `250,000`，匹配 `MaximumFiles`（`200,000`）遍历上限。
+- **同轮扫描顶层优先文件去重（`ContentScanner`）**：
+  - 按当前 `ScanReport` 实例记录已完整检查的顶层文件路径，在所属父目录枚举时自动跳过，消除同一轮扫描中的重复发现与重复节点。
+- **修复普通权限下「一键修复 Steam（保留游戏）」启动官方安装器报 Win32 740 错误（`SteamOfficialInstallerService`）**：
+  - 新增 `BuildInstallerStartInfo` 与 `StartInstallerProcessWithElevationFallback`，非提权进程直接使用 `runas` 触发 UAC 启动安装器，已提权进程遇 `Win32(740)` 自动回退 `runas`，用户取消 UAC（`Win32(1223)`）转为 `OperationCanceledException`。
+- **修复 150% DPI 小窗口下处置结果页首行显示裁切（`MainWindow.xaml`）**：
+  - 微调 `BatchResultsTab` 竖向边距使 `784x460`（150% DPI）下首行完整可见，全量自检门禁基线更新至 **4113** 项。
+
 ## [0.4.6] - 2026-12-04
 
 - **支持 NTFS 资源属性 SACL ACE（`RA` / `AceType = 18`）完整隔离与回滚（`BrokerFileMetadata`）**：

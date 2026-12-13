@@ -17,6 +17,7 @@ public sealed partial class ContentScanner
     private readonly Dictionary<string, ContainerScanNode> _decodedGroups = new(StringComparer.Ordinal);
     private readonly Dictionary<Guid, List<ContainerScanNode>> _containerChildren = [];
     private readonly HashSet<Guid> _unfinishedContainers = [];
+    private readonly HashSet<string> _completedTopLevelFiles = new(StringComparer.OrdinalIgnoreCase);
     private ContainerScanNode? _structuredParent;
     private long _lastContainerProgress;
 
@@ -40,8 +41,12 @@ public sealed partial class ContentScanner
         };
         _containerBudget = new(limits, token); _containerOwner = report; _decodedGroups.Clear();
         report.Containers ??= new(); report.Containers.Limits = limits;
-        _containerChildren.Clear(); _unfinishedContainers.Clear();
-        foreach (ContainerScanNode existing in report.Containers.Nodes) IndexContainer(existing);
+        _containerChildren.Clear(); _unfinishedContainers.Clear(); _completedTopLevelFiles.Clear();
+        foreach (ContainerScanNode existing in report.Containers.Nodes)
+        {
+            IndexContainer(existing);
+            RecordCompletedTopLevelFile(existing);
+        }
         return _containerBudget;
     }
 
@@ -101,10 +106,25 @@ public sealed partial class ContentScanner
         ContainerScanReport report = context.Report.Containers!;
         if (node.Overall == ContainerStageStatus.Complete) _unfinishedContainers.Remove(node.NodeId);
         else _unfinishedContainers.Add(node.NodeId);
+        RecordCompletedTopLevelFile(node);
         report.Resources = context.Budget.Snapshot(); report.Complete = _unfinishedContainers.Count == 0;
         if (node.Overall != ContainerStageStatus.Complete) context.Report.Coverage = ScanCoverage.Partial;
         Checkpoint?.Invoke(context.Report);
     }
+
+    private void RecordCompletedTopLevelFile(ContainerScanNode node)
+    {
+        if (node.ParentId is null &&
+            node.Kind == ContainerNodeKind.File &&
+            node.Overall == ContainerStageStatus.Complete &&
+            !string.IsNullOrWhiteSpace(node.OriginalTarget))
+        {
+            _completedTopLevelFiles.Add(Path.GetFullPath(node.OriginalTarget));
+        }
+    }
+
+    private bool IsCompletedTopLevelFile(string path) =>
+        _completedTopLevelFiles.Contains(Path.GetFullPath(path));
 
     private void ContainerGap(ContainerContext context, ContainerScanNode node, ContainerStageStatus status, MessageText detail,
         string rule = "CONTAINER-PARTIAL")
@@ -192,7 +212,7 @@ public sealed partial class ContentScanner
             bool tooLarge = context.Options.Mode == ScanMode.Quick && length > context.Options.MaximumQuickFileBytes;
             if (tooLarge && ScanResourceSession.Allow("MaximumQuickFileBytes", length)) tooLarge = false;
             if (!tooLarge && length > remaining && !priority && context.Options.MaximumContentBytes != long.MaxValue &&
-                length <= long.MaxValue - charged && ScanResourceSession.Allow("MaximumContentBytes", charged + length, charged))
+                length <= long.MaxValue - charged && ScanResourceSession.Allow("MaximumContentBytes", charged + length, charged, known: false))
                 remaining = Math.Max(0, context.Options.MaximumContentBytes - charged);
             bool readAllowed = !tooLarge && (length <= remaining || priority);
             bool shouldHash = context.Options.HashEveryFile || context.Options.Mode != ScanMode.Quick || length <= 64L * 1024 * 1024 ||

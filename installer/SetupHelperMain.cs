@@ -319,7 +319,7 @@ public static class SteamSentinelSetupHelperProgram
 
         if (String.IsNullOrWhiteSpace(mode) || String.IsNullOrWhiteSpace(manifestPath) ||
             String.IsNullOrWhiteSpace(manifestSha256) || String.IsNullOrWhiteSpace(logPath) ||
-            (mode != "Preflight" && mode != "Retire" && mode != "Verify" && mode != "RetireAndVerify"))
+            (mode != "Preflight" && mode != "PrepareInstallDir" && mode != "Retire" && mode != "Verify" && mode != "RetireAndVerify"))
         {
             return 2;
         }

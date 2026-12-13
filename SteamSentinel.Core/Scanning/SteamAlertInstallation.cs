@@ -14,6 +14,8 @@ public static class SteamAlertInstallation
     public const string DeskMateResidentRule = "STEAMALERT-RESIDENT-20261201";
     public const string DeskMateWatchdogRule = "STEAMALERT-WATCHDOG-20261201";
     public const string DeskMateWatchdogNoBomRule = "STEAMALERT-WATCHDOG-20261201-NOBOM";
+    public const string DeskMateWatchdog20261213Rule = "STEAMALERT-WATCHDOG-20261213";
+    public const string DeskMateWatchdog20261213NoBomRule = "STEAMALERT-WATCHDOG-20261213-NOBOM";
     public const string LnkSetupRule = "STEAMALERT-LNKSETUP-20261201";
     public const string IfeoSetupRule = "STEAMALERT-IFEO-SETUP-20261201";
     public const string IfeoLoaderRule = "STEAMALERT-IFEO-LOADER-20261201";
@@ -35,7 +37,7 @@ public static class SteamAlertInstallation
     {
         LoaderRule or RimWorldLoaderRule => LoaderRule,
         ResidentRule or UpdatedResidentRule or DeskMateResidentRule or ApplicationFrameHostRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
-        SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" or DeskMateWatchdogRule or DeskMateWatchdogNoBomRule => SteamAlertWatchdog.WatchdogRole,
+        SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" or DeskMateWatchdogRule or DeskMateWatchdogNoBomRule or DeskMateWatchdog20261213Rule or DeskMateWatchdog20261213NoBomRule => SteamAlertWatchdog.WatchdogRole,
         SteamAlertWatchdog.UpdaterRole or "STEAMALERT-UPDATER-NOBOM" => SteamAlertWatchdog.UpdaterRole,
         SteamAlertWatchdog.LauncherRole or "STEAMALERT-LAUNCHER-NOBOM" => SteamAlertWatchdog.LauncherRole,
         _ => null

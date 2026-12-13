@@ -293,5 +293,34 @@ internal static partial class Program
             Covers20261203Family(await ExpandRw(RwFinding(SteamAlertInstallation.RimWorldLoaderRule, rwDuskHaven, rwDuskHavenHash))) &&
             Covers20261203Family(await ExpandRw(RwFinding(SteamAlertInstallation.ApplicationFrameHostRule, rwCacheExact, rwResidentHash))) &&
             Covers20261203Family(await ExpandRw(RwFinding(SteamAlertEmbeddedEvidence.RuleId, rwCacheFuture, rwFutureHash, false, SteamAlertEmbeddedEvidence.ReasonCode))));
+
+        Check("Watchdog 2026-12-13 新变体两条规则、家族角色及特征字符串均已加载", new[]
+        {
+            (SteamAlertInstallation.DeskMateWatchdog20261213Rule, SteamAlertWatchdog.DeskMateWatchdog20261213Hash),
+            (SteamAlertInstallation.DeskMateWatchdog20261213NoBomRule, SteamAlertWatchdog.DeskMateWatchdog20261213NoBomHash)
+        }.All(item => production.KnownHashes.Any(r => r.Malware && r.Id == item.Item1 && r.Sha256 == item.Item2) &&
+            SteamAlertWatchdog.RoleForHash(item.Item2) == SteamAlertWatchdog.WatchdogRole &&
+            SteamAlertInstallation.FamilyRole(item.Item1) == SteamAlertWatchdog.WatchdogRole) &&
+            production.SuspiciousStrings.Any(s => s.Id == "STEAMRED-STR-DESKMATE-MUTEX" && s.Value == @"Global\DeskMateHostWatch") &&
+            production.SuspiciousStrings.Any(s => s.Id == "STEAMRED-STR-DESKMATE-RESIDENT" && s.Value == "DeskMateResident.exe"));
+
+        string tweakedWatchdog = Path.Combine(rwFixture, "watchdog-tweaked.ps1");
+        await File.WriteAllTextAsync(tweakedWatchdog,
+            "$exe = Join-Path $PSScriptRoot 'DeskMateResident.exe'\r\n" +
+            "$mutex = New-Object System.Threading.Mutex($false, 'Global\\DeskMateHostWatch')\r\n" +
+            "Start-Sleep -Seconds 30\r\n");
+        ScanReport tweakedReport = await new ScanCoordinator(production).RunAsync(new()
+        {
+            Mode = ScanMode.Custom,
+            IncludeSystem = false,
+            IncludeSteam = false,
+            IncludeWorkshop = false,
+            UseAmsi = false,
+            CustomRoots = [tweakedWatchdog]
+        });
+        Check("Watchdog 2026-12-13 改写睡眠时间后的脚本变体仍命中家族字符串启发式高危规则",
+            tweakedReport.Findings.Any(f => f.RuleId == "CONTENT-SUSPICIOUS-STRINGS" &&
+                f.Severity == FindingSeverity.High && f.Score == 100 &&
+                string.Equals(f.Target, tweakedWatchdog, StringComparison.OrdinalIgnoreCase)));
     }
 }

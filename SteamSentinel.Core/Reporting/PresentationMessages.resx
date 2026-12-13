@@ -6437,6 +6437,12 @@ Component error output: </value>
   <data name="Rule.STEAMRED-STR-BRIDGE.label" xml:space="preserve">
     <value>Fake support-alert bridge DLL name</value>
   </data>
+  <data name="Rule.STEAMRED-STR-DESKMATE-MUTEX.label" xml:space="preserve">
+    <value>DeskMateHost watchdog mutex</value>
+  </data>
+  <data name="Rule.STEAMRED-STR-DESKMATE-RESIDENT.label" xml:space="preserve">
+    <value>DeskMateHost resident executable name</value>
+  </data>
   <data name="Backend.Core.ContentScanner.Containers.AddContainerNode.01" xml:space="preserve">
     <value>The container node limit was reached. Remaining content was not inspected.</value>
   </data>
@@ -12134,6 +12140,10 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="Rule.STEAMALERT-WATCHDOG-20261201.evidence" xml:space="preserve"><value>Exact match to the reviewed DeskMateHost watchdog script (UTF-8 BOM) that holds a mutex and periodically relaunches DeskMateResident.exe.</value></data>
   <data name="Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.label" xml:space="preserve"><value>DeskMateHost PowerShell watchdog script (no-BOM variant)</value></data>
   <data name="Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.evidence" xml:space="preserve"><value>Exact match to the no-BOM variant of the reviewed DeskMateHost watchdog script; byte-identical to the on-disk script after adding a UTF-8 BOM.</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261213.label" xml:space="preserve"><value>DeskMateHost PowerShell watchdog script (2026-12-13 variant)</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261213.evidence" xml:space="preserve"><value>Exact match to the updated DeskMateHost watchdog script (UTF-8 BOM) that holds the Global\DeskMateHostWatch mutex and periodically relaunches DeskMateResident.exe.</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261213-NOBOM.label" xml:space="preserve"><value>DeskMateHost PowerShell watchdog script (2026-12-13 no-BOM variant)</value></data>
+  <data name="Rule.STEAMALERT-WATCHDOG-20261213-NOBOM.evidence" xml:space="preserve"><value>Exact match to the no-BOM variant of the updated DeskMateHost watchdog script; byte-identical to the on-disk script after adding a UTF-8 BOM.</value></data>
   <data name="Rule.STEAMALERT-STEAMWRAP-20261201.label" xml:space="preserve"><value>SteamAlert steam.exe replacement wrapper (steamwrap.exe)</value></data>
   <data name="Rule.STEAMALERT-STEAMWRAP-20261201.evidence" xml:space="preserve"><value>Exact match to the embedded steamwrap.exe helper used to back up and replace steam.exe so Steam launches with remote debugging enabled.</value></data>
   <data name="Rule.STEAMALERT-LNKSETUP-20261201.label" xml:space="preserve"><value>SteamAlert shortcut tampering helper (LnkSetup.exe)</value></data>

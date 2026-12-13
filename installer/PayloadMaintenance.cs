@@ -149,7 +149,7 @@ public static class SteamSentinelPayloadMaintenance
                 throw new MaintenanceException(error == 32 || error == 33 ? "FileBusy" : "AccessDenied", relative); }
             try {
                 Identity = CheckIdentity(Handle, path, relative, directory);
-                if (CheckPermissions) VerifyAcl(Handle, relative, trusted);
+                if (CheckPermissions) VerifyAcl(Handle, path, relative, trusted);
                 if (!directory && !metadata) Stream = new FileStream(Handle, FileAccess.Read, 65536, false);
             } catch { Handle.Dispose(); throw; }
         }
@@ -166,7 +166,7 @@ public static class SteamSentinelPayloadMaintenance
                 actual.IndexLow != Identity.IndexLow || actual.Attributes != Identity.Attributes ||
                 actual.SizeHigh != Identity.SizeHigh || actual.SizeLow != Identity.SizeLow)
                 throw new MaintenanceException("FileChanged", Relative);
-            if (CheckPermissions) VerifyAcl(Handle, Relative, trusted);
+            if (CheckPermissions) VerifyAcl(Handle, Path, Relative, trusted);
         }
         public void Dispose() { if (Stream != null) Stream.Dispose(); Handle.Dispose(); }
     }
@@ -185,27 +185,95 @@ public static class SteamSentinelPayloadMaintenance
         return info;
     }
 
-    static void VerifyAcl(SafeFileHandle handle, string relative, string[] trusted)
+    [StructLayout(LayoutKind.Sequential)]
+    struct SecurityAttributes { public int Length; public IntPtr Descriptor; [MarshalAs(UnmanagedType.Bool)] public bool Inherit; }
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CreateDirectoryW(string path, ref SecurityAttributes security);
+    const string ProtectedInstallDirSddl = "O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;0x1200a9;;;BU)";
+
+    static void VerifyAcl(SafeFileHandle handle, string fullPath, string relative, string[] trusted)
     {
         IntPtr owner, group, dacl, sacl, descriptor;
         uint error = GetSecurityInfo(handle, 1, 7, out owner, out group, out dacl, out sacl, out descriptor);
-        if (error != 0) throw new MaintenanceException("UnsafePermissions", relative);
+        if (error != 0)
+            throw new MaintenanceException("UnsafePermissions", relative,
+                "Stage=VerifyAcl; Reason=GetSecurityInfoFailed; Win32=" + error + "; Target=" + fullPath);
         try {
             uint length = GetSecurityDescriptorLength(descriptor);
-            if (length == 0 || length > 65536) throw new MaintenanceException("UnsafePermissions", relative);
+            if (length == 0 || length > 65536)
+                throw new MaintenanceException("UnsafePermissions", relative,
+                    "Stage=VerifyAcl; Reason=InvalidSecurityDescriptorLength; Length=" + length + "; Target=" + fullPath);
             byte[] bytes = new byte[(int)length]; Marshal.Copy(descriptor, bytes, 0, bytes.Length);
             RawSecurityDescriptor security = new RawSecurityDescriptor(bytes, 0);
-            if (security.Owner == null || !IsTrustedSid(security.Owner.Value, trusted) || security.DiscretionaryAcl == null)
-                throw new MaintenanceException("UnsafePermissions", relative);
+            if (security.Owner == null || !IsTrustedSid(security.Owner.Value, trusted))
+                throw new MaintenanceException("UnsafePermissions", relative,
+                    "Stage=VerifyAcl; Reason=UntrustedOwner; Owner=" + (security.Owner == null ? "<null>" : security.Owner.Value) + "; Target=" + fullPath);
+            if (security.DiscretionaryAcl == null)
+                throw new MaintenanceException("UnsafePermissions", relative,
+                    "Stage=VerifyAcl; Reason=NullDacl; Target=" + fullPath);
             foreach (GenericAce entry in security.DiscretionaryAcl) {
                 if ((entry.AceFlags & AceFlags.InheritOnly) != 0) continue;
                 QualifiedAce ace = entry as QualifiedAce;
-                if (ace == null) throw new MaintenanceException("UnsafePermissions", relative);
+                if (ace == null)
+                    throw new MaintenanceException("UnsafePermissions", relative,
+                        "Stage=VerifyAcl; Reason=UnsupportedAceType; AceType=" + entry.GetType().Name + "; Target=" + fullPath);
                 if (ace.AceQualifier == AceQualifier.AccessAllowed && (ace.AccessMask & WriteMask) != 0 &&
                     (ace.IsCallback || !IsTrustedSid(ace.SecurityIdentifier.Value, trusted)))
-                    throw new MaintenanceException("UnsafePermissions", relative);
+                    throw new MaintenanceException("UnsafePermissions", relative,
+                        "Stage=VerifyAcl; Reason=UntrustedWriteAce; Sid=" + ace.SecurityIdentifier.Value + "; Mask=0x" + ace.AccessMask.ToString("X8") + "; Callback=" + (ace.IsCallback ? "1" : "0") + "; Target=" + fullPath);
             }
         } finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+    }
+
+    static string InspectParentAcl(SafeFileHandle handle, string fullPath, string[] trusted)
+    {
+        IntPtr owner, group, dacl, sacl, descriptor;
+        uint error = GetSecurityInfo(handle, 1, 7, out owner, out group, out dacl, out sacl, out descriptor);
+        if (error != 0)
+            throw new MaintenanceException("UnsafePermissions", "<parent>",
+                "Stage=InspectParentAcl; Reason=GetSecurityInfoFailed; Win32=" + error + "; Target=" + fullPath);
+        try {
+            uint length = GetSecurityDescriptorLength(descriptor);
+            if (length == 0 || length > 65536)
+                throw new MaintenanceException("UnsafePermissions", "<parent>",
+                    "Stage=InspectParentAcl; Reason=InvalidSecurityDescriptorLength; Length=" + length + "; Target=" + fullPath);
+            byte[] bytes = new byte[(int)length]; Marshal.Copy(descriptor, bytes, 0, bytes.Length);
+            RawSecurityDescriptor security = new RawSecurityDescriptor(bytes, 0);
+            if (security.DiscretionaryAcl == null)
+                throw new MaintenanceException("UnsafePermissions", "<parent>",
+                    "Stage=InspectParentAcl; Reason=NullDacl; Target=" + fullPath);
+            if (security.Owner == null || !IsTrustedSid(security.Owner.Value, trusted))
+                return "ParentAclWarning: Target=" + fullPath + "; Reason=UntrustedOwner; Owner=" +
+                    (security.Owner == null ? "<null>" : security.Owner.Value);
+            foreach (GenericAce entry in security.DiscretionaryAcl) {
+                if ((entry.AceFlags & AceFlags.InheritOnly) != 0) continue;
+                QualifiedAce ace = entry as QualifiedAce;
+                if (ace == null)
+                    return "ParentAclWarning: Target=" + fullPath + "; Reason=UnsupportedAceType; AceType=" + entry.GetType().Name;
+                if (ace.AceQualifier == AceQualifier.AccessAllowed && (ace.AccessMask & WriteMask) != 0 &&
+                    (ace.IsCallback || !IsTrustedSid(ace.SecurityIdentifier.Value, trusted)))
+                    return "ParentAclWarning: Target=" + fullPath + "; Reason=UntrustedWriteAce; Sid=" + ace.SecurityIdentifier.Value +
+                        "; Mask=0x" + ace.AccessMask.ToString("X8") + "; Callback=" + (ace.IsCallback ? "1" : "0");
+            }
+            return null;
+        } finally { if (descriptor != IntPtr.Zero) LocalFree(descriptor); }
+    }
+
+    static int CreateProtectedInstallDirectory(string root, string sddl)
+    {
+        DirectorySecurity acl = new DirectorySecurity();
+        acl.SetSecurityDescriptorSddlForm(sddl);
+        byte[] sd = acl.GetSecurityDescriptorBinaryForm();
+        GCHandle memory = GCHandle.Alloc(sd, GCHandleType.Pinned);
+        try {
+            SecurityAttributes sa = new SecurityAttributes {
+                Length = Marshal.SizeOf(typeof(SecurityAttributes)),
+                Descriptor = memory.AddrOfPinnedObject(),
+                Inherit = false
+            };
+            if (CreateDirectoryW(root, ref sa)) return 0;
+            return Marshal.GetLastWin32Error();
+        } finally { memory.Free(); }
     }
 
     static bool IsHash(string hash)
@@ -389,7 +457,7 @@ public static class SteamSentinelPayloadMaintenance
                 throw new MaintenanceException("AccessDenied", "<installer>");
             string parent = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
             return RunCore(mode, System.IO.Path.Combine(parent, "SteamSentinel"), incomingManifestPath,
-                expectedManifestSha256, Catalog, Trusted, null, previousManifestPath, expectedPreviousManifestSha256, snapshotPreviousManifestOutPath);
+                expectedManifestSha256, Catalog, Trusted, null, previousManifestPath, expectedPreviousManifestSha256, snapshotPreviousManifestOutPath, ProtectedInstallDirSddl);
         }
     }
 
@@ -406,9 +474,15 @@ public static class SteamSentinelPayloadMaintenance
     {
         string full = FullLocal(root, "<test-root>"), temp = FullLocal(System.IO.Path.GetTempPath(), "<test-temp>").TrimEnd('\\') + "\\";
         if (!full.StartsWith(temp, StringComparison.OrdinalIgnoreCase) || full.Length <= temp.Length) throw new MaintenanceException("UnsafePath", "<test-root>");
-        List<string> trust = new List<string>(Trusted); trust.Add(WindowsIdentity.GetCurrent().User.Value);
-        return RunCore(mode, full, incomingManifestPath, expectedManifestSha256, approvedCatalog, trust.ToArray(), beforeRetireRecheck,
-            previousManifestPath, expectedPreviousManifestSha256, snapshotPreviousManifestOutPath);
+        using (WindowsIdentity identity = WindowsIdentity.GetCurrent()) {
+            string currentSid = identity.User.Value;
+            List<string> trust = new List<string>(Trusted); trust.Add(currentSid);
+            string installDirSddl = new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator)
+                ? ProtectedInstallDirSddl
+                : "O:" + currentSid + "G:" + currentSid + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;" + currentSid + ")(A;OICI;0x1200a9;;;BU)";
+            return RunCore(mode, full, incomingManifestPath, expectedManifestSha256, approvedCatalog, trust.ToArray(), beforeRetireRecheck,
+                previousManifestPath, expectedPreviousManifestSha256, snapshotPreviousManifestOutPath, installDirSddl);
+        }
     }
     public static LegacyEntry[] GetCatalogForTest() { return (LegacyEntry[])Catalog.Clone(); }
 #endif
@@ -433,11 +507,11 @@ public static class SteamSentinelPayloadMaintenance
 
     static string[] RunCore(string mode, string root, string manifestPath, string manifestHash,
         LegacyEntry[] catalog, string[] trusted, Action beforeRetireRecheck,
-        string previousManifestPath, string expectedPreviousManifestSha256, string snapshotPreviousManifestOutPath)
+        string previousManifestPath, string expectedPreviousManifestSha256, string snapshotPreviousManifestOutPath, string installDirSddl)
     {
         bool retireMode = mode == "Retire" || mode == "RetireAndVerify";
         bool verifyMode = mode == "Verify" || mode == "RetireAndVerify";
-        if (mode != "Preflight" && !retireMode && !verifyMode) throw new MaintenanceException("InvalidManifest", "<mode>");
+        if (mode != "Preflight" && mode != "PrepareInstallDir" && !retireMode && !verifyMode) throw new MaintenanceException("InvalidManifest", "<mode>");
         root = FullLocal(root, "<installation-path>");
         List<string> inputTrust = new List<string>(Trusted); inputTrust.Add(WindowsIdentity.GetCurrent().User.Value);
         Dictionary<string, string> manifest = LoadManifest(manifestPath, manifestHash, inputTrust.ToArray());
@@ -462,16 +536,40 @@ public static class SteamSentinelPayloadMaintenance
         List<string> log = new List<string>();
         try {
             PinAncestors(parent, held, trusted, false);
-            held.Add(new HeldFile(parent, "<parent>", true, false, false, trusted));
+            HeldFile pinnedParent = new HeldFile(parent, "<parent>", true, false, false, trusted, false);
+            held.Add(pinnedParent);
+            string parentWarning = InspectParentAcl(pinnedParent.Handle, parent, trusted);
+            if (!String.IsNullOrEmpty(parentWarning)) log.Add(parentWarning);
             uint rootAttributes = GetFileAttributes(root);
             if (rootAttributes == 0xFFFFFFFF) {
                 int rootError = Marshal.GetLastWin32Error();
                 if (rootError != 2 && rootError != 3) throw new MaintenanceException("AccessDenied", "");
-                if (mode != "Preflight") throw new MaintenanceException("InstallationMissing", "");
-                return new[] { "Preflight: no existing application payload." };
+                if (mode == "Preflight") {
+                    log.Add("Preflight: no existing application payload.");
+                    return log.ToArray();
+                }
+                if (mode != "PrepareInstallDir") throw new MaintenanceException("InstallationMissing", "");
+                int createError = CreateProtectedInstallDirectory(root, installDirSddl);
+                if (createError == 0) {
+                    HeldFile createdRoot = new HeldFile(root, "", true, false, false, trusted, true);
+                    held.Add(createdRoot);
+                    log.Add("PrepareInstallDir: created protected installation directory.");
+                    return log.ToArray();
+                }
+                if (createError != 183)
+                    throw new MaintenanceException("AccessDenied", "", "Stage=PrepareInstallDir; Win32=" + createError);
+                rootAttributes = GetFileAttributes(root);
+                if (rootAttributes == 0xFFFFFFFF)
+                    throw new MaintenanceException("AccessDenied", "", "Stage=PrepareInstallDir; Win32=" + Marshal.GetLastWin32Error());
             }
             if (((rootAttributes & ReparseAttribute) != 0 && IsRedirectingPath(root)) || (rootAttributes & DirectoryAttribute) == 0)
                 throw new MaintenanceException("UnsafePath", "");
+            if (mode == "PrepareInstallDir") {
+                HeldFile existingRoot = new HeldFile(root, "", true, false, false, trusted, true);
+                held.Add(existingRoot);
+                log.Add("PrepareInstallDir: verified existing installation directory.");
+                return log.ToArray();
+            }
             if (mode != "Verify") {
                 Dictionary<string, string> installedPrevious = TryReadProtectedInstalledManifest(
                     root, manifestHash, trusted, mode == "Preflight" ? snapshotPreviousManifestOutPath : null);

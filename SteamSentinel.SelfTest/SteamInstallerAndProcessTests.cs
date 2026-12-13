@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.IO;
 using System.Net;
 using System.Net.Http;
@@ -24,6 +25,7 @@ internal static partial class Program
             await VerifyProcessIsolationAndLifecycleAsync(work);
             await VerifyInstallerDownloadAndSignatureAsync(work);
             await VerifyOfficialRepairFlowAsync(work);
+            VerifyInstallerElevationHandling(work);
             VerifyLocalClientLaunchSecurity(work);
         }
         finally
@@ -453,6 +455,71 @@ internal static partial class Program
             capturedInstallerDir is not null &&
             !Directory.Exists(capturedInstallerDir) &&
             Directory.GetFileSystemEntries(tempRoot).Length == 0);
+    }
+
+    private static void VerifyInstallerElevationHandling(string work)
+    {
+        string installerDir = Path.Combine(work, "elev");
+        Directory.CreateDirectory(installerDir);
+        string installerPath = Path.Combine(installerDir, "SteamSetup.exe");
+        SteamInstallerExecutionRequest request = new(installerPath, Path.Combine(work, "Steam"), @"/S /D=C:\Steam");
+
+        ProcessStartInfo directInfo = SteamOfficialInstallerService.BuildInstallerStartInfo(request, useElevationVerb: false);
+        ProcessStartInfo runasInfo = SteamOfficialInstallerService.BuildInstallerStartInfo(request, useElevationVerb: true);
+        Check("Repair 进程启动参数正确区分直启与runas提权模式",
+            !directInfo.UseShellExecute && directInfo.CreateNoWindow && string.IsNullOrEmpty(directInfo.Verb) &&
+            runasInfo.UseShellExecute && runasInfo.Verb == "runas" && runasInfo.WindowStyle == ProcessWindowStyle.Hidden &&
+            directInfo.WorkingDirectory == installerDir && runasInfo.WorkingDirectory == installerDir &&
+            directInfo.Arguments == request.Arguments && runasInfo.Arguments == request.Arguments);
+
+        List<ProcessStartInfo> nonElevatedCalls = [];
+        using (Process dummy = new())
+        {
+            Process returned = SteamOfficialInstallerService.StartInstallerProcessWithElevationFallback(
+                request,
+                currentProcessElevated: false,
+                info => { nonElevatedCalls.Add(info); return dummy; });
+            Check("Repair 非提权进程直接以runas启动官方安装器",
+                ReferenceEquals(returned, dummy) &&
+                nonElevatedCalls.Count == 1 &&
+                nonElevatedCalls[0].UseShellExecute &&
+                nonElevatedCalls[0].Verb == "runas");
+        }
+
+        List<ProcessStartInfo> fallbackCalls = [];
+        using (Process dummy = new())
+        {
+            Process returned = SteamOfficialInstallerService.StartInstallerProcessWithElevationFallback(
+                request,
+                currentProcessElevated: true,
+                info =>
+                {
+                    fallbackCalls.Add(info);
+                    if (!info.UseShellExecute)
+                        throw new System.ComponentModel.Win32Exception(740);
+                    return dummy;
+                });
+            Check("Repair 遇Win32(740)需要提升时自动回退runas启动",
+                ReferenceEquals(returned, dummy) &&
+                fallbackCalls.Count == 2 &&
+                !fallbackCalls[0].UseShellExecute &&
+                fallbackCalls[1].UseShellExecute &&
+                fallbackCalls[1].Verb == "runas");
+        }
+
+        bool uacCancelled = false;
+        try
+        {
+            SteamOfficialInstallerService.StartInstallerProcessWithElevationFallback(
+                request,
+                currentProcessElevated: false,
+                _ => throw new System.ComponentModel.Win32Exception(1223));
+        }
+        catch (OperationCanceledException)
+        {
+            uacCancelled = true;
+        }
+        Check("Repair 用户取消UAC提示Win32(1223)时转为OperationCanceledException", uacCancelled);
     }
 
     private static void VerifyLocalClientLaunchSecurity(string work)

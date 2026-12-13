@@ -8,7 +8,7 @@
   #error SetupHelperPath must be supplied by the release build.
 #endif
 #ifndef AppVersion
-#define AppVersion "0.4.6"
+#define AppVersion "0.4.7"
 #endif
 #ifndef ArtifactBaseName
 #define ArtifactBaseName "SteamSentinel-" + AppVersion
@@ -346,7 +346,11 @@ end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
-  if CurStep = ssPostInstall then
+  if CurStep = ssInstall then
+  begin
+    CheckInstallPayload('PrepareInstallDir');
+  end
+  else if CurStep = ssPostInstall then
   begin
     CheckInstallPayload('RetireAndVerify');
     CheckMachineState('Verify', CustomMessage('StateVerification'));

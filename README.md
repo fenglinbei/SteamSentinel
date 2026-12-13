@@ -2,7 +2,7 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.6 预发布版**，规则版本为 `2026.12.03.1`。本版在 0.4.5 的基础上重点修复了自定义目录样本因携带 NTFS 系统资源属性 ACE（`RA` / `AceType = 18`）被 Broker 拒杀的问题，完善 `ATTRIBUTE_SECURITY_INFORMATION (0x20)` 读取、保存、写回与往返校验；同时细化了特殊属性/EA/未知 ADS/不支持 ACE 类型的具体报错诊断，并修复批次在执行前准备阶段失败（`NotStarted`）时自动弹窗与结果列未透传底层异常且重复展示通用文案的问题；全量自检门禁基线更新至 **4103** 项。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.7 预发布版**，规则版本为 `2026.12.13.1`。本版在 0.4.6 的基础上新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 变体精确规则与启发式检测，兼容 `{app}` 父目录弱权限安装并通过 `PrepareInstallDir` 原子创建断开继承的受保护目录、增强 `VerifyAcl` 诊断；修复自适应扫描累计预算 1 MiB 逐次提额、默认容器节点上限过低及同轮顶层文件重复扫描问题；修复普通权限下一键修复 Steam（保留游戏）启动 `SteamSetup.exe` 报 `Win32(740)` 问题并微调 150% DPI 下处置结果页竖向边距；全量自检门禁基线更新至 **4113** 项。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 
@@ -110,7 +110,7 @@ Broker 只接受 `%LOCALAPPDATA%\SteamSentinel\Plans` 下的短时 JSON 计划�
 - 用户计划、报告与 Low Integrity 临时区：`%LOCALAPPDATA%\SteamSentinel`、`%USERPROFILE%\AppData\LocalLow\SteamSentinel`
 - 管理员隔离区：`%PROGRAMDATA%\SteamSentinel\Quarantine`
 - 管理员结果区：`%PROGRAMDATA%\SteamSentinel\Results`
-- 规则：编译进程序集的 `default-rules.json`，当前规则版本 `2026.12.03.1`
+- 规则：编译进程序集的 `default-rules.json`，当前规则版本 `2026.12.13.1`
 
 ## 从源码构建
 

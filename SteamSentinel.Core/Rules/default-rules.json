@@ -1,6 +1,6 @@
 {
   "schemaVersion": "1",
-  "version": "2026.12.03.1",
+  "version": "2026.12.13.1",
   "publishedAtUtc": "2026-12-03T00:00:00Z",
   "knownHashes": [
     {
@@ -72,6 +72,26 @@
       "evidence": "精确命中无 UTF-8 BOM 的 DeskMateHost 守护脚本变体；添加 UTF-8 BOM 后与已核验落地脚本逐字节一致。",
       "labelMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.label", "Arguments": [] },
       "evidenceMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261201-NOBOM.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-WATCHDOG-20261213",
+      "sha256": "6DF3B37FEF13B3178EB941A428DB2089C8A90AE42BEA6ED22E55327D6444F850",
+      "label": "DeskMateHost PowerShell 守护脚本（2026-12-13 变体）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中新版 DeskMateHost 守护脚本（含 UTF-8 BOM），持有 Global\\DeskMateHostWatch 互斥体并周期检测拉起 DeskMateResident.exe。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261213.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261213.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-WATCHDOG-20261213-NOBOM",
+      "sha256": "A9D71FC248A1264F05CCDCBDB97D5A6957CB6FB5D45BA508AF05F54945551800",
+      "label": "DeskMateHost PowerShell 守护脚本（2026-12-13 无 BOM 变体）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "精确命中无 UTF-8 BOM 的新版 DeskMateHost 守护脚本变体；添加 UTF-8 BOM 后与已核验落地脚本逐字节一致。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261213-NOBOM.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-WATCHDOG-20261213-NOBOM.evidence", "Arguments": [] }
     },
     {
       "id": "STEAMALERT-STEAMWRAP-20261201",
@@ -1189,6 +1209,26 @@
       "label": "假红信桥接 DLL 名称",
       "labelMessage": {
         "MessageId": "Rule.STEAMRED-STR-BRIDGE.label",
+        "Arguments": []
+      }
+    },
+    {
+      "id": "STEAMRED-STR-DESKMATE-MUTEX",
+      "value": "Global\\DeskMateHostWatch",
+      "score": 55,
+      "label": "DeskMateHost 守护互斥体",
+      "labelMessage": {
+        "MessageId": "Rule.STEAMRED-STR-DESKMATE-MUTEX.label",
+        "Arguments": []
+      }
+    },
+    {
+      "id": "STEAMRED-STR-DESKMATE-RESIDENT",
+      "value": "DeskMateResident.exe",
+      "score": 45,
+      "label": "DeskMateHost 驻留程序名",
+      "labelMessage": {
+        "MessageId": "Rule.STEAMRED-STR-DESKMATE-RESIDENT.label",
         "Arguments": []
       }
     }

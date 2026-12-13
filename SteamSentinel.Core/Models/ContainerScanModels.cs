@@ -102,7 +102,7 @@ public sealed class ContainerResourceLimits
     public long ReservedDiskBytes { get; init; } = 1024L * 1024 * 1024;
     public int MaximumDepth { get; init; } = 12;
     public int MaximumEntries { get; init; } = 20_000;
-    public int MaximumNodes { get; init; } = 20_000;
+    public int MaximumNodes { get; init; } = 250_000;
     public int MaximumMetadataAttempts { get; init; } = 80_000;
     public int MaximumPasswordAttempts { get; init; } = 512;
     public int MaximumVolumes { get; init; } = 128;

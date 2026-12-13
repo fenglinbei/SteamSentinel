@@ -608,6 +608,8 @@ public sealed class SteamOfficialInstallerService
 
     private const string TimeStampingEkuOid = "1.3.6.1.5.5.7.3.8";
     private const uint SgnrTypeTimestamp = 0x00000010;
+    private const int Win32ErrorElevationRequired = 740;
+    private const int Win32ErrorCancelled = 1223;
     private static readonly Guid GenericVerifyV2 = new("00AAC56B-CD44-11D0-8CC2-00C04FC295EE");
 
     private static readonly HashSet<string> AllowedHosts = new(StringComparer.OrdinalIgnoreCase)
@@ -638,8 +640,8 @@ public sealed class SteamOfficialInstallerService
         _httpMessageHandler = httpMessageHandler;
         _verifySignature = verifySignature ?? ((path, handle) => AuthenticodeVerifier.VerifyOffline(path, handle));
         _verifyTimestamp = verifyTimestamp ?? VerifyEmbeddedTimestampOffline;
-        _runInstaller = runInstaller ?? ExecuteInstallerProcessAsync;
         _clientLauncher = clientLauncher ?? new WindowsSteamClientProcessLauncher();
+        _runInstaller = runInstaller ?? ((request, ct) => ExecuteInstallerProcessAsync(request, _clientLauncher.IsCurrentProcessElevated(), ct));
         _temporaryRootOverride = temporaryRoot;
     }
 
@@ -1229,8 +1231,70 @@ public sealed class SteamOfficialInstallerService
         return finalPath.StartsWith(@"\\?\", StringComparison.Ordinal) ? finalPath[4..] : finalPath;
     }
 
+    internal static ProcessStartInfo BuildInstallerStartInfo(SteamInstallerExecutionRequest request, bool useElevationVerb)
+    {
+        string workingDirectory = Path.GetDirectoryName(request.InstallerPath) ?? string.Empty;
+        if (useElevationVerb)
+        {
+            return new ProcessStartInfo(request.InstallerPath)
+            {
+                Arguments = request.Arguments,
+                UseShellExecute = true,
+                Verb = "runas",
+                WindowStyle = ProcessWindowStyle.Hidden,
+                WorkingDirectory = workingDirectory
+            };
+        }
+
+        return new ProcessStartInfo(request.InstallerPath)
+        {
+            Arguments = request.Arguments,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WorkingDirectory = workingDirectory
+        };
+    }
+
+    internal static Process StartInstallerProcessWithElevationFallback(
+        SteamInstallerExecutionRequest request,
+        bool currentProcessElevated,
+        Func<ProcessStartInfo, Process?> processStarter)
+    {
+        ArgumentNullException.ThrowIfNull(request);
+        ArgumentNullException.ThrowIfNull(processStarter);
+
+        Process StartElevated()
+        {
+            try
+            {
+                return processStarter(BuildInstallerStartInfo(request, useElevationVerb: true))
+                    ?? throw new InvalidOperationException("启动官方安装器进程失败。");
+            }
+            catch (Win32Exception ex) when (ex.NativeErrorCode == Win32ErrorCancelled)
+            {
+                throw new OperationCanceledException("用户取消了管理员权限授权，未执行官方安装程序。", ex);
+            }
+        }
+
+        if (!currentProcessElevated)
+        {
+            return StartElevated();
+        }
+
+        try
+        {
+            return processStarter(BuildInstallerStartInfo(request, useElevationVerb: false))
+                ?? throw new InvalidOperationException("启动官方安装器进程失败。");
+        }
+        catch (Win32Exception ex) when (ex.NativeErrorCode == Win32ErrorElevationRequired)
+        {
+            return StartElevated();
+        }
+    }
+
     private static async Task<SteamInstallerExecutionResult> ExecuteInstallerProcessAsync(
         SteamInstallerExecutionRequest request,
+        bool currentProcessElevated,
         CancellationToken cancellationToken)
     {
         if (!ContentDiscovery.IsLocalSafePath(request.InstallerPath) ||
@@ -1240,16 +1304,10 @@ public sealed class SteamOfficialInstallerService
             throw new SecurityException("待执行的官方安装器不存在或包含不安全的重解析点。");
         }
 
-        ProcessStartInfo startInfo = new(request.InstallerPath)
-        {
-            Arguments = request.Arguments,
-            UseShellExecute = false,
-            CreateNoWindow = true,
-            WorkingDirectory = Path.GetDirectoryName(request.InstallerPath) ?? string.Empty
-        };
-
-        using Process process = Process.Start(startInfo)
-            ?? throw new InvalidOperationException("启动官方安装器进程失败。");
+        using Process process = StartInstallerProcessWithElevationFallback(
+            request,
+            currentProcessElevated,
+            Process.Start);
 
         using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeoutCts.CancelAfter(TimeSpan.FromMinutes(5));
