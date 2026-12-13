@@ -15,7 +15,7 @@ public partial class MainWindow
 
     private readonly record struct OptionalLayoutInputs(double Width, double Height, double Scale, double Minimum,
         ScrollViewer Panel, int ResultTab, double RowHeight, double ActionsHeight,
-        double InstallationHeight, double SummaryHeight, double FooterHeight);
+        double InstallationHeight, double SummaryHeight, double FooterHeight, double ExtraHeight);
 
     private void ScanPage_SizeChanged(object sender, SizeChangedEventArgs e)
     {
@@ -65,12 +65,61 @@ public partial class MainWindow
         RemediationAvailabilityPanel.Padding = shortViewport ? new Thickness(6, 2, 6, 2) : new Thickness(8, 4, 8, 4);
         if (SteamRecoveryActionsBar is not null)
             SteamRecoveryActionsBar.Margin = new Thickness(0, shortViewport ? 2 : 4, 0, 0);
+        if (AppUpdateBanner is not null)
+        {
+            AppUpdateBanner.Padding = shortViewport ? new Thickness(10, 2, 10, 2) : new Thickness(12, 4, 12, 4);
+            if (AppUpdateNotesText is not null)
+                AppUpdateNotesText.Visibility = shortViewport ? Visibility.Collapsed : Visibility.Visible;
+        }
+        if (BatchResultsLayout is not null)
+            BatchResultsLayout.Margin = shortViewport ? new Thickness(6, 1, 6, 1) : new Thickness(10, 6, 10, 6);
+        if (BatchSummaryText is not null)
+            BatchSummaryText.Margin = shortViewport ? new Thickness(0) : new Thickness(0, 0, 0, 2);
+        if (BatchFollowUpText is not null)
+        {
+            BatchFollowUpText.MaxHeight = shortViewport ? 16 : 18;
+            BatchFollowUpText.Margin = shortViewport ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 0, 4);
+        }
+        if (BatchOutcomeBanner is not null)
+        {
+            BatchOutcomeBanner.Margin = shortViewport ? new Thickness(0, 0, 0, 2) : new Thickness(0, 0, 0, 4);
+            BatchOutcomeBanner.Padding = shortViewport ? new Thickness(6, 1, 6, 1) : new Thickness(10, 5, 10, 5);
+        }
+        if (AccountStopLossCard is not null)
+        {
+            AccountStopLossCard.Margin = new Thickness(0, shortViewport ? 1 : 5, 0, 0);
+            AccountStopLossCard.Padding = shortViewport ? new Thickness(6, 0, 6, 1) : new Thickness(8, 4, 8, 4);
+            if (AccountStopLossHeaderText is not null)
+                AccountStopLossHeaderText.FontSize = shortViewport ? 11.5 : 12;
+            if (AccountStopLossScroll is not null)
+                AccountStopLossScroll.Margin = shortViewport ? new Thickness(2, 1, 2, 0) : new Thickness(4, 4, 4, 2);
+            foreach (CheckBox? stepBox in new[] { StopLossStep1CheckBox, StopLossStep2CheckBox, StopLossStep3CheckBox, StopLossStep4CheckBox })
+            {
+                if (stepBox is null) continue;
+                stepBox.Margin = shortViewport
+                    ? new Thickness(0, 0, 0, 1)
+                    : stepBox == StopLossStep1CheckBox ? new Thickness(0, 2, 0, 3)
+                    : stepBox == StopLossStep4CheckBox ? new Thickness(0, 0, 0, 1)
+                    : new Thickness(0, 0, 0, 3);
+                if (stepBox.Content is StackPanel stepPanel)
+                {
+                    foreach (TextBlock detail in stepPanel.Children.OfType<TextBlock>().Where(tb => Equals(tb.Tag, "StopLossActionDetail")))
+                    {
+                        detail.Visibility = shortViewport ? Visibility.Collapsed : Visibility.Visible;
+                    }
+                }
+            }
+        }
         // Collapse optional evidence on entering a short viewport, not on every
         // layout pass. The user may still open it without hiding the action bar.
         if (_compactLayout != compact)
         {
             _compactLayout = compact;
-            if (compact) FindingDetailCard.IsExpanded = false;
+            if (compact)
+            {
+                FindingDetailCard.IsExpanded = false;
+                if (AccountStopLossCard is not null) AccountStopLossCard.IsExpanded = false;
+            }
             ElevationHintText.Visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             UpdateActivityDetailVisibility();
         }
@@ -82,8 +131,10 @@ public partial class MainWindow
         UpdateCompactHeader();
         if (MainTabs.SelectedIndex != 0 ||
             ScanPage.ActualHeight <= 0 || PresentationSource.FromVisual(ScanPage) is null) return;
-        ScrollViewer? optional = ScanOptionsExpander.IsExpanded ? ScanOptionsScroll
-            : FindingDetailCard.IsExpanded && FindingDetailCard.Visibility == Visibility.Visible ? FindingDetailScroll : null;
+        ScrollViewer? optional = ResultTabs.SelectedIndex == 2
+            ? (AccountStopLossCard is { IsExpanded: true, Visibility: Visibility.Visible } ? AccountStopLossScroll : null)
+            : (ScanOptionsExpander.IsExpanded ? ScanOptionsScroll
+                : FindingDetailCard.IsExpanded && FindingDetailCard.Visibility == Visibility.Visible ? FindingDetailScroll : null);
         if (optional is null) { _optionalLayoutInputs = null; return; }
         if (!ScanPage.IsMeasureValid || !ScanPage.IsArrangeValid) return;
         DataGrid? grid = ResultTabs.SelectedIndex == 0 && ReferenceFindingsExpander.IsExpanded && PriorityFindings.Count == 0
@@ -93,6 +144,7 @@ public partial class MainWindow
 
         bool compact = WindowLayout.ActualHeight < 680;
         double preferred = optional == ScanOptionsScroll ? (compact ? 90 : 126)
+            : optional == AccountStopLossScroll ? (WindowLayout.ActualHeight < 540 ? 58 : compact ? 84 : 150)
             : WindowLayout.ActualHeight < 540 ? 30 : compact ? 48 : 126;
         DataGridRow? row = FindScanVisual<DataGridRow>(grid);
         // Keep a complete summary row. Exceptionally long batch reasons are already
@@ -101,21 +153,37 @@ public partial class MainWindow
         if (grid == BatchResultsGrid) rowHeight = Math.Min(rowHeight, grid.FontSize * 4);
         double scale = VisualTreeHelper.GetDpi(ScanPage).DpiScaleY;
         // 扫描选项滚动区至少需容纳一整行可见交互控件；已从界面下线的 RemediationModeComboBox 不参与最小高度计算。
+        double stopLossStepHeight = new CheckBox?[]
+            {
+                StopLossStep1CheckBox,
+                StopLossStep2CheckBox,
+                StopLossStep3CheckBox,
+                StopLossStep4CheckBox
+            }
+            .Where(cb => cb is { Visibility: Visibility.Visible })
+            .Select(cb => cb!.DesiredSize.Height)
+            .DefaultIfEmpty(0)
+            .Max();
         double minimum = optional == ScanOptionsScroll
             ? new Control[] { WorkshopScopeComboBox, DownloadLocationsCheckBox, ExecutionHistoryCheckBox,
                 ArchiveCheckBox, AmsiCheckBox, DeepSignatureCheckBox, DomainBlockCheckBox,
                 ShowAdvancedTabsCheckBox }
                 .Max(control => control.DesiredSize.Height)
-            : FindingDetailScroll.FontSize * 1.5;
+            : optional == AccountStopLossScroll
+                ? Math.Max(AccountStopLossScroll.FontSize * 1.8, Math.Min(Math.Max(stopLossStepHeight + 2, 24), 38))
+                : FindingDetailScroll.FontSize * 1.5;
         minimum = Math.Ceiling(minimum * scale) / scale + 1 / scale;
         preferred = Math.Max(preferred, minimum);
 
         // A new size, DPI or fixed-content measurement starts one allocation round.
         // Do not include either optional.ActualHeight or the result viewport in this
         // key: both change as a consequence of the allocation itself.
+        double extraHeight = (AppUpdateBanner?.ActualHeight ?? 0) +
+            (ResultTabs.SelectedIndex == 2 ? (BatchOutcomeBanner?.ActualHeight ?? 0) : 0);
         OptionalLayoutInputs inputs = new(ScanPage.ActualWidth, ScanPage.ActualHeight, scale, minimum,
             optional, ResultTabs.SelectedIndex, rowHeight, ScanActionsBar.ActualHeight,
-            InstallationControls.ActualHeight, ScanProgressSummary.ActualHeight, SelectionActionsBar.ActualHeight);
+            InstallationControls.ActualHeight, ScanProgressSummary.ActualHeight, SelectionActionsBar.ActualHeight,
+            extraHeight);
         if (_optionalLayoutInputs != inputs)
         {
             _optionalLayoutInputs = inputs;
@@ -125,11 +193,16 @@ public partial class MainWindow
         // wrapped buttons, progress and language. Return the optional panel's current
         // space to the budget, reserve a row plus one physical pixel, then allocate it.
         double available = optional.ActualHeight + viewport.ActualHeight - rowHeight - 1 / scale;
+        double flooredAvailable = Math.Floor(available * scale + 1e-6) / scale;
+        double minStopLoss = Math.Floor(AccountStopLossScroll.FontSize * 1.6 * scale + 1e-6) / scale;
+        double effectiveMinimum = optional == AccountStopLossScroll
+            ? Math.Min(minimum, Math.Max(minStopLoss, flooredAvailable))
+            : minimum;
         // Rounded measure/arrange passes can return a pixel more than the previous
         // pass. Never give it back within the same round, which otherwise can keep
         // LayoutUpdated/UpdateLayout oscillating at fractional DPI.
         double height = Math.Min(_optionalHeightBudget,
-            Math.Max(minimum, Math.Floor(Math.Min(preferred, available) * scale + 1e-6) / scale));
+            Math.Max(effectiveMinimum, Math.Floor(Math.Min(preferred, available) * scale + 1e-6) / scale));
         _optionalHeightBudget = height;
         double previous = optional == ScanOptionsScroll ? optional.MaxHeight : optional.Height;
         // Quantize to pixels and avoid invalidating an already stable layout.
@@ -152,14 +225,20 @@ public partial class MainWindow
     private void ScanOptions_Expanded(object sender, RoutedEventArgs e)
     {
         if (FindingDetailCard is not null) FindingDetailCard.IsExpanded = false;
+        if (AccountStopLossCard is not null && WindowLayout.ActualHeight < 680) AccountStopLossCard.IsExpanded = false;
     }
 
     private void UpdateCompactHeader()
     {
         if (ScanStatusHeader is null || ScanOptionsExpander is null || FindingDetailCard is null || MainTabs is null) return;
+        bool onBatchExtras = ResultTabs?.SelectedIndex == 2 &&
+            (BatchOutcomeBanner?.Visibility == Visibility.Visible || AccountStopLossCard?.Visibility == Visibility.Visible);
+        bool hasAppBannerConflict = AppUpdateBanner?.Visibility == Visibility.Visible &&
+            (Findings?.Count > 0 || ResultTabs?.SelectedIndex == 2);
         bool needsRoom = MainTabs.SelectedIndex == 0 && (ActivityPanel.Visibility == Visibility.Visible ||
             ReferenceFindings?.Count > 0 || ScanOptionsExpander.IsExpanded ||
-            FindingDetailCard.Visibility == Visibility.Visible && FindingDetailCard.IsExpanded);
+            FindingDetailCard.Visibility == Visibility.Visible && FindingDetailCard.IsExpanded ||
+            onBatchExtras || hasAppBannerConflict);
         bool compactShort = WindowLayout.ActualHeight is > 0 and < 540 && needsRoom;
         ScanStatusHeader.Visibility = compactShort ? Visibility.Collapsed : Visibility.Visible;
         if (ScanVerdictBanner is not null)

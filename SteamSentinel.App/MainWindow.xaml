@@ -16,7 +16,8 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <Border x:Name="ActivityPanel" Grid.Row="0" Visibility="Collapsed" Margin="0" Padding="0"
+        <StackPanel Grid.Row="0">
+        <Border x:Name="ActivityPanel" Visibility="Collapsed" Margin="0" Padding="0"
                 Background="#F5F8FF" BorderBrush="#DCE7F8" BorderThickness="0,0,0,1"
                 AutomationProperties.Name="{ui:Text Ui.Xaml.MainWindow.006}" AutomationProperties.LiveSetting="Polite">
             <Grid>
@@ -55,6 +56,37 @@
                 <ProgressBar x:Name="ActivityProgressBar" Grid.Row="1" Height="3.5" Foreground="#2563EB" Background="#E2E8F0" IsIndeterminate="False" />
             </Grid>
         </Border>
+        <Border x:Name="AppUpdateBanner" Visibility="Collapsed" Margin="0" Padding="12,4"
+                Background="#EFF6FF" BorderBrush="#BFDBFE" BorderThickness="0,0,0,1"
+                AutomationProperties.LiveSetting="Polite">
+            <DockPanel LastChildFill="True">
+                <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center" Margin="10,0,0,0">
+                    <Button x:Name="DownloadVerifiedUpdateButton" Style="{StaticResource PrimaryButton}"
+                            MinHeight="24" Padding="8,2" FontSize="11.5" Margin="0,0,6,0"
+                            Content="{ui:Text V050.Ui.UpdateBanner.DownloadButton}" Click="DownloadVerifiedUpdate_Click" />
+                    <Button x:Name="OpenReleasePageButton" Style="{StaticResource SubtleCompactButton}"
+                            Margin="0,0,6,0"
+                            Content="{ui:Text V050.Ui.UpdateBanner.OpenReleasesButton}" Click="OpenReleasePage_Click" />
+                    <Button x:Name="DismissAppUpdateBannerButton" Style="{StaticResource SubtleCompactButton}"
+                            Content="×" Width="24" Padding="0,2" Margin="0"
+                            ToolTip="{ui:Text V050.Ui.UpdateBanner.DismissTooltip}"
+                            AutomationProperties.Name="{ui:Text V050.Ui.UpdateBanner.DismissTooltip}"
+                            Click="DismissAppUpdateBanner_Click" />
+                </StackPanel>
+                <StackPanel VerticalAlignment="Center">
+                    <DockPanel LastChildFill="True">
+                        <TextBlock x:Name="AppUpdateTitleText" DockPanel.Dock="Left" FontSize="12" FontWeight="SemiBold" Foreground="#1E3A8A"
+                                   VerticalAlignment="Center" Margin="0,0,8,0" TextTrimming="CharacterEllipsis" />
+                        <TextBlock x:Name="AppUpdateNotesText" FontSize="11.5" Foreground="#334155" VerticalAlignment="Center"
+                                   TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                    </DockPanel>
+                    <TextBlock x:Name="AppUpdateStatusText" Visibility="Collapsed" Margin="0,2,0,0" FontSize="11"
+                               Foreground="#1E40AF" TextTrimming="CharacterEllipsis"
+                               ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                </StackPanel>
+            </DockPanel>
+        </Border>
+        </StackPanel>
 
         <TabControl x:Name="MainTabs" Grid.Row="1" Style="{StaticResource ModernTopTabControl}" Margin="0">
             <TabItem Style="{StaticResource ModernTopTabItem}" Header="{ui:Text Ui.Xaml.MainWindow.007}">
@@ -220,8 +252,15 @@
                         <ProgressBar x:Name="ScanProgressBar" Grid.Row="3" Grid.ColumnSpan="2" Visibility="Collapsed" Margin="0,4,0,0" Height="2" Background="#EEF2F6" IsIndeterminate="False" />
                         <Border x:Name="ScanVerdictBanner" Grid.Row="4" Grid.ColumnSpan="2" Visibility="Collapsed"
                                 Margin="0,6,0,0" Padding="10,6" CornerRadius="8" BorderThickness="1">
-                            <TextBlock x:Name="ScanVerdictText" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
-                                       ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            <DockPanel LastChildFill="True">
+                                <Button x:Name="ScanVerdictDiagnosticButton" DockPanel.Dock="Right" Style="{StaticResource SubtleCompactButton}"
+                                        MinHeight="20" Padding="7,1" FontSize="11" Margin="8,0,0,0" VerticalAlignment="Center"
+                                        Visibility="Collapsed" Content="{ui:Text V050.Ui.DiagnosticTicket.Button}"
+                                        ToolTip="{ui:Text V050.Ui.DiagnosticTicket.ButtonTip}"
+                                        Click="DiagnosticTicket_Click" />
+                                <TextBlock x:Name="ScanVerdictText" VerticalAlignment="Center" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
+                                           ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                            </DockPanel>
                         </Border>
                     </Grid>
 
@@ -427,12 +466,17 @@
                         </Grid>
                     </TabItem>
                     <TabItem x:Name="BatchResultsTab" Style="{StaticResource ModernSubTabItem}" Header="{ui:Text Ui.Xaml.MainWindow.049}">
-                        <Grid Margin="10,6,10,6">
-                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+                        <Grid x:Name="BatchResultsLayout" Margin="10,6,10,6">
+                            <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                             <Border x:Name="BatchOutcomeBanner" Grid.Row="0" Visibility="Collapsed" Margin="0,0,0,4" Padding="10,5" CornerRadius="8" BorderThickness="1">
                                 <DockPanel LastChildFill="True">
                                     <Button x:Name="BatchOutcomeActionButton" DockPanel.Dock="Right" Style="{StaticResource SubtleCompactButton}"
-                                            Margin="10,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Click="BatchOutcomeAction_Click" />
+                                            Margin="6,0,0,0" VerticalAlignment="Center" Visibility="Collapsed" Click="BatchOutcomeAction_Click" />
+                                    <Button x:Name="BatchOutcomeDiagnosticButton" DockPanel.Dock="Right" Style="{StaticResource SubtleCompactButton}"
+                                            Margin="8,0,0,0" VerticalAlignment="Center" Visibility="Collapsed"
+                                            Content="{ui:Text V050.Ui.DiagnosticTicket.Button}"
+                                            ToolTip="{ui:Text V050.Ui.DiagnosticTicket.ButtonTip}"
+                                            Click="DiagnosticTicket_Click" />
                                     <StackPanel>
                                         <TextBlock x:Name="BatchOutcomeTitleText" FontSize="12.5" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"
                                                    ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
@@ -474,6 +518,29 @@
                                     </DataGridTextColumn>
                                 </DataGrid.Columns>
                             </DataGrid>
+                            <Expander x:Name="AccountStopLossCard" Grid.Row="3" Visibility="Collapsed" IsExpanded="False"
+                                      Margin="0,5,0,0" Padding="8,4" Background="#FFFBEB" BorderBrush="#FDE68A" BorderThickness="1"
+                                      Expanded="AccountStopLossCard_Expanded">
+                                <Expander.Header>
+                                    <TextBlock x:Name="AccountStopLossHeaderText" FontSize="12" FontWeight="SemiBold"
+                                               TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                </Expander.Header>
+                                <ScrollViewer x:Name="AccountStopLossScroll" Height="138" Margin="4,4,4,2"
+                                              VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                                    <StackPanel>
+                                        <TextBlock x:Name="AccountStopLossAccountsText" FontSize="11.5" FontWeight="SemiBold" Foreground="#0F172A" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="AccountStopLossSummaryText" Margin="0,3,0,0" FontSize="11.5" Foreground="#334155" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="AccountStopLossReasonsText" Margin="0,2,0,4" FontSize="11" Foreground="#475569" TextWrapping="Wrap" />
+                                        <TextBlock x:Name="AccountStopLossProgressText" Margin="0,0,0,4" FontSize="11" FontWeight="SemiBold" Foreground="#1D4ED8" TextWrapping="Wrap" />
+                                        <StackPanel x:Name="StopLossChecklistPanel">
+                                            <CheckBox x:Name="StopLossStep1CheckBox" Margin="0,2,0,3" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" Checked="StopLossStepCheckBox_Changed" Unchecked="StopLossStepCheckBox_Changed" />
+                                            <CheckBox x:Name="StopLossStep2CheckBox" Margin="0,0,0,3" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" Checked="StopLossStepCheckBox_Changed" Unchecked="StopLossStepCheckBox_Changed" />
+                                            <CheckBox x:Name="StopLossStep3CheckBox" Margin="0,0,0,3" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" Checked="StopLossStepCheckBox_Changed" Unchecked="StopLossStepCheckBox_Changed" />
+                                            <CheckBox x:Name="StopLossStep4CheckBox" Margin="0,0,0,1" HorizontalAlignment="Stretch" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Top" Checked="StopLossStepCheckBox_Changed" Unchecked="StopLossStepCheckBox_Changed" />
+                                        </StackPanel>
+                                    </StackPanel>
+                                </ScrollViewer>
+                            </Expander>
                         </Grid>
                     </TabItem>
                     <TabItem x:Name="TrustProxyTab" Style="{StaticResource ModernSubTabItem}" Visibility="Collapsed" Header="{ui:Text Ui.Xaml.MainWindow.055}">
@@ -633,7 +700,7 @@
                                 Visibility="Collapsed"
                                 Click="LaunchSteamSelfCheck_Click" />
                     </WrapPanel>
-                        <Button x:Name="RemediateButton" DockPanel.Dock="Right" VerticalAlignment="Top" Margin="8,0,0,0"
+                        <Button x:Name="RemediateButton" DockPanel.Dock="Right" VerticalAlignment="Top" Margin="6,0,0,0" Padding="8,5"
                                 IsEnabled="False" Content="{ui:Text Ui.Xaml.MainWindow.092}" Click="Remediate_Click" ToolTipService.ShowOnDisabled="True">
                             <Button.Style><Style TargetType="Button" BasedOn="{StaticResource PrimaryButton}">
                                 <Setter Property="Visibility" Value="Collapsed"/>
@@ -653,17 +720,24 @@
                             </Style></Button.Style>
                         </Button>
                         <WrapPanel>
-                            <Button x:Name="ExportButton" Content="{ui:Text Ui.Xaml.MainWindow.096}" IsEnabled="False" Click="Export_Click" />
-                            <WrapPanel>
-                            <WrapPanel.Style><Style TargetType="WrapPanel">
-                                <Setter Property="Visibility" Value="Collapsed"/>
-                                <Style.Triggers><DataTrigger Binding="{Binding SelectedIndex, ElementName=ResultTabs}" Value="0"><Setter Property="Visibility" Value="Visible"/></DataTrigger></Style.Triggers>
-                            </Style></WrapPanel.Style>
-                             <Button x:Name="SelectAllButton" Content="{ui:Text Ui.Xaml.MainWindow.097}" Click="SelectAll_Click" ToolTipService.ShowOnDisabled="True" />
-                            <Button x:Name="ClearSelectionButton" Content="{ui:Text Ui.Xaml.MainWindow.098}" Click="ClearSelection_Click" />
-                            <Button x:Name="ReviewFindingButton" Content="{ui:Text Ui.Xaml.MainWindow.099}" IsEnabled="False" Click="ReviewFinding_Click" ToolTip="{ui:Text Ui.Xaml.MainWindow.100}" ToolTipService.ShowOnDisabled="True" />
-                            <Button x:Name="OccupancyButton" Content="{ui:Text Ui.Xaml.MainWindow.101}" IsEnabled="False" Click="Occupancy_Click" ToolTip="{ui:Text Ui.Xaml.MainWindow.102}" />
-                            </WrapPanel>
+                            <WrapPanel.Resources>
+                                <Style x:Key="Tab0ActionButtonStyle" TargetType="Button" BasedOn="{StaticResource {x:Type Button}}">
+                                    <Setter Property="Padding" Value="6,5"/>
+                                    <Setter Property="Margin" Value="0,0,4,0"/>
+                                    <Setter Property="Visibility" Value="Collapsed"/>
+                                    <Style.Triggers>
+                                        <DataTrigger Binding="{Binding SelectedIndex, ElementName=ResultTabs}" Value="0">
+                                            <Setter Property="Visibility" Value="Visible"/>
+                                        </DataTrigger>
+                                    </Style.Triggers>
+                                </Style>
+                            </WrapPanel.Resources>
+                            <Button x:Name="ExportButton" Content="{ui:Text Ui.Xaml.MainWindow.096}" Padding="6,5" Margin="0,0,4,0" IsEnabled="False" Click="Export_Click" />
+                            <Button x:Name="DiagnosticTicketButton" Content="{ui:Text V050.Ui.DiagnosticTicket.Button}" ToolTip="{ui:Text V050.Ui.DiagnosticTicket.ButtonTip}" Click="DiagnosticTicket_Click" Padding="6,5" Margin="0,0,4,0" FontSize="11.5" />
+                            <Button x:Name="SelectAllButton" Style="{StaticResource Tab0ActionButtonStyle}" Content="{ui:Text Ui.Xaml.MainWindow.097}" Click="SelectAll_Click" ToolTipService.ShowOnDisabled="True" />
+                            <Button x:Name="ClearSelectionButton" Style="{StaticResource Tab0ActionButtonStyle}" Content="{ui:Text Ui.Xaml.MainWindow.098}" Click="ClearSelection_Click" />
+                            <Button x:Name="ReviewFindingButton" Style="{StaticResource Tab0ActionButtonStyle}" Content="{ui:Text Ui.Xaml.MainWindow.099}" IsEnabled="False" Click="ReviewFinding_Click" ToolTip="{ui:Text Ui.Xaml.MainWindow.100}" ToolTipService.ShowOnDisabled="True" />
+                            <Button x:Name="OccupancyButton" Style="{StaticResource Tab0ActionButtonStyle}" Content="{ui:Text Ui.Xaml.MainWindow.101}" IsEnabled="False" Click="Occupancy_Click" ToolTip="{ui:Text Ui.Xaml.MainWindow.102}" />
                         </WrapPanel>
                     </DockPanel>
                 </Grid>
@@ -735,7 +809,7 @@
                 </ScrollViewer>
             </TabItem>
             <TabItem Style="{StaticResource ModernTopTabItem}" Header="{ui:Text Ui.Language.Tab}">
-                <ui:LanguageSettingsView />
+                <ui:LanguageSettingsView x:Name="LanguageSettingsTabView" />
             </TabItem>
         </TabControl>
 

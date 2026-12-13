@@ -12279,4 +12279,72 @@ DER SHA-256：{3}
   <data name="V050.Ticket.PreviewSummarySlimmed" xml:space="preserve"><value>已完成诊断包脱敏瘦身（第 {5} 级裁剪）：{0} 条检出（已折叠 {1} 条低风险提示，已丢弃 {6} 条），{2} 份错误日志，明文 {3} 字节 -> Brotli 压缩 {4} 字节。</value></data>
   <data name="V050.Ticket.RateLimited" xml:space="preserve"><value>诊断工单提交触发频率限制，请稍后再试。</value></data>
   <data name="V050.Ticket.SubmitFailed" xml:space="preserve"><value>提交诊断工单失败（HTTP {0}）：{1}</value></data>
+  <data name="V050.Ui.Onboarding.WindowTitle" xml:space="preserve"><value>联网更新与隐私引导</value></data>
+  <data name="V050.Ui.Onboarding.Heading" xml:space="preserve"><value>选择 SteamSentinel 的联网更新方式</value></data>
+  <data name="V050.Ui.Onboarding.PrivacySummary" xml:space="preserve"><value>默认零设备指纹、零主动上传，仅单向拉取 RSA-PSS 签名规则库与更新清单。本地扫描、隔离与修复均可完全离线使用。</value></data>
+  <data name="V050.Ui.Onboarding.AutoModeLabel" xml:space="preserve"><value>自动更新病毒规则库 + 新版本提醒（推荐）</value></data>
+  <data name="V050.Ui.Onboarding.AutoModeHint" xml:space="preserve"><value>无 Cookie、无机器码，仅单向拉取签名规则更新与客户端新版提示。</value></data>
+  <data name="V050.Ui.Onboarding.OfflineModeLabel" xml:space="preserve"><value>纯离线手动模式</value></data>
+  <data name="V050.Ui.Onboarding.OfflineModeHint" xml:space="preserve"><value>绝不在后台发起联网请求；您仍可在设置页随时手动检查更新或导入本地 .srules 规则包。</value></data>
+  <data name="V050.Ui.Onboarding.OptInLabel" xml:space="preserve"><value>匿名协助预警新型创意工坊病毒与程序故障（自愿开启）</value></data>
+  <data name="V050.Ui.Onboarding.OptInHint" xml:space="preserve"><value>严格默认不勾选。仅在自动模式下静默上报公开创意工坊数字 ID、文件哈希或无路径故障码，绝不包含本地路径或账号信息。</value></data>
+  <data name="V050.Ui.Onboarding.ConfirmButton" xml:space="preserve"><value>确认并继续</value></data>
+  <data name="V050.Ui.NetworkSettings.Title" xml:space="preserve"><value>规则库与联网隐私设置</value></data>
+  <data name="V050.Ui.NetworkSettings.RuleStatus" xml:space="preserve"><value>当前规则版本：{0}（来源：{1}）</value></data>
+  <data name="V050.Ui.NetworkSettings.SourceBuiltIn" xml:space="preserve"><value>内置规则库</value></data>
+  <data name="V050.Ui.NetworkSettings.SourceSignedPackage" xml:space="preserve"><value>签名规则包</value></data>
+  <data name="V050.Ui.NetworkSettings.ModeLabel" xml:space="preserve"><value>联网更新策略</value></data>
+  <data name="V050.Ui.NetworkSettings.AutoMode" xml:space="preserve"><value>自动更新病毒规则库 + 新版本提醒（推荐）</value></data>
+  <data name="V050.Ui.NetworkSettings.OfflineMode" xml:space="preserve"><value>纯离线手动模式（不自动联网）</value></data>
+  <data name="V050.Ui.NetworkSettings.OptInPulse" xml:space="preserve"><value>匿名协助预警新型创意工坊病毒与程序故障（自愿开启）</value></data>
+  <data name="V050.Ui.NetworkSettings.OptInOfflineNote" xml:space="preserve"><value>当前已选离线模式，匿名预警雷达处于静默禁用状态。</value></data>
+  <data name="V050.Ui.NetworkSettings.SaveButton" xml:space="preserve"><value>保存联网设置</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckUpdatesButton" xml:space="preserve"><value>立即检查更新</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportRulesButton" xml:space="preserve"><value>导入本地 .srules 规则包</value></data>
+  <data name="V050.Ui.NetworkSettings.Saved" xml:space="preserve"><value>联网与隐私设置已保存。</value></data>
+  <data name="V050.Ui.NetworkSettings.SaveFailed" xml:space="preserve"><value>联网设置保存失败：{0}</value></data>
+  <data name="V050.Ui.NetworkSettings.ReadError" xml:space="preserve"><value>联网配置文件不可读，已安全回退为关闭匿名遥测的默认配置。</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckingUpdates" xml:space="preserve"><value>正在核验远程签名更新清单...</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckFailed" xml:space="preserve"><value>检查更新失败：{0}</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportDialogTitle" xml:space="preserve"><value>导入已签名的 SteamSentinel 规则包</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportDialogFilter" xml:space="preserve"><value>签名规则包 (*.srules)|*.srules|所有文件 (*.*)|*.*</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportSuccess" xml:space="preserve"><value>已成功导入签名规则包 {0}（当前生效 {1} 条哈希规则）。</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportFailed" xml:space="preserve"><value>导入本地规则包失败：{0}</value></data>
+  <data name="V050.Ui.UpdateBanner.Title" xml:space="preserve"><value>发现新版客户端 v{0}（当前 v{1}）</value></data>
+  <data name="V050.Ui.UpdateBanner.DownloadButton" xml:space="preserve"><value>安全下载验证升级</value></data>
+  <data name="V050.Ui.UpdateBanner.Downloading" xml:space="preserve"><value>正在安全下载并核验安装包签名（{0}%）...</value></data>
+  <data name="V050.Ui.UpdateBanner.OpenReleasesButton" xml:space="preserve"><value>官网发布页</value></data>
+  <data name="V050.Ui.UpdateBanner.DismissTooltip" xml:space="preserve"><value>关闭此版本更新提示</value></data>
+  <data name="V050.Ui.UpdateBanner.VerifiedReadyTitle" xml:space="preserve"><value>安装包核验通过</value></data>
+  <data name="V050.Ui.UpdateBanner.VerifiedReadyPrompt" xml:space="preserve"><value>新版本安装包已通过 SHA-256 哈希与离线数字签名校验（{0}）。是否立即启动安装程序？</value></data>
+  <data name="V050.Ui.UpdateBanner.RejectedTitle" xml:space="preserve"><value>已拒绝不安全的更新安装包</value></data>
+  <data name="V050.Ui.UpdateBanner.RejectedBody" xml:space="preserve"><value>下载的更新文件未通过完整性或签名核验，已物理删除并中止升级：{0}</value></data>
+  <data name="V050.Ui.UpdateBanner.NoManifest" xml:space="preserve"><value>当前尚无已验签的可用更新清单。</value></data>
+  <data name="V050.Ui.Footer.RulesUpdated" xml:space="preserve"><value>规则库已热更新至 {0}（{1} 条哈希规则）。</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Button" xml:space="preserve"><value>获取诊断码</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ButtonTip" xml:space="preserve"><value>本地脱敏并加密上传诊断信息，生成供排查使用的短诊断码</value></data>
+  <data name="V050.Ui.DiagnosticTicket.WindowTitle" xml:space="preserve"><value>一键获取加密诊断码</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Description" xml:space="preserve"><value>个人用户名、主机名、SID、令牌与私人路径会在本地彻底脱敏后进行混合加密（SSDIAG1）。您可先查看完整脱敏内容再决定是否上传。</value></data>
+  <data name="V050.Ui.DiagnosticTicket.NoteLabel" xml:space="preserve"><value>可选问题备注（限 200 字，提交前同样会自动脱敏）</value></data>
+  <data name="V050.Ui.DiagnosticTicket.NoteCounter" xml:space="preserve"><value>{0} / 200</value></data>
+  <data name="V050.Ui.DiagnosticTicket.PreviewButton" xml:space="preserve"><value>预览脱敏上传内容</value></data>
+  <data name="V050.Ui.DiagnosticTicket.PreviewWindowTitle" xml:space="preserve"><value>脱敏后即将加密上传的内容预览</value></data>
+  <data name="V050.Ui.DiagnosticTicket.SubmitButton" xml:space="preserve"><value>加密上传并复制诊断码</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CloseButton" xml:space="preserve"><value>关闭</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Uploading" xml:space="preserve"><value>正在本地脱敏、求解工作量证明并加密上传...</value></data>
+  <data name="V050.Ui.DiagnosticTicket.SuccessHeading" xml:space="preserve"><value>诊断码生成成功（有效期 {0} 天）</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CopiedStatus" xml:space="preserve"><value>诊断短码已自动复制到剪贴板。</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ClipboardUnavailable" xml:space="preserve"><value>上传成功，但剪贴板暂时被占用，请手动复制上方诊断码。</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ArchivePath" xml:space="preserve"><value>本地 SentTickets 留档路径：{0}</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CopyAgainButton" xml:space="preserve"><value>复制短码</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Failed" xml:space="preserve"><value>加密上传失败：{0}</value></data>
+  <data name="V050.Ui.StopLoss.CardHeader" xml:space="preserve"><value>Steam 账号四步保库存止损向导 · {0}</value></data>
+  <data name="V050.Ui.StopLoss.Level.Critical" xml:space="preserve"><value>极高暴露风险</value></data>
+  <data name="V050.Ui.StopLoss.Level.Elevated" xml:space="preserve"><value>较高暴露风险</value></data>
+  <data name="V050.Ui.StopLoss.Level.Low" xml:space="preserve"><value>低度暴露提醒</value></data>
+  <data name="V050.Ui.StopLoss.Level.None" xml:space="preserve"><value>未见篡改风险</value></data>
+  <data name="V050.Ui.StopLoss.AccountsPrefix" xml:space="preserve"><value>本地脱敏账号：{0}</value></data>
+  <data name="V050.Ui.StopLoss.AccountRecentTag" xml:space="preserve"><value> [最近登录]</value></data>
+  <data name="V050.Ui.StopLoss.NoAccounts" xml:space="preserve"><value>未读取到本地 loginusers.vdf 账号记录</value></data>
+  <data name="V050.Ui.StopLoss.ChecklistProgress" xml:space="preserve"><value>止损核对进度：已完成 {0}/{1} 项</value></data>
 </root>

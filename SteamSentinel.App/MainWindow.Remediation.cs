@@ -297,6 +297,7 @@ public partial class MainWindow
         UpdateBatchActionDetailsAvailability();
         UpdateSteamRecoveryActions();
         UpdateBatchOutcomeBanner();
+        UpdateAccountStopLossCard();
         BatchResultsTab.Header = DisplayText.Format("Remediation.UpdateBatchResults.01", (_caseBatch.Targets.Count));
     }
 
@@ -308,6 +309,8 @@ public partial class MainWindow
         {
             BatchOutcomeBanner.Visibility = Visibility.Collapsed;
             BatchOutcomeActionButton.Visibility = Visibility.Collapsed;
+            if (BatchOutcomeDiagnosticButton is not null)
+                BatchOutcomeDiagnosticButton.Visibility = Visibility.Collapsed;
             return;
         }
 
@@ -315,6 +318,11 @@ public partial class MainWindow
                           _caseBatch.Targets.Any(t => t.State != RemediationTargetState.Completed);
         bool remainingHighRisk = HasRemainingRiskAfterBatch();
         bool isSuccess = !incomplete && !remainingHighRisk;
+        if (BatchOutcomeDiagnosticButton is not null)
+        {
+            BatchOutcomeDiagnosticButton.Visibility = isSuccess ? Visibility.Collapsed : Visibility.Visible;
+            BatchOutcomeDiagnosticButton.IsEnabled = !_busy;
+        }
 
         BatchOutcomeBanner.Background = isSuccess ? BatchSuccessBackground : BatchWarningBackground;
         BatchOutcomeBanner.BorderBrush = isSuccess ? BatchSuccessBorder : BatchWarningBorder;

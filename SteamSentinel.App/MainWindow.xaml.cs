@@ -24,7 +24,7 @@ namespace SteamSentinel.App;
 
 public partial class MainWindow : Window
 {
-    private readonly ScanCoordinator _coordinator = new();
+    private ScanCoordinator _coordinator = new();
     private SteamLayout _findingScopeLayout = new();
     private ScanReport? _findingHandlingReport;
     private readonly ArchiveWorkerClient _workerClient = new();
@@ -146,6 +146,7 @@ public partial class MainWindow : Window
         SetBusy(true);
         HeaderDetailText.Text = DisplayText.Format("Ui.xaml.Constructor.03", (_coordinator.Rules.Version));
         UpdateHeaderStatusTone(HeaderStatusTone.Neutral);
+        InitializeCloudAndSettingsIntegration();
         Localizer.Instance.LanguageChanged += OnLanguageChanged;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -181,7 +182,15 @@ public partial class MainWindow : Window
             HeaderDetailText.Text = DisplayText.Get("Ui.xaml.MainWindow_Loaded.07");
             FooterText.Text = SteamSentinel.Core.Reporting.MessageExceptions.Display(ex);
         }
-        finally { SetBusy(false); ShowStartupLanguageNotice(); }
+        finally
+        {
+            SetBusy(false);
+            ShowStartupLanguageNotice();
+            if (ShouldRunInteractiveCloudStartup())
+            {
+                _ = Dispatcher.BeginInvoke(new Func<Task>(RunInteractiveStartupCloudTasksAsync));
+            }
+        }
     }
 
     private void ScanSettings_Click(object sender, RoutedEventArgs e)
@@ -439,6 +448,7 @@ public partial class MainWindow : Window
                 _lastFullSystemAndContentScanId = _lastReport.ScanId;
             PopulateFindings(_lastReport);
             UpdateSummary(_lastReport);
+            _ = TryDispatchScanTelemetryPulsesAsync(_lastReport, scanFailure: null);
         }
         catch (OperationCanceledException ex)
         {
@@ -454,6 +464,7 @@ public partial class MainWindow : Window
             if (contentAttempted) PreserveScanFailure(_lastReport ?? systemReport, mode, customRoots, ex, cancelled: false);
             else PreserveSystemStageFailure(systemReport, mode, ex, cancelled: false);
             AppErrorLog.Write("Scan", ex);
+            _ = TryDispatchScanTelemetryPulsesAsync(_lastReport, ex);
             if (!_closeWhenIdle) MessageBox.Show(this, SteamSentinel.Core.Reporting.MessageExceptions.Display(ex), DisplayText.Get("Ui.xaml.StartScanAsync.14"), MessageBoxButton.OK, MessageBoxImage.Error);
         }
         finally
@@ -746,6 +757,10 @@ public partial class MainWindow : Window
     {
         if (ScanVerdictBanner is null || ScanVerdictText is null) return;
         _hasScanVerdict = true;
+        bool showIncompleteDiagnosticButton =
+            report.ExecutionState is ScanExecutionState.Failed or ScanExecutionState.Cancelled ||
+            report.Coverage != ScanCoverage.Complete ||
+            explicitContentUnchecked;
         if (confirmed || handling.SelectableCount > 0)
         {
             int count = Math.Max(handling.SelectableCount, report.Findings.Count(f => f.IsKnownMalware));
@@ -764,8 +779,7 @@ public partial class MainWindow : Window
             ScanVerdictText.Foreground = VerdictReviewForeground;
             ScanVerdictText.Text = DisplayText.Format("Ui.P2C.Verdict.Review", count);
         }
-        else if (report.ExecutionState is ScanExecutionState.Failed or ScanExecutionState.Cancelled ||
-            report.Coverage != ScanCoverage.Complete || explicitContentUnchecked)
+        else if (showIncompleteDiagnosticButton)
         {
             ScanVerdictBanner.Background = VerdictIncompleteBackground;
             ScanVerdictBanner.BorderBrush = VerdictIncompleteBorder;
@@ -778,6 +792,11 @@ public partial class MainWindow : Window
             ScanVerdictBanner.BorderBrush = VerdictCleanBorder;
             ScanVerdictText.Foreground = VerdictCleanForeground;
             ScanVerdictText.Text = DisplayText.Get("Ui.P2C.Verdict.Clean");
+        }
+        if (ScanVerdictDiagnosticButton is not null)
+        {
+            ScanVerdictDiagnosticButton.Visibility = showIncompleteDiagnosticButton ? Visibility.Visible : Visibility.Collapsed;
+            ScanVerdictDiagnosticButton.IsEnabled = !_busy;
         }
         UpdateCompactHeader();
     }
@@ -1123,6 +1142,9 @@ public partial class MainWindow : Window
         CancelScanButton.IsEnabled = busy && _scanCancellation is not null;
         UpdateRemediationEligibility();
         ExportButton.IsEnabled = !busy && _lastReport is not null;
+        if (DiagnosticTicketButton is not null) DiagnosticTicketButton.IsEnabled = !busy;
+        if (ScanVerdictDiagnosticButton is not null) ScanVerdictDiagnosticButton.IsEnabled = !busy;
+        if (BatchOutcomeDiagnosticButton is not null) BatchOutcomeDiagnosticButton.IsEnabled = !busy;
         UpdateFindingActions();
         UpdateSteamRecoveryActions();
         UpdateBatchOutcomeBanner();

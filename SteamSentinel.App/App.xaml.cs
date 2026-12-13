@@ -13,6 +13,7 @@ namespace SteamSentinel.App;
 public partial class App : Application
 {
     internal bool AdministratorWindowRequested { get; private set; }
+    internal bool IsInteractiveRuntime { get; private set; }
     internal LanguageStartupState? LanguageStartup { get; private set; }
     private bool _handlingUnhandledError;
 
@@ -26,6 +27,8 @@ public partial class App : Application
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        // UiFixtureApplication 在泵送消息前会显式清空 StartupUri，以此隔离测试夹具与真实交互启动。
+        IsInteractiveRuntime = StartupUri is not null;
         DispatcherUnhandledException += (_, args) =>
         {
             args.Handled = true;

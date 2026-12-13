@@ -12279,4 +12279,72 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Ticket.PreviewSummarySlimmed" xml:space="preserve"><value>Sanitized diagnostic package (slimmed tier {5}): {0} finding(s) ({1} low-severity folded, {6} dropped), {2} error log(s), {3} bytes raw -> {4} bytes Brotli compressed.</value></data>
   <data name="V050.Ticket.RateLimited" xml:space="preserve"><value>Diagnostic upload is temporarily rate-limited; please try again later.</value></data>
   <data name="V050.Ticket.SubmitFailed" xml:space="preserve"><value>Failed to submit the diagnostic ticket (HTTP {0}): {1}</value></data>
+  <data name="V050.Ui.Onboarding.WindowTitle" xml:space="preserve"><value>Networking &amp; Privacy Preferences</value></data>
+  <data name="V050.Ui.Onboarding.Heading" xml:space="preserve"><value>Choose how SteamSentinel connects online</value></data>
+  <data name="V050.Ui.Onboarding.PrivacySummary" xml:space="preserve"><value>By default, SteamSentinel sends zero device fingerprints and uploads nothing. Automatic mode only performs one-way downloads of RSA-PSS signed rule packages and update manifests.</value></data>
+  <data name="V050.Ui.Onboarding.AutoModeLabel" xml:space="preserve"><value>Automatic rule updates + new version alerts (Recommended)</value></data>
+  <data name="V050.Ui.Onboarding.AutoModeHint" xml:space="preserve"><value>Checks signed rule packages and client version announcements with no cookies or machine IDs.</value></data>
+  <data name="V050.Ui.Onboarding.OfflineModeLabel" xml:space="preserve"><value>Offline manual mode only</value></data>
+  <data name="V050.Ui.Onboarding.OfflineModeHint" xml:space="preserve"><value>Never makes background network requests. You can still check manually or import local .srules packages anytime.</value></data>
+  <data name="V050.Ui.Onboarding.OptInLabel" xml:space="preserve"><value>Anonymously help warn about new Workshop malware &amp; app crashes (Opt-in Radar)</value></data>
+  <data name="V050.Ui.Onboarding.OptInHint" xml:space="preserve"><value>Off by default. When enabled in automatic mode, only sends public numeric Workshop IDs, file SHA-256, or path-free error codes - never personal paths or Steam accounts.</value></data>
+  <data name="V050.Ui.Onboarding.ConfirmButton" xml:space="preserve"><value>Save and continue</value></data>
+  <data name="V050.Ui.NetworkSettings.Title" xml:space="preserve"><value>Rule Catalog &amp; Network Privacy</value></data>
+  <data name="V050.Ui.NetworkSettings.RuleStatus" xml:space="preserve"><value>Active rules: {0} (Source: {1})</value></data>
+  <data name="V050.Ui.NetworkSettings.SourceBuiltIn" xml:space="preserve"><value>Built-in rule catalog</value></data>
+  <data name="V050.Ui.NetworkSettings.SourceSignedPackage" xml:space="preserve"><value>Signed rule package</value></data>
+  <data name="V050.Ui.NetworkSettings.ModeLabel" xml:space="preserve"><value>Update &amp; connection policy</value></data>
+  <data name="V050.Ui.NetworkSettings.AutoMode" xml:space="preserve"><value>Auto-update signed rules &amp; notify app updates (Recommended)</value></data>
+  <data name="V050.Ui.NetworkSettings.OfflineMode" xml:space="preserve"><value>Offline manual mode (no background requests)</value></data>
+  <data name="V050.Ui.NetworkSettings.OptInPulse" xml:space="preserve"><value>Anonymously help warn about new Workshop malware &amp; app crashes (Opt-in)</value></data>
+  <data name="V050.Ui.NetworkSettings.OptInOfflineNote" xml:space="preserve"><value>Anonymous radar is automatically inactive while offline mode is selected.</value></data>
+  <data name="V050.Ui.NetworkSettings.SaveButton" xml:space="preserve"><value>Save network settings</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckUpdatesButton" xml:space="preserve"><value>Check updates now</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportRulesButton" xml:space="preserve"><value>Import local .srules</value></data>
+  <data name="V050.Ui.NetworkSettings.Saved" xml:space="preserve"><value>Network and privacy settings saved.</value></data>
+  <data name="V050.Ui.NetworkSettings.SaveFailed" xml:space="preserve"><value>Network settings could not be saved: {0}</value></data>
+  <data name="V050.Ui.NetworkSettings.ReadError" xml:space="preserve"><value>Network settings file could not be read; safe offline-radar-off defaults were applied.</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckingUpdates" xml:space="preserve"><value>Checking signed update manifest...</value></data>
+  <data name="V050.Ui.NetworkSettings.CheckFailed" xml:space="preserve"><value>Update check failed: {0}</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportDialogTitle" xml:space="preserve"><value>Import signed SteamSentinel rule package</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportDialogFilter" xml:space="preserve"><value>Signed rule packages (*.srules)|*.srules|All files (*.*)|*.*</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportSuccess" xml:space="preserve"><value>Imported signed rule package {0} ({1} hash rules active).</value></data>
+  <data name="V050.Ui.NetworkSettings.ImportFailed" xml:space="preserve"><value>Failed to import rule package: {0}</value></data>
+  <data name="V050.Ui.UpdateBanner.Title" xml:space="preserve"><value>Update available: v{0} (current v{1})</value></data>
+  <data name="V050.Ui.UpdateBanner.DownloadButton" xml:space="preserve"><value>Download verified update</value></data>
+  <data name="V050.Ui.UpdateBanner.Downloading" xml:space="preserve"><value>Downloading &amp; verifying installer ({0}%)...</value></data>
+  <data name="V050.Ui.UpdateBanner.OpenReleasesButton" xml:space="preserve"><value>Release page</value></data>
+  <data name="V050.Ui.UpdateBanner.DismissTooltip" xml:space="preserve"><value>Dismiss update notice</value></data>
+  <data name="V050.Ui.UpdateBanner.VerifiedReadyTitle" xml:space="preserve"><value>Verified installer ready</value></data>
+  <data name="V050.Ui.UpdateBanner.VerifiedReadyPrompt" xml:space="preserve"><value>Installer passed SHA-256 and offline Authenticode verification ({0}). Launch the installer now?</value></data>
+  <data name="V050.Ui.UpdateBanner.RejectedTitle" xml:space="preserve"><value>Update blocked by security check</value></data>
+  <data name="V050.Ui.UpdateBanner.RejectedBody" xml:space="preserve"><value>The downloaded update failed integrity or signature verification and was deleted: {0}</value></data>
+  <data name="V050.Ui.UpdateBanner.NoManifest" xml:space="preserve"><value>No verified update manifest is currently available.</value></data>
+  <data name="V050.Ui.Footer.RulesUpdated" xml:space="preserve"><value>Rules hot-updated to {0} ({1} hash rules).</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Button" xml:space="preserve"><value>Diagnostics</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ButtonTip" xml:space="preserve"><value>Scrub personal paths, preview payload, and obtain an encrypted diagnostic code</value></data>
+  <data name="V050.Ui.DiagnosticTicket.WindowTitle" xml:space="preserve"><value>Encrypted Diagnostic Code</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Description" xml:space="preserve"><value>Personal usernames, hostnames, SIDs, tokens, and private paths are scrubbed locally before hybrid encryption. You can inspect the exact sanitized JSON before uploading.</value></data>
+  <data name="V050.Ui.DiagnosticTicket.NoteLabel" xml:space="preserve"><value>Optional issue description (max 200 characters; also scrubbed locally)</value></data>
+  <data name="V050.Ui.DiagnosticTicket.NoteCounter" xml:space="preserve"><value>{0} / 200</value></data>
+  <data name="V050.Ui.DiagnosticTicket.PreviewButton" xml:space="preserve"><value>Preview sanitized content</value></data>
+  <data name="V050.Ui.DiagnosticTicket.PreviewWindowTitle" xml:space="preserve"><value>Sanitized Diagnostic Payload Preview</value></data>
+  <data name="V050.Ui.DiagnosticTicket.SubmitButton" xml:space="preserve"><value>Encrypt, upload &amp; copy code</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CloseButton" xml:space="preserve"><value>Close</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Uploading" xml:space="preserve"><value>Scrubbing, solving PoW challenge, and encrypting upload...</value></data>
+  <data name="V050.Ui.DiagnosticTicket.SuccessHeading" xml:space="preserve"><value>Diagnostic code created (valid {0} days)</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CopiedStatus" xml:space="preserve"><value>Diagnostic code copied to clipboard.</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ClipboardUnavailable" xml:space="preserve"><value>Upload succeeded, but clipboard is busy; copy the code above manually.</value></data>
+  <data name="V050.Ui.DiagnosticTicket.ArchivePath" xml:space="preserve"><value>Local SentTickets archive: {0}</value></data>
+  <data name="V050.Ui.DiagnosticTicket.CopyAgainButton" xml:space="preserve"><value>Copy code</value></data>
+  <data name="V050.Ui.DiagnosticTicket.Failed" xml:space="preserve"><value>Upload failed: {0}</value></data>
+  <data name="V050.Ui.StopLoss.CardHeader" xml:space="preserve"><value>Steam Account Stop-Loss Guide · {0}</value></data>
+  <data name="V050.Ui.StopLoss.Level.Critical" xml:space="preserve"><value>Critical Exposure</value></data>
+  <data name="V050.Ui.StopLoss.Level.Elevated" xml:space="preserve"><value>Elevated Exposure</value></data>
+  <data name="V050.Ui.StopLoss.Level.Low" xml:space="preserve"><value>Low Exposure</value></data>
+  <data name="V050.Ui.StopLoss.Level.None" xml:space="preserve"><value>No Tampering Found</value></data>
+  <data name="V050.Ui.StopLoss.AccountsPrefix" xml:space="preserve"><value>Masked local profiles: {0}</value></data>
+  <data name="V050.Ui.StopLoss.AccountRecentTag" xml:space="preserve"><value> [recent]</value></data>
+  <data name="V050.Ui.StopLoss.NoAccounts" xml:space="preserve"><value>No local loginusers.vdf account records found</value></data>
+  <data name="V050.Ui.StopLoss.ChecklistProgress" xml:space="preserve"><value>Checklist progress: {0}/{1} completed</value></data>
 </root>

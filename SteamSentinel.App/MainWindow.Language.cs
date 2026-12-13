@@ -43,6 +43,7 @@ public partial class MainWindow
         ApplyInstallationSecurityStatus();
         RefreshActivityLocalizedText();
         RefreshSteamRecoveryButtonsLocalizedText();
+        RefreshCloudSyncLocalizedUi();
 
         if (_busy)
         {
@@ -124,6 +125,7 @@ public partial class MainWindow
 
         RefreshCaseRecordsLanguage();
         UpdateSteamRecoveryActions();
+        RefreshCloudSyncLocalizedUi();
     }
 
     private void RefreshWorkshopScopeItems(bool preserveSelection)
