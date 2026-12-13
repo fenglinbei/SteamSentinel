@@ -220,6 +220,7 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                 cancellationToken.ThrowIfCancellationRequested();
                 string path = Path.Combine(directory, name);
                 if (!File.Exists(path) || handled.Contains(path)) continue;
+                handled.Add(Path.GetFullPath(path));
 
                 FileInfo info = new(path);
                 string sha256 = await Hashing.Sha256FileAsync(path, cancellationToken,
@@ -303,6 +304,18 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                         ? [SuggestedActionKind.QuarantineFile]
                         : [SuggestedActionKind.ReviewOnly]
                 });
+            }
+
+            if (catalog is { HasVerifiedInstalledIndex: true })
+            {
+                await ScanUnlistedBinariesInDirectoryAsync(
+                    steamRoot,
+                    directory,
+                    catalog,
+                    handled,
+                    candidateDlls,
+                    report,
+                    cancellationToken);
             }
         }
     }
@@ -524,10 +537,10 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
         if (skippedFiles > 0) report.Coverage = ScanCoverage.Partial;
     }
 
-    private SignatureResult VerifyRootFileSignature(string path) =>
+    private SignatureResult VerifyRootFileSignature(string path, SafeFileHandle? fileHandle = null) =>
         _verifyBinarySignature is not null
-            ? _verifyBinarySignature(path, null)
-            : AuthenticodeVerifier.VerifyOffline(path);
+            ? _verifyBinarySignature(path, fileHandle)
+            : AuthenticodeVerifier.VerifyOffline(path, fileHandle);
 
     private static bool IsTrustedOfficialBinarySignature(SignatureResult signature) =>
         signature.Status == SignatureStatus.Valid &&
@@ -571,6 +584,185 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
         ContentDiscovery.IsWithin(fullPath, Path.Combine(steamRoot, "steamui")) ||
         ContentDiscovery.IsWithin(fullPath, Path.Combine(steamRoot, "clientui")) ||
         Path.GetFullPath(fullPath).Equals(Path.GetFullPath(Path.Combine(steamRoot, "resource", "webkit.css")), StringComparison.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> UnlistedBinaryExtensions =
+        new([".dll", ".drv", ".asi", ".exe"], StringComparer.OrdinalIgnoreCase);
+
+    private static bool HasMatchingInstalledEntry(
+        string steamRoot,
+        string path,
+        long fileLength,
+        uint crc32,
+        SteamPackageCatalog catalog)
+    {
+        if (!catalog.HasVerifiedInstalledIndex) return false;
+        string rel = Path.GetRelativePath(steamRoot, path);
+        return catalog.TryGetInstalledEntry(rel, out SteamInstalledFileEntry? entry) &&
+               !entry.IsDirectory &&
+               entry.Size == fileLength &&
+               entry.Size <= SteamPackageArchive.MaximumExtractedFileBytes &&
+               crc32 == entry.Crc32;
+    }
+
+    private async Task ScanUnlistedBinariesInDirectoryAsync(
+        string steamRoot,
+        string directory,
+        SteamPackageCatalog catalog,
+        HashSet<string> handled,
+        string[] candidateDlls,
+        ScanReport report,
+        CancellationToken cancellationToken)
+    {
+        string fullSteamRoot = Path.GetFullPath(steamRoot);
+        bool isSteamRoot = Path.GetFullPath(directory).Equals(fullSteamRoot, StringComparison.OrdinalIgnoreCase);
+        HashSet<string> candidateDllSet = new(candidateDlls, StringComparer.OrdinalIgnoreCase);
+
+        IEnumerable<string> candidates;
+        try
+        {
+            candidates = Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+        {
+            return;
+        }
+
+        foreach (string rawPath in candidates)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (!UnlistedBinaryExtensions.Contains(Path.GetExtension(rawPath)))
+                continue;
+
+            string fullPath = Path.GetFullPath(rawPath);
+            string fileName = Path.GetFileName(fullPath);
+            if (!handled.Add(fullPath) || candidateDllSet.Contains(fileName))
+                continue;
+            if (isSteamRoot && fileName.Equals("steam.exe", StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (!ContentDiscovery.IsLocalSafePath(fullPath))
+                continue;
+
+            try
+            {
+                await using FileStream stream = RelatedArtifactReader.Open(fullPath);
+                RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, fullPath);
+                long fileLength = stream.Length;
+                string? sha256 = null;
+                HashRule? known = null;
+                bool knownMalware = false;
+                SignatureResult signature;
+                SteamAlertEmbeddedProof? embeddedProof = null;
+
+                if (fileLength <= SteamPackageArchive.MaximumExtractedFileBytes)
+                {
+                    using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                    uint crc = 0xFFFFFFFFu;
+                    byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+                    try
+                    {
+                        while (true)
+                        {
+                            int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                            if (read == 0) break;
+                            hasher.AppendData(buffer, 0, read);
+                            crc = SteamPackageArchive.UpdateCrc32(crc, buffer.AsSpan(0, read));
+                            report.Metrics.BytesHashed += read;
+                        }
+                    }
+                    finally
+                    {
+                        System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                    }
+
+                    sha256 = Convert.ToHexString(hasher.GetHashAndReset());
+                    known = FindKnownHash(sha256);
+                    knownMalware = known?.Malware == true;
+                    // 若未命中已知恶意哈希且完整匹配官方 .installed 条目，则为正版自带组件直接放行
+                    if (!knownMalware && HasMatchingInstalledEntry(fullSteamRoot, fullPath, fileLength, crc ^ 0xFFFFFFFFu, catalog))
+                        continue;
+
+                    signature = VerifyRootFileSignature(fullPath, stream.SafeFileHandle);
+                    // 合法微软 / Valve / 第三方有效受信任离线 Authenticode 签名均放行
+                    if (!knownMalware && signature.Status == SignatureStatus.Valid)
+                        continue;
+
+                    if (!knownMalware && fileLength > 0 && stream.CanSeek)
+                    {
+                        stream.Position = 0;
+                        embeddedProof = SteamAlertEmbeddedEvidence.Inspect(stream, rules, cancellationToken);
+                    }
+                }
+                else
+                {
+                    // 超过 64 MiB 的大型二进制（如 libcef.dll）先核验签名，有效签名直接跳过以避免无谓全量哈希
+                    signature = VerifyRootFileSignature(fullPath, stream.SafeFileHandle);
+                    if (signature.Status == SignatureStatus.Valid)
+                        continue;
+
+                    if (fileLength <= MaximumTotalScriptBytes)
+                    {
+                        using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+                        byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+                        try
+                        {
+                            while (true)
+                            {
+                                int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                                if (read == 0) break;
+                                hasher.AppendData(buffer, 0, read);
+                                report.Metrics.BytesHashed += read;
+                            }
+                        }
+                        finally
+                        {
+                            System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+                        }
+
+                        sha256 = Convert.ToHexString(hasher.GetHashAndReset());
+                        known = FindKnownHash(sha256);
+                        knownMalware = known?.Malware == true;
+                    }
+                }
+
+                bool confirmedMalicious = knownMalware || embeddedProof is not null;
+                MessageText titleText = confirmedMalicious
+                    ? MessageText.Create("V050.Detect.UnlistedBinary.ConfirmedTitle")
+                    : MessageText.Create("V050.Detect.UnlistedBinary.Title");
+                MessageText evidenceText = knownMalware
+                    ? MessageText.Create("V050.Detect.UnlistedBinary.EvidenceKnownMalware",
+                        known!.Id, signature.DetailText, sha256 ?? string.Empty)
+                    : embeddedProof is not null
+                        ? MessageText.Create("V050.Detect.UnlistedBinary.EvidenceEmbeddedCore",
+                            embeddedProof.RuleId, embeddedProof.PayloadSha256, signature.DetailText, sha256 ?? string.Empty)
+                        : MessageText.Create("V050.Detect.UnlistedBinary.Evidence",
+                            signature.DetailText, sha256 ?? "-");
+
+                report.Findings.Add(new Finding
+                {
+                    RuleId = "STEAM-UNLISTED-UNSIGNED-BINARY",
+                    Category = FindingCategory.Steam,
+                    Severity = confirmedMalicious ? FindingSeverity.Critical : FindingSeverity.High,
+                    Score = confirmedMalicious ? 100 : 82,
+                    TitleText = titleText,
+                    DescriptionText = MessageText.Create("V050.Detect.UnlistedBinary.Description"),
+                    Target = fullPath,
+                    EvidenceText = evidenceText,
+                    Sha256 = sha256,
+                    TargetSha256 = confirmedMalicious ? sha256 : null,
+                    IsKnownMalware = knownMalware,
+                    CanRemediate = confirmedMalicious,
+                    ReasonCode = !knownMalware && embeddedProof is not null ? SteamAlertEmbeddedEvidence.ReasonCode : null,
+                    SuggestedActions = confirmedMalicious
+                        ? [SuggestedActionKind.QuarantineFile]
+                        : [SuggestedActionKind.ReviewOnly]
+                });
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+            {
+                // 单个文件被占用或无权限时不中断同目录其他未知二进制排查
+            }
+        }
+    }
 
     private static async Task<bool> IsOfficialInstalledMatchAsync(
         string steamRoot,

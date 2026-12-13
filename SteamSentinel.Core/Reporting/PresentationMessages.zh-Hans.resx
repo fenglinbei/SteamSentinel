@@ -12183,4 +12183,47 @@ DER SHA-256：{3}
   <data name="FindingHandling.PersistenceOrProcess.Reason" xml:space="preserve"><value>检测到可疑进程或自启动关联线索，因包含复杂命令参数或同名程序暂不自动清除；请结合详情路径核实后手动处理。</value></data>
   <data name="FindingHandling.RelatedObservation.Reason" xml:space="preserve"><value>由宿主进程或加载关系定位到的只读关联线索，未直接确认为病毒；可点击「进一步检查」核实目标文件。</value></data>
   <data name="FindingHandling.HighRiskReview.Reason" xml:space="preserve"><value>检测到高危异常特征，但尚不足以自动隔离删除；若非本人确认的安全文件，请勿运行并手动删除。</value></data>
+  <data name="V050.Detect.UnlistedBinary.ConfirmedTitle" xml:space="preserve"><value>Steam 目录发现已确认恶意的未知二进制文件</value></data>
+  <data name="V050.Detect.UnlistedBinary.Title" xml:space="preserve"><value>Steam 目录发现官方清单外未签名二进制文件</value></data>
+  <data name="V050.Detect.UnlistedBinary.Description" xml:space="preserve"><value>在 Steam 关键敏感目录中发现既不在官方安装清单内、又缺少受信任有效 Authenticode 签名的可执行文件或动态链接库。</value></data>
+  <data name="V050.Detect.UnlistedBinary.EvidenceKnownMalware" xml:space="preserve"><value>命中已知恶意规则={0}；签名状态={1}；SHA-256={2}</value></data>
+  <data name="V050.Detect.UnlistedBinary.EvidenceEmbeddedCore" xml:space="preserve"><value>命中内嵌载荷核心={0}（{1}）；签名状态={2}；SHA-256={3}</value></data>
+  <data name="V050.Detect.UnlistedBinary.Evidence" xml:space="preserve"><value>签名状态={0}；SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.Coverage" xml:space="preserve"><value>无法完整枚举启动目录：{0}</value></data>
+  <data name="V050.Detect.Startup.EntryLimit" xml:space="preserve"><value>启动目录扫描达到单次安全检查上限（{0} 项）。</value></data>
+  <data name="V050.Detect.Startup.LinkTitle" xml:space="preserve"><value>开始菜单启动目录存在可疑快捷方式驻留</value></data>
+  <data name="V050.Detect.Startup.LinkDescription" xml:space="preserve"><value>Windows 开始菜单启动目录中的快捷方式指向可疑或确认恶意目标程序，或携带编码隐藏执行参数。</value></data>
+  <data name="V050.Detect.Startup.LinkDecodedEvidence" xml:space="preserve"><value>快捷方式目标={0}；静态展开解码片段={1}；详情={2}</value></data>
+  <data name="V050.Detect.Startup.LinkEvidence" xml:space="preserve"><value>快捷方式目标={0}；详情={1}</value></data>
+  <data name="V050.Detect.Startup.FileKnownMalwareTitle" xml:space="preserve"><value>确认恶意启动项文件（命中已知恶意哈希）</value></data>
+  <data name="V050.Detect.Startup.FileEmbeddedCoreTitle" xml:space="preserve"><value>确认恶意启动项程序（内嵌已知载荷核心）</value></data>
+  <data name="V050.Detect.Startup.FileKnownMalwareEvidence" xml:space="preserve"><value>样本家族={0}；SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.FileEmbeddedCoreEvidence" xml:space="preserve"><value>资源名={0}；内嵌载荷SHA-256={1}；文件SHA-256={2}</value></data>
+  <data name="V050.Detect.Startup.FileViaLinkDescription" xml:space="preserve"><value>由开始菜单启动目录快捷方式 {0} 拉起执行。</value></data>
+  <data name="V050.Detect.Startup.FileDirectDescription" xml:space="preserve"><value>直接驻留在 Windows 开始菜单启动目录内。</value></data>
+  <data name="V050.Detect.Startup.SuspiciousScriptTitle" xml:space="preserve"><value>启动目录脚本包含高风险恶意特征</value></data>
+  <data name="V050.Detect.Startup.ScriptDecodedEvidence" xml:space="preserve"><value>静态解码片段数={0}；特征={1}；SHA-256={2}</value></data>
+  <data name="V050.Detect.Startup.ScriptEvidence" xml:space="preserve"><value>特征={0}；SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.SuspiciousBinaryTitle" xml:space="preserve"><value>启动目录 .NET 程序命中可疑行为特征</value></data>
+  <data name="V050.Detect.Startup.BinaryManagedEvidence" xml:space="preserve"><value>托管行为类型={0}；SHA-256={1}</value></data>
+  <data name="Steam.AccountExposure.Summary.Critical" xml:space="preserve"><value>检测到极高 Steam 账号暴露风险（共 {0} 个本地脱敏账号，其中 {1} 个处于最近登录状态）。请立即依次执行四步止损清单。</value></data>
+  <data name="Steam.AccountExposure.Summary.Elevated" xml:space="preserve"><value>检测到较高 Steam 账号暴露风险（共 {0} 个本地脱敏账号，发现 {1} 项高危异常）。建议完成人工复核后核对四步止损清单。</value></data>
+  <data name="Steam.AccountExposure.Summary.Low" xml:space="preserve"><value>检测到低度 Steam 账号暴露面提醒（共 {0} 个本地脱敏账号，发现 {1} 项低/中危提醒）。若发现异常组件可按止损清单核查。</value></data>
+  <data name="Steam.AccountExposure.Summary.None" xml:space="preserve"><value>未发现本地 Steam 被篡改或凭证窃取风险（已只读检查 {0} 个本地脱敏账号）。</value></data>
+  <data name="Steam.AccountExposure.Reason.MalwareOrCredential" xml:space="preserve"><value>本机检出已知恶意样本或可疑凭据/令牌窃取相关特征。</value></data>
+  <data name="Steam.AccountExposure.Reason.SteamTampering" xml:space="preserve"><value>Steam 客户端目录检测到高危界面篡改、转发挟持或未受信任注入组件。</value></data>
+  <data name="Steam.AccountExposure.Reason.CriticalFindings" xml:space="preserve"><value>存在 {0} 项严重威胁检出，本地清毒后需立即核查账号安全状态。</value></data>
+  <data name="Steam.AccountExposure.Reason.HighRiskFindings" xml:space="preserve"><value>存在 {0} 项高危异常线索，可能涉及未知持久化驻留或未签名二进制风险。</value></data>
+  <data name="Steam.AccountExposure.Reason.LowFindings" xml:space="preserve"><value>存在 {0} 项低或中危异常提示，暂未发现明确凭证篡改证据。</value></data>
+  <data name="Steam.AccountExposure.Reason.Clean" xml:space="preserve"><value>当前扫描报告未发现恶意样本、凭据窃取或 Steam 客户端篡改检出项。</value></data>
+  <data name="Steam.AccountExposure.Reason.LocalProfiles" xml:space="preserve"><value>只读解析 loginusers.vdf 共读取 {0} 个脱敏本地账号（其中 {1} 个标记为 MostRecent）。</value></data>
+  <data name="Steam.AccountExposure.Reason.NoLocalProfiles" xml:space="preserve"><value>在已发现的 Steam 目录下未检测到可读的本地 loginusers.vdf 登录历史记录。</value></data>
+  <data name="Steam.AccountExposure.Step1.Title" xml:space="preserve"><value>1. 核销异常 Steam Web API Key</value></data>
+  <data name="Steam.AccountExposure.Step1.Action" xml:space="preserve"><value>访问 https://steamcommunity.com/dev/apikey，核对并立即注销所有陌生或非本人绑定的域名 API Key。</value></data>
+  <data name="Steam.AccountExposure.Step2.Title" xml:space="preserve"><value>2. 通过手机令牌踢出其他已授权设备</value></data>
+  <data name="Steam.AccountExposure.Step2.Action" xml:space="preserve"><value>在 Steam 手机客户端进入 Steam 令牌 -> 已授权设备，立即移除并取消所有陌生终端或全部其他会话授权。</value></data>
+  <data name="Steam.AccountExposure.Step3.Title" xml:space="preserve"><value>3. 检查挂起交易报价与社区市场挂单</value></data>
+  <data name="Steam.AccountExposure.Step3.Action" xml:space="preserve"><value>逐一核查手机确认、异常发出的待确认交易报价与历史交易记录，及时取消非本人发起的社区市场买卖挂单。</value></data>
+  <data name="Steam.AccountExposure.Step4.Title" xml:space="preserve"><value>4. 确认本地环境干净后修改密码并更新救援码</value></data>
+  <data name="Steam.AccountExposure.Step4.Action" xml:space="preserve"><value>务必确认本地恶意程序已彻底隔离且 Steam 校验正常后，修改 Steam 及绑定邮箱密码，并重新生成新的 Steam 令牌救援码。</value></data>
 </root>
