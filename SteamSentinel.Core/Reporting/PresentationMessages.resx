@@ -12194,4 +12194,47 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Rules.ProtectedRuleCannotBeRevoked" xml:space="preserve"><value>Critical built-in self-protection rule '{0}' cannot be revoked.</value></data>
   <data name="V050.Rules.UnsafeFamilyPathTemplate" xml:space="preserve"><value>Declarative family '{0}' contains an unsafe directory template '{1}'.</value></data>
   <data name="V050.Rules.WatermarkDowngradeNotice" xml:space="preserve"><value>Active rule version {0} is older than the machine watermark {1}; verify the protected rule store to rule out a downgrade.</value></data>
+  <data name="V050.Detect.UnlistedBinary.ConfirmedTitle" xml:space="preserve"><value>Confirmed malicious unlisted binary in Steam directory</value></data>
+  <data name="V050.Detect.UnlistedBinary.Title" xml:space="preserve"><value>Unlisted unsigned binary in Steam directory</value></data>
+  <data name="V050.Detect.UnlistedBinary.Description" xml:space="preserve"><value>Found an executable or DLL in a sensitive Steam directory that does not match the official Steam installed manifest and lacks a valid trusted Authenticode signature.</value></data>
+  <data name="V050.Detect.UnlistedBinary.EvidenceKnownMalware" xml:space="preserve"><value>Known malware rule={0}; Signature={1}; SHA-256={2}</value></data>
+  <data name="V050.Detect.UnlistedBinary.EvidenceEmbeddedCore" xml:space="preserve"><value>Embedded payload proof={0} ({1}); Signature={2}; SHA-256={3}</value></data>
+  <data name="V050.Detect.UnlistedBinary.Evidence" xml:space="preserve"><value>Signature={0}; SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.Coverage" xml:space="preserve"><value>Unable to enumerate Startup folder completely: {0}</value></data>
+  <data name="V050.Detect.Startup.EntryLimit" xml:space="preserve"><value>Startup folder inspection reached the bounded safety limit of {0} entries.</value></data>
+  <data name="V050.Detect.Startup.LinkTitle" xml:space="preserve"><value>Suspicious Start Menu Startup shortcut persistence</value></data>
+  <data name="V050.Detect.Startup.LinkDescription" xml:space="preserve"><value>A shortcut in the Windows Start Menu Startup folder launches a suspicious or confirmed malicious target or encoded command.</value></data>
+  <data name="V050.Detect.Startup.LinkDecodedEvidence" xml:space="preserve"><value>Shortcut target={0}; Statically decoded segments={1}; Detail={2}</value></data>
+  <data name="V050.Detect.Startup.LinkEvidence" xml:space="preserve"><value>Shortcut target={0}; Detail={1}</value></data>
+  <data name="V050.Detect.Startup.FileKnownMalwareTitle" xml:space="preserve"><value>Confirmed malicious startup payload (known hash)</value></data>
+  <data name="V050.Detect.Startup.FileEmbeddedCoreTitle" xml:space="preserve"><value>Confirmed malicious startup binary (embedded core payload)</value></data>
+  <data name="V050.Detect.Startup.FileKnownMalwareEvidence" xml:space="preserve"><value>Family={0}; SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.FileEmbeddedCoreEvidence" xml:space="preserve"><value>Resource={0}; PayloadSHA-256={1}; FileSHA-256={2}</value></data>
+  <data name="V050.Detect.Startup.FileViaLinkDescription" xml:space="preserve"><value>Referenced by Start Menu Startup shortcut {0}.</value></data>
+  <data name="V050.Detect.Startup.FileDirectDescription" xml:space="preserve"><value>Present directly in the Windows Start Menu Startup folder.</value></data>
+  <data name="V050.Detect.Startup.SuspiciousScriptTitle" xml:space="preserve"><value>Suspicious startup script with high-risk indicators</value></data>
+  <data name="V050.Detect.Startup.ScriptDecodedEvidence" xml:space="preserve"><value>Statistically unpacked segments={0}; Indicator={1}; SHA-256={2}</value></data>
+  <data name="V050.Detect.Startup.ScriptEvidence" xml:space="preserve"><value>Indicator={0}; SHA-256={1}</value></data>
+  <data name="V050.Detect.Startup.SuspiciousBinaryTitle" xml:space="preserve"><value>Suspicious startup .NET binary behavior detected</value></data>
+  <data name="V050.Detect.Startup.BinaryManagedEvidence" xml:space="preserve"><value>Managed signature={0}; SHA-256={1}</value></data>
+  <data name="Steam.AccountExposure.Summary.Critical" xml:space="preserve"><value>Critical Steam account exposure risk detected across {0} local masked profile(s) ({1} active session flag). Execute all 4 containment steps immediately.</value></data>
+  <data name="Steam.AccountExposure.Summary.Elevated" xml:space="preserve"><value>Elevated Steam account exposure risk detected across {0} local masked profile(s) based on {1} high-risk finding(s). Complete the 4 containment checks after manual review.</value></data>
+  <data name="Steam.AccountExposure.Summary.Low" xml:space="preserve"><value>Low residual Steam account exposure across {0} local masked profile(s) ({1} minor finding(s)). Review the recommended containment checklist if anomalies are unexpected.</value></data>
+  <data name="Steam.AccountExposure.Summary.None" xml:space="preserve"><value>No local Steam compromise or high-risk threat indicators found ({0} local masked profile(s) inspected cleanly).</value></data>
+  <data name="Steam.AccountExposure.Reason.MalwareOrCredential" xml:space="preserve"><value>Known malware or credential/token-theft indicators were detected on this host.</value></data>
+  <data name="Steam.AccountExposure.Reason.SteamTampering" xml:space="preserve"><value>High-risk tampering or untrusted binary injection was detected in Steam client directories.</value></data>
+  <data name="Steam.AccountExposure.Reason.CriticalFindings" xml:space="preserve"><value>{0} critical finding(s) require immediate post-cleanup account containment.</value></data>
+  <data name="Steam.AccountExposure.Reason.HighRiskFindings" xml:space="preserve"><value>{0} high-risk finding(s) may indicate unverified persistence or binary modification.</value></data>
+  <data name="Steam.AccountExposure.Reason.LowFindings" xml:space="preserve"><value>{0} low or medium-severity anomaly notice(s) exist without confirmed credential tampering.</value></data>
+  <data name="Steam.AccountExposure.Reason.Clean" xml:space="preserve"><value>The scan report contains no active malware, credential theft, or Steam tampering findings.</value></data>
+  <data name="Steam.AccountExposure.Reason.LocalProfiles" xml:space="preserve"><value>Read-only loginusers.vdf analysis found {0} masked local account(s) ({1} marked MostRecent).</value></data>
+  <data name="Steam.AccountExposure.Reason.NoLocalProfiles" xml:space="preserve"><value>No readable local loginusers.vdf account history was found under discovered Steam directories.</value></data>
+  <data name="Steam.AccountExposure.Step1.Title" xml:space="preserve"><value>Revoke abnormal Steam Web API keys</value></data>
+  <data name="Steam.AccountExposure.Step1.Action" xml:space="preserve"><value>Open https://steamcommunity.com/dev/apikey and revoke any unfamiliar or unauthorized Steam Web API key immediately.</value></data>
+  <data name="Steam.AccountExposure.Step2.Title" xml:space="preserve"><value>Deauthorize all other devices via Steam Guard</value></data>
+  <data name="Steam.AccountExposure.Step2.Action" xml:space="preserve"><value>In the Steam Mobile App, open Steam Guard settings, inspect Authorized Devices, and remove every unrecognized or suspicious login session.</value></data>
+  <data name="Steam.AccountExposure.Step3.Title" xml:space="preserve"><value>Check pending trade offers and market listings</value></data>
+  <data name="Steam.AccountExposure.Step3.Action" xml:space="preserve"><value>Cancel any unauthorized outgoing trade offers, mobile confirmations, and unexpected Community Market sell or buy orders.</value></data>
+  <data name="Steam.AccountExposure.Step4.Title" xml:space="preserve"><value>Change passwords and regenerate recovery code after local cleanup</value></data>
+  <data name="Steam.AccountExposure.Step4.Action" xml:space="preserve"><value>Only after confirming local malware quarantine and clean Steam verification, change your Steam and linked email passwords and generate a new Steam Guard recovery code.</value></data>
 </root>

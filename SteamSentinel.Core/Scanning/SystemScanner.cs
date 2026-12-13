@@ -57,6 +57,7 @@ public sealed partial class SystemScanner
 
         progress?.Report(new ScanProgress(MessageText.Create("Backend.Core.SystemScanner.ScanAsync.07"), MessageText.Create("Backend.Core.SystemScanner.ScanAsync.08"), 2, 4, MessageText.Create("Backend.Core.SystemScanner.ScanAsync.09")));
         ScanRunKeys(report);
+        await ScanStartupFoldersAsync(report, cancellationToken);
         await ScanTaskFilesAsync(report, cancellationToken);
         ScanServiceRegistry(report);
 
@@ -960,6 +961,486 @@ public sealed partial class SystemScanner
         {
             return false;
         }
+    }
+
+    private const int MaximumStartupEntries = 512;
+    private const int MaximumStartupScriptBytes = 4 * 1024 * 1024;
+    private const int MaximumStartupShortcutBytes = 1024 * 1024;
+
+    private static readonly HashSet<string> StartupScriptExtensions =
+        new([".bat", ".cmd", ".ps1", ".vbs"], StringComparer.OrdinalIgnoreCase);
+
+    private static readonly HashSet<string> StartupPeExtensions =
+        new([".exe", ".dll", ".scr", ".com", ".sys", ".drv", ".asi", ".ocx", ".cpl"], StringComparer.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 扫描当前用户与公共“开始菜单 -> 启动”目录（Startup / CommonStartup），只读解析 .lnk 快捷方式目标，
+    /// 并核验批处理/脚本/PE 的已知恶意哈希、内嵌核心及编码隐藏强特征。
+    /// </summary>
+    public Task ScanStartupFoldersAsync(ScanReport report, CancellationToken cancellationToken = default)
+    {
+        string userStartup = Environment.GetFolderPath(Environment.SpecialFolder.Startup);
+        string commonStartup = Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup);
+        return ScanStartupFoldersAsync(report, [userStartup, commonStartup], cancellationToken);
+    }
+
+    /// <summary>
+    /// 支持指定夹具目录列表的内部重载，避免测试依赖或污染宿主机的真实启动目录。
+    /// </summary>
+    internal async Task ScanStartupFoldersAsync(
+        ScanReport report,
+        IEnumerable<string> startupDirectories,
+        CancellationToken cancellationToken = default)
+    {
+        HashSet<string> visitedDirectories = new(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> inspectedFiles = new(StringComparer.OrdinalIgnoreCase);
+        Dictionary<string, Finding> confirmedFiles = new(StringComparer.OrdinalIgnoreCase);
+        int processedCount = 0;
+
+        foreach (string rawDirectory in startupDirectories)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            if (string.IsNullOrWhiteSpace(rawDirectory) || !Directory.Exists(rawDirectory))
+                continue;
+            if (!ContentDiscovery.IsLocalSafePath(rawDirectory) || Validation.ContainsReparsePoint(rawDirectory))
+                continue;
+
+            string directory = Path.GetFullPath(rawDirectory);
+            if (!visitedDirectories.Add(directory))
+                continue;
+
+            IEnumerable<string> entries;
+            try
+            {
+                entries = Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly);
+            }
+            catch (DirectoryNotFoundException)
+            {
+                continue;
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+            {
+                AddCoverage(report, MessageText.Create("V050.Detect.Startup.Coverage", MessageExceptions.Describe(ex)), directory);
+                continue;
+            }
+
+            foreach (string rawEntry in entries)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (processedCount >= MaximumStartupEntries)
+                {
+                    AddCoverage(report, MessageText.Create("V050.Detect.Startup.EntryLimit", MaximumStartupEntries), directory);
+                    break;
+                }
+
+                string fileName = Path.GetFileName(rawEntry);
+                if (fileName.Equals("desktop.ini", StringComparison.OrdinalIgnoreCase))
+                    continue;
+                if (!ContentDiscovery.IsLocalSafePath(rawEntry) || Validation.ContainsReparsePoint(rawEntry))
+                    continue;
+
+                string fullEntry = Path.GetFullPath(rawEntry);
+                string ext = Path.GetExtension(fullEntry);
+                if (ext.Equals(".lnk", StringComparison.OrdinalIgnoreCase))
+                {
+                    processedCount++;
+                    await InspectStartupShortcutAsync(fullEntry, directory, report, inspectedFiles, confirmedFiles, cancellationToken);
+                }
+                else if (StartupScriptExtensions.Contains(ext) || StartupPeExtensions.Contains(ext))
+                {
+                    processedCount++;
+                    await InspectStartupTargetFileAsync(fullEntry, viaShortcut: null, report, inspectedFiles, confirmedFiles, cancellationToken);
+                }
+            }
+        }
+    }
+
+    private async Task InspectStartupShortcutAsync(
+        string lnkPath,
+        string startupDirectory,
+        ScanReport report,
+        HashSet<string> inspectedFiles,
+        Dictionary<string, Finding> confirmedFiles,
+        CancellationToken cancellationToken)
+    {
+        byte[]? lnkBytes;
+        try
+        {
+            await using FileStream stream = RelatedArtifactReader.Open(lnkPath);
+            RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, lnkPath);
+            if (stream.Length <= 0 || stream.Length > MaximumStartupShortcutBytes)
+                return;
+            lnkBytes = new byte[checked((int)stream.Length)];
+            await stream.ReadExactlyAsync(lnkBytes, cancellationToken).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or EndOfStreamException)
+        {
+            return;
+        }
+
+        string lnkSha256 = Hashing.Sha256Bytes(lnkBytes);
+        report.Metrics.BytesHashed += lnkBytes.Length;
+
+        ShortcutInspection shortcut = ShortcutInspector.Inspect(lnkBytes);
+        string expandedTarget = string.IsNullOrWhiteSpace(shortcut.Target)
+            ? string.Empty
+            : Environment.ExpandEnvironmentVariables(shortcut.Target.Trim());
+        string expandedArgs = string.IsNullOrWhiteSpace(shortcut.Arguments)
+            ? string.Empty
+            : Environment.ExpandEnvironmentVariables(shortcut.Arguments.Trim());
+        string expandedWorkDir = string.IsNullOrWhiteSpace(shortcut.WorkingDirectory)
+            ? startupDirectory
+            : Environment.ExpandEnvironmentVariables(shortcut.WorkingDirectory.Trim());
+        if (string.IsNullOrWhiteSpace(expandedWorkDir))
+            expandedWorkDir = startupDirectory;
+
+        string rawCommand = string.IsNullOrWhiteSpace(expandedArgs)
+            ? expandedTarget
+            : string.IsNullOrWhiteSpace(expandedTarget) ? expandedArgs : $"{expandedTarget} {expandedArgs}";
+        string combinedCommand = $"{rawCommand}\n{shortcut.Detail}".Trim();
+        ScriptExpansionResult unpackedCommand =
+            BoundedPayloadUnpacker.ExpandEncodedScriptText(
+                combinedCommand,
+                BoundedPayloadUnpacker.MaximumOutputBytes,
+                BoundedPayloadUnpacker.MaximumNestingDepth,
+                cancellationToken);
+
+        string inspectedText = unpackedCommand.DecodedSegments.Count > 0
+            ? $"{combinedCommand}\n{unpackedCommand.ExpandedText}"
+            : combinedCommand;
+
+        List<string> candidateTargets = [];
+        HashSet<string> seenCandidates = new(StringComparer.OrdinalIgnoreCase);
+        void AddCandidateTarget(string? rawCandidate)
+        {
+            if (string.IsNullOrWhiteSpace(rawCandidate)) return;
+            string cleaned = Environment.ExpandEnvironmentVariables(rawCandidate.Trim().Trim('"'));
+            if (cleaned.Length == 0 || cleaned.Contains('%', StringComparison.Ordinal)) return;
+            string resolved;
+            try
+            {
+                resolved = Path.IsPathRooted(cleaned)
+                    ? Path.GetFullPath(cleaned)
+                    : Path.GetFullPath(Path.Combine(expandedWorkDir, cleaned));
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return;
+            }
+
+            if (File.Exists(resolved) &&
+                !Directory.Exists(resolved) &&
+                ContentDiscovery.IsLocalSafePath(resolved) &&
+                !Validation.ContainsReparsePoint(resolved) &&
+                !RelatedArtifactReader.IsProtected(resolved) &&
+                seenCandidates.Add(resolved))
+            {
+                candidateTargets.Add(resolved);
+            }
+        }
+
+        AddCandidateTarget(expandedTarget);
+        foreach (string target in CommandTargets.Extract(rawCommand))
+            AddCandidateTarget(target);
+        if (unpackedCommand.DecodedSegments.Count > 0)
+        {
+            foreach (string target in CommandTargets.Extract(unpackedCommand.ExpandedText))
+                AddCandidateTarget(target);
+        }
+
+        Finding? primaryTargetFinding = null;
+        foreach (string targetPath in candidateTargets)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Finding? finding = await InspectStartupTargetFileAsync(
+                targetPath,
+                viaShortcut: lnkPath,
+                report,
+                inspectedFiles,
+                confirmedFiles,
+                cancellationToken);
+            if (finding is not null &&
+                (primaryTargetFinding is null || finding.Severity > primaryTargetFinding.Severity ||
+                 (finding.CanRemediate && !primaryTargetFinding.CanRemediate)))
+            {
+                primaryTargetFinding = finding;
+            }
+        }
+
+        bool commandStrongHit = ContainsStartupStrongScriptFeature(inspectedText, lnkPath, unpackedCommand, out string? commandReason);
+        if (primaryTargetFinding is null && !commandStrongHit)
+            return;
+
+        bool targetConfirmed = primaryTargetFinding is { CanRemediate: true };
+        string evidenceDetail = primaryTargetFinding is not null
+            ? primaryTargetFinding.Target
+            : commandReason ?? ScriptSignals.Redact(rawCommand);
+
+        report.Findings.Add(new Finding
+        {
+            RuleId = "PERSISTENCE-STARTUP-LINK",
+            Category = FindingCategory.Persistence,
+            Severity = targetConfirmed ? FindingSeverity.Critical : FindingSeverity.High,
+            Score = targetConfirmed ? 95 : 82,
+            TitleText = MessageText.Create("V050.Detect.Startup.LinkTitle"),
+            DescriptionText = MessageText.Create("V050.Detect.Startup.LinkDescription"),
+            Target = lnkPath,
+            EvidenceText = unpackedCommand.DecodedSegments.Count > 0
+                ? MessageText.Create("V050.Detect.Startup.LinkDecodedEvidence",
+                    ScriptSignals.Redact(shortcut.Target ?? string.Empty),
+                    unpackedCommand.DecodedSegments.Count,
+                    ScriptSignals.Redact(evidenceDetail))
+                : MessageText.Create("V050.Detect.Startup.LinkEvidence",
+                    ScriptSignals.Redact(shortcut.Target ?? string.Empty),
+                    ScriptSignals.Redact(evidenceDetail)),
+            Sha256 = lnkSha256,
+            RelatedFilePath = primaryTargetFinding?.Target,
+            RelatedFileSha256 = primaryTargetFinding?.Sha256,
+            ConfigurationSnapshot = rawCommand.Length <= 4096 ? ScriptSignals.Redact(rawCommand) : ScriptSignals.Redact(rawCommand[..4096]),
+            IsKnownMalware = false,
+            CanRemediate = false,
+            SuggestedActions = [SuggestedActionKind.ReviewOnly]
+        });
+    }
+
+    private async Task<Finding?> InspectStartupTargetFileAsync(
+        string filePath,
+        string? viaShortcut,
+        ScanReport report,
+        HashSet<string> inspectedFiles,
+        Dictionary<string, Finding> confirmedFiles,
+        CancellationToken cancellationToken)
+    {
+        if (confirmedFiles.TryGetValue(filePath, out Finding? alreadyConfirmed))
+            return alreadyConfirmed;
+        if (!inspectedFiles.Add(filePath))
+            return null;
+
+        string ext = Path.GetExtension(filePath);
+        bool isScriptExt = StartupScriptExtensions.Contains(ext);
+        bool isPeExt = StartupPeExtensions.Contains(ext);
+        if (!isScriptExt && !isPeExt)
+            return null;
+
+        string? sha256;
+        bool hasMzHeader = false;
+        string? scriptText = null;
+        SteamAlertEmbeddedProof? embeddedProof = null;
+        ManagedSteamAlertMatch managedMatch = ManagedSteamAlertMatch.None;
+
+        try
+        {
+            await using FileStream stream = RelatedArtifactReader.Open(filePath);
+            RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, filePath);
+            long length = stream.Length;
+            if (length <= 0 || length > 256L * 1024 * 1024)
+                return null;
+
+            byte[] headerBuffer = new byte[(int)Math.Min(4, length)];
+            int headerRead = await stream.ReadAsync(headerBuffer, cancellationToken).ConfigureAwait(false);
+            hasMzHeader = headerRead >= 2 && headerBuffer[0] == (byte)'M' && headerBuffer[1] == (byte)'Z';
+
+            stream.Position = 0;
+            using IncrementalHash hasher = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            byte[] buffer = System.Buffers.ArrayPool<byte>.Shared.Rent(64 * 1024);
+            try
+            {
+                while (true)
+                {
+                    int read = await stream.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
+                    if (read == 0) break;
+                    hasher.AppendData(buffer, 0, read);
+                    report.Metrics.BytesHashed += read;
+                }
+            }
+            finally
+            {
+                System.Buffers.ArrayPool<byte>.Shared.Return(buffer);
+            }
+            sha256 = Convert.ToHexString(hasher.GetHashAndReset());
+
+            _hashRules.TryGetValue(sha256, out HashRule? knownRule);
+            bool knownMalware = knownRule?.Malware == true;
+
+            if (!knownMalware && (isPeExt || hasMzHeader) && length <= SteamPackageArchive.MaximumExtractedFileBytes)
+            {
+                stream.Position = 0;
+                embeddedProof = SteamAlertEmbeddedEvidence.Inspect(stream, _rules, cancellationToken);
+                if (embeddedProof is null)
+                {
+                    stream.Position = 0;
+                    managedMatch = ManagedSteamAlertInspector.Inspect(stream, cancellationToken);
+                }
+            }
+
+            if (!knownMalware && embeddedProof is null && (isScriptExt || !hasMzHeader) && length <= MaximumStartupScriptBytes)
+            {
+                stream.Position = 0;
+                using StreamReader reader = new(stream, System.Text.Encoding.UTF8, detectEncodingFromByteOrderMarks: true, leaveOpen: true);
+                scriptText = await reader.ReadToEndAsync(cancellationToken).ConfigureAwait(false);
+            }
+
+            if (knownMalware || embeddedProof is not null)
+            {
+                string ruleId = knownMalware ? knownRule!.Id : SteamAlertEmbeddedEvidence.RuleId;
+                MessageText titleText = knownMalware
+                    ? MessageText.Create("V050.Detect.Startup.FileKnownMalwareTitle")
+                    : MessageText.Create("V050.Detect.Startup.FileEmbeddedCoreTitle");
+                MessageText evidenceText = knownMalware
+                    ? MessageText.Create("V050.Detect.Startup.FileKnownMalwareEvidence",
+                        string.IsNullOrWhiteSpace(knownRule!.Label) ? knownRule.Id : knownRule.Label, sha256)
+                    : MessageText.Create("V050.Detect.Startup.FileEmbeddedCoreEvidence",
+                        embeddedProof!.ResourceName,
+                        embeddedProof.PayloadSha256,
+                        sha256);
+
+                Finding confirmedFinding = new()
+                {
+                    RuleId = ruleId,
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Critical,
+                    Score = 100,
+                    TitleText = titleText,
+                    DescriptionText = viaShortcut is not null
+                        ? MessageText.Create("V050.Detect.Startup.FileViaLinkDescription", Path.GetFileName(viaShortcut))
+                        : MessageText.Create("V050.Detect.Startup.FileDirectDescription"),
+                    Target = filePath,
+                    EvidenceText = evidenceText,
+                    Sha256 = sha256,
+                    TargetSha256 = sha256,
+                    IsKnownMalware = knownMalware,
+                    CanRemediate = true,
+                    ReasonCode = !knownMalware ? SteamAlertEmbeddedEvidence.ReasonCode : null,
+                    SuggestedActions = [SuggestedActionKind.QuarantineFile]
+                };
+                report.Findings.Add(confirmedFinding);
+                confirmedFiles[filePath] = confirmedFinding;
+                return confirmedFinding;
+            }
+
+            if (!string.IsNullOrEmpty(scriptText))
+            {
+                ScriptExpansionResult expanded =
+                    BoundedPayloadUnpacker.ExpandEncodedScriptText(
+                        scriptText,
+                        BoundedPayloadUnpacker.MaximumOutputBytes,
+                        BoundedPayloadUnpacker.MaximumNestingDepth,
+                        cancellationToken);
+                string combinedText = expanded.DecodedSegments.Count > 0
+                    ? $"{scriptText}\n{expanded.ExpandedText}"
+                    : scriptText;
+
+                if (ContainsStartupStrongScriptFeature(combinedText, filePath, expanded, out string? featureSummary))
+                {
+                    Finding scriptFinding = new()
+                    {
+                        RuleId = "STARTUP-SUSPICIOUS-SCRIPT",
+                        Category = FindingCategory.File,
+                        Severity = FindingSeverity.High,
+                        Score = 82,
+                        TitleText = MessageText.Create("V050.Detect.Startup.SuspiciousScriptTitle"),
+                        DescriptionText = viaShortcut is not null
+                            ? MessageText.Create("V050.Detect.Startup.FileViaLinkDescription", Path.GetFileName(viaShortcut))
+                            : MessageText.Create("V050.Detect.Startup.FileDirectDescription"),
+                        Target = filePath,
+                        EvidenceText = expanded.DecodedSegments.Count > 0
+                            ? MessageText.Create("V050.Detect.Startup.ScriptDecodedEvidence",
+                                expanded.DecodedSegments.Count,
+                                ScriptSignals.Redact(featureSummary ?? string.Empty),
+                                sha256)
+                            : MessageText.Create("V050.Detect.Startup.ScriptEvidence",
+                                ScriptSignals.Redact(featureSummary ?? string.Empty),
+                                sha256),
+                        Sha256 = sha256,
+                        IsKnownMalware = false,
+                        CanRemediate = false,
+                        SuggestedActions = [SuggestedActionKind.ReviewOnly]
+                    };
+                    report.Findings.Add(scriptFinding);
+                    return scriptFinding;
+                }
+            }
+
+            if (managedMatch != ManagedSteamAlertMatch.None)
+            {
+                Finding managedFinding = new()
+                {
+                    RuleId = "STARTUP-SUSPICIOUS-BINARY",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.High,
+                    Score = 82,
+                    TitleText = MessageText.Create("V050.Detect.Startup.SuspiciousBinaryTitle"),
+                    DescriptionText = viaShortcut is not null
+                        ? MessageText.Create("V050.Detect.Startup.FileViaLinkDescription", Path.GetFileName(viaShortcut))
+                        : MessageText.Create("V050.Detect.Startup.FileDirectDescription"),
+                    Target = filePath,
+                    EvidenceText = MessageText.Create("V050.Detect.Startup.BinaryManagedEvidence", managedMatch.ToString(), sha256),
+                    Sha256 = sha256,
+                    IsKnownMalware = false,
+                    CanRemediate = false,
+                    SuggestedActions = [SuggestedActionKind.ReviewOnly]
+                };
+                report.Findings.Add(managedFinding);
+                return managedFinding;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception)
+        {
+            // 单个启动目标文件不可读或无权访问时跳过，避免中断其余启动项检查
+        }
+
+        return null;
+    }
+
+    private bool ContainsStartupStrongScriptFeature(
+        string text,
+        string sourcePath,
+        ScriptExpansionResult expanded,
+        out string? summary)
+    {
+        if (ContainsKnownIndicator(text))
+        {
+            summary = "KnownIndicator";
+            return true;
+        }
+
+        StringRule? matchedSuspicious = _rules.SuspiciousStrings.FirstOrDefault(s =>
+            !string.IsNullOrWhiteSpace(s.Value) && text.Contains(s.Value, StringComparison.OrdinalIgnoreCase));
+        if (matchedSuspicious is not null)
+        {
+            summary = matchedSuspicious.Value;
+            return true;
+        }
+
+        HeuristicMatch? heuristic = ContentHeuristics.Match(text, sourcePath);
+        if (heuristic is not null)
+        {
+            summary = $"{heuristic.Id}: {heuristic.Evidence}";
+            return true;
+        }
+
+        IReadOnlyList<MessageText> signals = ScriptSignals.AnalyzeMessages(text);
+        if (signals.Count > 0)
+        {
+            summary = string.Join("; ", signals.Take(2).Select(s => s.OriginalText));
+            return true;
+        }
+
+        // 若经静态 Base64/-enc 展开后出现高危下载执行模式，也作为强特征纳入人工复核
+        if (expanded.DecodedSegments.Count > 0 &&
+            (expanded.ExpandedText.Contains("http://", StringComparison.OrdinalIgnoreCase) ||
+             expanded.ExpandedText.Contains("https://", StringComparison.OrdinalIgnoreCase) ||
+             expanded.ExpandedText.Contains("Invoke-WebRequest", StringComparison.OrdinalIgnoreCase) ||
+             expanded.ExpandedText.Contains("DownloadString", StringComparison.OrdinalIgnoreCase) ||
+             expanded.ExpandedText.Contains("FromBase64String", StringComparison.OrdinalIgnoreCase) ||
+             expanded.ExpandedText.Contains("steam://", StringComparison.OrdinalIgnoreCase)))
+        {
+            summary = "EncodedPayloadCommand";
+            return true;
+        }
+
+        summary = null;
+        return false;
     }
 
     private static void AddCoverage(ScanReport report, MessageText message, string target)
