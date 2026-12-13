@@ -1,5 +1,25 @@
 # Changelog
 
+## [0.5.0] - 2026-12-13
+
+- **中央版本升级至 `0.5.0` 与 Schema v2 规则引擎（`RuleModels` / `RuleLoader` / `RulePackageManager` / `BrokerEngine`）**：
+  - `Directory.Build.props`、4 个清单文件与 `installer/SteamSentinel.iss` 统一升级至 `0.5.0`，`scripts/build-release.ps1` `Assert-PreviewSourcePathAllowed` 白名单放行 `.xaml`、`.cer` 与 `cloud/SteamSentinel.CloudHub/`；
+  - 支持规则包 `SchemaVersion` 1/2 向后兼容、`RevokedRuleIds` 墓碑撤回（禁止撤回内置关键自保护规则与隐式删改）、`DeclarativeFamilyDefinition` 声明式家族目录模板（仅允许 `%LOCALAPPDATA%` / `%APPDATA%` / `%PROGRAMDATA%` 非空安全子目录，接入 `SteamAlertInstallation` 与 `BrokerSteamAlertClosure`）、以及 `RemoteUpdateManifest` RSA-PSS/SHA-256 在线更新清单验签与 `scripts/new-rule-package.ps1` v2 导出；
+  - `RulePackageManager.LoadActive` 同时核验 `%PROGRAMDATA%\SteamSentinel\Rules\active.rules.json` 与 `%LOCALAPPDATA%\SteamSentinel\Rules\active.rules.json` 取已验签最高版本；新增 `IRuleWatermarkStore`（默认读写 `HKLM\SOFTWARE\SteamSentinel\Rules` `MinRuleVersion`）并在规则版本回退时注入双语降级警告；安装器与 `BrokerEngine` (`PromoteRulePackage`) 支持受保护机器规则目录初始化与提权原子同步。
+- **检测纵深扩展与 Steam 账号暴露面评估（`SteamSecurityScanner` / `BoundedPayloadUnpacker` / `SystemScanner` / `SteamAccountExposureAssessor`）**：
+  - 基于 `SteamPackageCatalog` 在敏感 Steam 目录检查清单外且缺少有效受信任 Authenticode 签名的顶层 `.dll` / `.drv` / `.asi` / `.exe`，生成 `STEAM-UNLISTED-UNSIGNED-BINARY`（命中已知恶意哈希或内嵌核心证据时升级为 `Critical` + `CanRemediate`，放行官方清单与 `millennium` 等合法组件）；
+  - 新增纯内存有界静态载荷还原器 `BoundedPayloadUnpacker`（16 MiB 上限、嵌套深度 `<= 3`），支持 `GZip` / `Deflate` / `Costura.Fody` 解压、`.cctor`/静态初始化方法 `AES-CBC` / `AES-ECB` PKCS7 静态解密与 PowerShell `-enc` / `FromBase64String` 静态展开，接入 `ManagedSteamAlertInspector` 与 `SteamAlertEmbeddedEvidence`；
+  - `SystemScanner.ScanStartupFoldersAsync` 覆盖开始菜单 `Startup` / `CommonStartup` 目录（通过 `ShortcutInspector` 只读解析 `.lnk`、脚本与 PE 载荷并绑定精确哈希与 `QuarantineFile` 隔离目标）；
+  - 新增 `SteamAccountExposureAssessor` 只读安全解析 `loginusers.vdf`（非重解析点且 `<= 1 MiB`），提取首尾脱敏掩码与 `SteamID64` 末 4 位（不读存密码、Sentry、Token 或明文 ID），输出 `None` / `Low` / `Elevated` / `Critical` 风险等级与四步止损清单。
+- **隐私净化遥测、混合加密与阿里云 CloudHub 闭环（`TelemetrySanitizer` / `DiagnosticEnvelopeCrypto` / `MicroPow` / `SteamSentinel.CloudHub`）**：
+  - `TelemetrySanitizer` 彻底擦除 Windows 用户名、计算机名、`loginusers.vdf` 账号信息与明文 SID（单次打包随机 128-bit 盐 `HMAC-SHA256` 映射为 `SID#1(RID:...)`），将非工坊个人目录下的普通文件替换为 `[USER_FILE_#n].ext`，保留公开工坊路径与恶意证据，并经多级瘦身与 `Brotli` 压缩控制在 `<= 512 KiB`；
+  - `DiagnosticEnvelopeCrypto` 内置 RSA-4096 纯公钥证书 `diagnostic-upload.cer`（固定指纹防篡改，绝不打包私钥）执行 `Brotli` + `AES-256-GCM` + `RSA-OAEP-SHA256` 封装（`SSDIAG1` 信封），配合 18-bit SHA-256 `MicroPow` 防刷；
+  - 新增独立无第三方依赖的 `cloud/SteamSentinel.CloudHub` 服务端（已部署于 `https://sentinel.yoxu.me`）及 `scripts/publish-rules.ps1`、`scripts/fetch-ticket.ps1` 运维工具：提供签名规则/清单分发（`ETag`/`304`）、18-bit PoW + 内存随机盐 IP 限流的只写工单接口（`SS-XXXX-XXXX`，14 天自动清理）、严格白名单校验的 Opt-in 匿名脉冲接口（30 天清理）及仅限本机回环的 `/admin/v1/*` 管理接口（公网返回 `404`）。
+- **客户端联网服务、透明引导 UI 与四步保库存止损向导（`NetworkSettingsStore` / `OnlineUpdateService` / `CloudTelemetryClient` / `MainWindow` / `LanguageSettingsView`）**：
+  - 新增 `NetworkSettingsStore`（默认推荐 `AutoRulesAndNotifyApp`，`OptInAnonymousPulse` 严格默认 `false`）、`OnlineUpdateService`（离线零请求、RSA-PSS 清单与 `.srules` SHA-256 校验热更新、`DownloadVerifiedInstallerAsync` 强制 SHA-256 与离线 Authenticode 双校验）及 `CloudTelemetryClient`（脱敏明文预览、加密工单上传并本地归档至 `SentTickets\<Code>.json`、静默 Opt-in 脉冲）；
+  - 新增首次启动透明联网引导弹窗 `NetworkOnboardingDialog`（自动化与测试构造下严格静默隔离）、`LanguageSettingsView` 扩展「规则库与联网隐私设置」卡片（规则版本/来源/降级警告、检查更新与导入 `.srules`）、主窗口 `AppUpdateBanner` 升级提示条与 `DiagnosticTicketDialog` 一键诊断短码弹窗，以及 `BatchResultsTab` 中紧凑可折叠的 `AccountStopLossCard` Steam 账号四步止损向导（在 `784x460` 100%/150%/200% DPI 中英双语下零裁切、零遮挡）；
+  - 全量自检门禁基线更新至 **4241** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~3 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
+
 ## [0.4.7] - 2026-12-13
 
 - **规则集升级至 `2026.12.13.1`（新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 新变体检测）**：

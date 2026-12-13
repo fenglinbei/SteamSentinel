@@ -2,7 +2,13 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.7 预发布版**，规则版本为 `2026.12.13.1`。本版在 0.4.6 的基础上新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 变体精确规则与启发式检测，兼容 `{app}` 父目录弱权限安装并通过 `PrepareInstallDir` 原子创建断开继承的受保护目录、增强 `VerifyAcl` 诊断；修复自适应扫描累计预算 1 MiB 逐次提额、默认容器节点上限过低及同轮顶层文件重复扫描问题；修复普通权限下一键修复 Steam（保留游戏）启动 `SteamSetup.exe` 报 `Win32(740)` 问题并微调 150% DPI 下处置结果页竖向边距；Broker 闭合校验支持独立复核重编译内嵌核心宿主（含 `.exe.bak` 回滚副本与 `Caches\cs_*`）并对未知驻留文件严格阻断，联动展开自动纳入经证明的 `.exe.bak`，内嵌证据隔离并入同一依赖链；默认勾选扩展至内嵌核心/更新交接、持久化、进程及高危 Steam 修复项（启发式文件仍需手动勾选）；全量自检门禁基线更新至 **4125** 项。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.5.0 预发布版**，支持 Schema v2 规则热更新（默认基线规则版本 `2026.12.13.1`）。本版在 0.4.7 的基础上引入五项核心能力：
+
+1. **Schema v2 声明式规则大脑与防降级水位线**：支持 `RevokedRuleIds` 误报撤回、`DeclarativeFamilyDefinition` 声明式家族拓展（安全路径模板 + Broker 闭环校验）、`%PROGRAMDATA%` / `%LOCALAPPDATA%` 双层签名规则库取高版本、`HKLM` 单调防降级水位线与 `RemoteUpdateManifest` RSA-PSS/SHA-256 验签。
+2. **检测纵深升级**：新增基于官方清单与离线 Authenticode 签名的 Steam 敏感目录未知无签名侧载 PE 差集检测（`STEAM-UNLISTED-UNSIGNED-BINARY`）、`BoundedPayloadUnpacker`（16 MiB/深度 3 纯内存 `GZip` / `Deflate` / `Costura.Fody`、`AES-CBC` / `AES-ECB` `.cctor` 解密与 PowerShell `-enc`/`FromBase64String` 静态展开），以及开始菜单 `Startup` 目录 `.lnk` / 脚本 / PE 查杀。
+3. **透明联网更新与安装器双校验**：首次启动弹出透明联网引导（默认推荐「自动更新病毒规则库 + 新版本提醒」，也可切换「纯离线手动模式」）；所有规则与清单经本地内置公钥 RSA-PSS 验签，安装包下载强制执行 SHA-256 与离线 Authenticode 双校验，失败即物理删档。
+4. **零 PII 加密诊断短码（阿里云 `https://sentinel.yoxu.me`）**：支持一键生成经 `TelemetrySanitizer` 脱敏瘦身（抹除 Windows 用户名/主机名/SID 与非工坊私人文件名，保留公开工坊路径与恶意证据）的 `Brotli` + `AES-256-GCM` + `RSA-4096 OAEP-SHA256`（`SSDIAG1`）加密信封，经 `MicroPow` 提交获取 `SS-XXXX-XXXX` 只写诊断短码并在本地 `%LOCALAPPDATA%\SteamSentinel\SentTickets\` 留档（无设备指纹、不落盘 IP）；Opt-in 匿名脉冲雷达默认严格关闭。
+5. **Steam 账号四步保库存止损向导**：清毒处置后自动通过 `SteamAccountExposureAssessor` 只读脱敏解析 `loginusers.vdf`（仅留首尾掩码与 SteamID64 末 4 位，不触碰密码/Sentry/Token），在处置结果页呈现暴露等级与四步交互止损清单（核销异常 API Key / 手机端踢出其他设备 / 检查交易与市场挂单 / 改密与更新救援码）。全量自检门禁基线更新至 **4241** 项（其中 3 个依赖 `SeSecurityPrivilege`/管理员令牌的既有 Broker 套件在非提权终端下固定需提权运行，完整 L2/L3 门禁在管理员终端或 CI Runner 下执行）。详见 [CHANGELOG](CHANGELOG.md)。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 
