@@ -1,4 +1,5 @@
 using System.ComponentModel;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
@@ -52,10 +53,12 @@ public sealed partial class RelatedArtifactScanner
             if (candidates.Count >= 64 && !candidates.Contains(path))
             { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
             string? hash = await HashAsync(path, report, token);
+            // 重编译内嵌核心宿主及其 .exe.bak/.exe.old/.new.exe 回滚副本须通过独立内嵌证据复核后才加入预览。
             if (hash is not null && (_known.TryGetValue(hash, out HashRule? rule) &&
                 SteamAlertInstallation.FamilyRole(rule.Id) is SteamAlertWatchdog.WatchdogRole or
                     SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole or SteamAlertInstallation.ResidentRule ||
-                SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) && ReadEmbeddedProof(path, hash) is not null))
+                SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory) &&
+                ReadEmbeddedProof(path, hash) is not null))
                 candidates.Add(path);
             else Note(report, MessageText.Create("SteamAlert.Watchdog.ScriptUnconfirmed", path));
         }
@@ -120,7 +123,8 @@ public sealed partial class RelatedArtifactScanner
     private bool HasInstalledFamilyEvidence(ScanReport report) => _installedFamilyScope ||
         _proofs.Values.Concat(report.Findings).Any(finding =>
             SteamAlertInstallation.InstalledSeedRole(finding, _known) is { } role &&
-            SteamAlertInstallation.IsInstalled(role, finding.RelatedFilePath ?? finding.Target, new SteamLayout(),
+            SteamAlertInstallation.IsInstalled(IsEmbeddedSeed(finding) ? SteamAlertEmbeddedEvidence.RuleId : role,
+                finding.RelatedFilePath ?? finding.Target, new SteamLayout(),
                 _residentDirectory, _updaterDirectory, _deskMateDirectory));
 
     private bool ReferencesInstalledFamily(string? command, ScanReport report) => command is not null &&

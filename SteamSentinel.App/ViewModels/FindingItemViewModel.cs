@@ -1,5 +1,6 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
@@ -24,7 +25,25 @@ public sealed class FindingItemViewModel : INotifyPropertyChanged
         // Mode and scope are fixed for this row; changing mode rebuilds the view models.
         // Bindings must not repeat policy projection or filesystem checks while scrolling.
         Handling = FindingHandlingPresentation.Get(finding, _scope, _mode);
-        _isSelected = !UserSelectedRisk && finding.IsKnownMalware && CanSelect && _scope?.Status is null or FileScopeStatus.Automatic;
+        _isSelected = ShouldDefaultSelect(finding, isReference, UserSelectedRisk, CanSelect, _scope);
+    }
+
+    /// <summary>判定发现项在结果列表中是否默认勾选：仅在自动可处置范围内预选确认威胁、内嵌核心/更新交接、持久化/进程及高危 Steam 修复项。</summary>
+    internal static bool ShouldDefaultSelect(Finding finding, bool isReference, bool userSelectedRisk, bool canSelect,
+        FileScopeAssessment? scope)
+    {
+        if (isReference || userSelectedRisk || !canSelect ||
+            scope?.Status is not (null or FileScopeStatus.Automatic))
+        {
+            return false;
+        }
+
+        return finding.IsKnownMalware ||
+            finding.RuleId is SteamAlertEmbeddedEvidence.RuleId or SteamAlertUpdateHandoff.RuleId ||
+            finding.Category is FindingCategory.Persistence or FindingCategory.Process ||
+            finding.Category == FindingCategory.Steam &&
+                finding.SuggestedActions.Contains(SuggestedActionKind.RepairSteamConfiguration) &&
+                finding.Severity >= FindingSeverity.High;
     }
 
     public Finding Finding { get; }

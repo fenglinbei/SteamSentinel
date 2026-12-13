@@ -1,6 +1,7 @@
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Security.Cryptography;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Utilities;
@@ -55,8 +56,19 @@ public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource?
             path = action.Target;
             hash = action.ExpectedSha256!;
         }
+        else if (IsEmbeddedImageQuarantine(action))
+        {
+            // 重编译内嵌核心 .exe 宿主按精确镜像路径与哈希观察复活实例；.exe.bak/.exe.old 不会作为镜像执行，不建立观察目标。
+            path = action.Target;
+            hash = action.ExpectedSha256 ?? string.Empty;
+        }
         return FileScopeSafety.IsLocalFilePath(path) && Validation.IsHexSha256(hash);
     }
+
+    /// <summary>判定动作是否为请求内嵌核心证据的 .exe 宿主隔离（仅建立只读观察目标，绝不扩展终止权限）。</summary>
+    private static bool IsEmbeddedImageQuarantine(RemediationAction action) =>
+        action.Type == RemediationActionType.QuarantineFile && action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.RuleId &&
+        action.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase);
 
     public Task<RemediationVerificationObservation> ObserveAsync(RemediationAction action,
         CancellationToken token = default) => ObserveUnexpectedInstancesAsync(action, [], token);
@@ -159,6 +171,7 @@ public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource?
         if (snapshots.Count > MaximumInstances)
             return State(RemediationVerificationStatus.Unknown, "Watchdog.ReadLimit");
         bool incomplete = snapshots.Any(item => !item.Exited && !item.Readable && !item.IsProtectedSystemProcess);
+        // 待执行 StopProcess 仅按类型、精确镜像路径、哈希、PID 与启动时间豁免原实例；内嵌宿主的 StopProcess 不携带 ContentEvidenceRuleId，亦不以此为前提。
         SteamAlertImageObservation[] matching = snapshots.Where(item => !item.Exited && item.Readable &&
             SamePath(item.ImagePath, path) && !pendingStops.Any(pending => pending.Type == RemediationActionType.StopProcess &&
                 SamePath(pending.Target, path) && string.Equals(pending.ExpectedSha256, expectedHash, StringComparison.OrdinalIgnoreCase) &&

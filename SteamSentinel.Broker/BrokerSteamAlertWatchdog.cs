@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Security.Cryptography;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
@@ -57,8 +58,7 @@ internal sealed partial class BrokerEngine
                 (candidate.RelatedFileSha256 ?? candidate.ExpectedSha256)?.ToUpperInvariant()).ToArray();
         if (targets.Length == 0) return;
         RemediationAction[] pendingStops = plan.Actions.Where(candidate =>
-            candidate.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess &&
-            SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) &&
+            IsApprovedStopForTargets(candidate, targets) &&
             !_result.Actions.Any(result => result.ActionId == candidate.ActionId)).ToArray();
         SteamAlertWatchdogStateProbe probe = new();
         using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -83,8 +83,10 @@ internal sealed partial class BrokerEngine
             string targetPath = target.RelatedFilePath ?? target.Target;
             foreach (RemediationAction stopped in plan.Actions.Where(candidate =>
                 candidate.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess &&
-                SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) &&
-                PathsEquivalent(candidate.RelatedFilePath ?? candidate.Target, targetPath)))
+                (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) &&
+                 PathsEquivalent(candidate.RelatedFilePath ?? candidate.Target, targetPath) ||
+                 candidate.Type == RemediationActionType.StopProcess && !candidate.UserSelectedRisk &&
+                 MatchesObservationStopTarget(candidate, target))))
             {
                 RemediationActionResult? outcome = _result.Actions.FirstOrDefault(item => item.ActionId == stopped.ActionId);
                 if (outcome?.ExecutionStatus != RemediationExecutionStatus.Succeeded) continue;
@@ -97,11 +99,26 @@ internal sealed partial class BrokerEngine
         }
     }
 
-    // A persistence-only selection still names an approved script/image. This creates
-    // only an observation target, never an extra quarantine or termination capability.
+    private static bool IsApprovedStopForTargets(RemediationAction candidate, IReadOnlyList<RemediationAction> targets) =>
+        candidate.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess &&
+        (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) ||
+         candidate.Type == RemediationActionType.StopProcess && !candidate.UserSelectedRisk &&
+         targets.Any(target => MatchesObservationStopTarget(candidate, target)));
+
+    private static bool MatchesObservationStopTarget(RemediationAction candidate, RemediationAction target) =>
+        PathsEquivalent(target.RelatedFilePath ?? target.Target, candidate.Target) &&
+        string.Equals(target.RelatedFileSha256 ?? target.ExpectedSha256, candidate.ExpectedSha256, StringComparison.OrdinalIgnoreCase);
+
+    // 仅创建只读观察目标，不扩展隔离或终止权限；支持经内嵌静态证明确认的 .exe 隔离目标。
     internal static RemediationAction? WatchdogObservationTarget(RemediationAction action)
     {
         if (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(action)) return action;
+        if (action.Type == RemediationActionType.QuarantineFile &&
+            action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.RuleId &&
+            action.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
+            FileScopeSafety.IsLocalFilePath(action.Target) &&
+            Validation.IsHexSha256(action.ExpectedSha256))
+            return action;
         if (SteamAlertWatchdog.IsFamilyHash(action.RelatedFileSha256) &&
             FileScopeSafety.IsLocalFilePath(action.RelatedFilePath ?? string.Empty))
             return new() { Type = RemediationActionType.QuarantineFile, Target = action.RelatedFilePath!, ExpectedSha256 = action.RelatedFileSha256 };

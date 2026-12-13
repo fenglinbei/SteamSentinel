@@ -2,7 +2,7 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.7 预发布版**，规则版本为 `2026.12.13.1`。本版在 0.4.6 的基础上新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 变体精确规则与启发式检测，兼容 `{app}` 父目录弱权限安装并通过 `PrepareInstallDir` 原子创建断开继承的受保护目录、增强 `VerifyAcl` 诊断；修复自适应扫描累计预算 1 MiB 逐次提额、默认容器节点上限过低及同轮顶层文件重复扫描问题；修复普通权限下一键修复 Steam（保留游戏）启动 `SteamSetup.exe` 报 `Win32(740)` 问题并微调 150% DPI 下处置结果页竖向边距；全量自检门禁基线更新至 **4113** 项。
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.4.7 预发布版**，规则版本为 `2026.12.13.1`。本版在 0.4.6 的基础上新增 2026-12-13 `DeskMateHost` `watchdog.ps1` 变体精确规则与启发式检测，兼容 `{app}` 父目录弱权限安装并通过 `PrepareInstallDir` 原子创建断开继承的受保护目录、增强 `VerifyAcl` 诊断；修复自适应扫描累计预算 1 MiB 逐次提额、默认容器节点上限过低及同轮顶层文件重复扫描问题；修复普通权限下一键修复 Steam（保留游戏）启动 `SteamSetup.exe` 报 `Win32(740)` 问题并微调 150% DPI 下处置结果页竖向边距；Broker 闭合校验支持独立复核重编译内嵌核心宿主（含 `.exe.bak` 回滚副本与 `Caches\cs_*`）并对未知驻留文件严格阻断，联动展开自动纳入经证明的 `.exe.bak`，内嵌证据隔离并入同一依赖链；默认勾选扩展至内嵌核心/更新交接、持久化、进程及高危 Steam 修复项（启发式文件仍需手动勾选）；全量自检门禁基线更新至 **4125** 项。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 

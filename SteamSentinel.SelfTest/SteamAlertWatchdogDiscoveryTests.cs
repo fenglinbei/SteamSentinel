@@ -322,5 +322,110 @@ internal static partial class Program
             tweakedReport.Findings.Any(f => f.RuleId == "CONTENT-SUSPICIOUS-STRINGS" &&
                 f.Severity == FindingSeverity.High && f.Score == 100 &&
                 string.Equals(f.Target, tweakedWatchdog, StringComparison.OrdinalIgnoreCase)));
+
+        // 验证 2026-12-13 DeskMateHost 载荷路径边界与重编译内嵌核心 .exe.bak 自动拉入预览。
+        string dmFixture = Path.Combine(root, "watchdog-deskmate-20261213-" + Guid.NewGuid().ToString("N"));
+        string dmResident = Path.Combine(dmFixture, "LocalAppData", "SteamAlertDemo");
+        string dmDeskMate = Path.Combine(dmFixture, "LocalAppData", "DeskMateHost");
+        string dmUpdater = Path.Combine(dmFixture, "ProgramData", "SteamAlertUpdater");
+        string dmTemp = Path.Combine(dmFixture, "Temp");
+        foreach (string dir in new[] { dmResident, dmDeskMate, dmUpdater, Path.Combine(dmResident, "Updater", "cache"),
+            Path.Combine(dmDeskMate, "cache"), Path.Combine(dmUpdater, "cache"), Path.Combine(dmDeskMate, "sub"), dmTemp })
+            Directory.CreateDirectory(dir);
+
+        Check("Watchdog 2026-12-13 IsInstalledResidentPayloadPath 精确覆盖驻留目录回滚副本与更新器 cache\\new.exe 并保持 IsInstalledResidentPath 仅限 .exe",
+            new[]
+            {
+                Path.Combine(dmDeskMate, "DeskMateResident.exe"),
+                Path.Combine(dmDeskMate, "DeskMateResident.exe.bak"),
+                Path.Combine(dmDeskMate, "DeskMateResident.exe.old"),
+                Path.Combine(dmDeskMate, "DeskMateResident.new.exe"),
+                Path.Combine(dmResident, "Application Frame Host.exe"),
+                Path.Combine(dmResident, "Application Frame Host.exe.bak"),
+                Path.Combine(dmResident, "Application Frame Host.exe.old"),
+                Path.Combine(dmResident, "Application Frame Host.new.exe"),
+                Path.Combine(dmUpdater, "cache", "new.exe"),
+                Path.Combine(dmResident, "Updater", "cache", "new.exe"),
+                Path.Combine(dmDeskMate, "cache", "new.exe")
+            }.All(p => SteamAlertInstallation.IsInstalledResidentPayloadPath(p, dmResident, dmDeskMate, dmUpdater)) &&
+            !SteamAlertInstallation.IsInstalledResidentPayloadPath(Path.Combine(dmDeskMate, "watchdog.ps1"), dmResident, dmDeskMate, dmUpdater) &&
+            !SteamAlertInstallation.IsInstalledResidentPayloadPath(Path.Combine(dmDeskMate, "DeskMateResident.exe.tmp"), dmResident, dmDeskMate, dmUpdater) &&
+            !SteamAlertInstallation.IsInstalledResidentPayloadPath(Path.Combine(dmDeskMate, "sub", "DeskMateResident.exe"), dmResident, dmDeskMate, dmUpdater) &&
+            !SteamAlertInstallation.IsInstalledResidentPayloadPath(Path.Combine(downloads, "DeskMateResident.exe.bak"), dmResident, dmDeskMate, dmUpdater) &&
+            !SteamAlertInstallation.IsInstalledResidentPayloadPath(Path.Combine(dmUpdater, "other.exe"), dmResident, dmDeskMate, dmUpdater) &&
+            SteamAlertInstallation.IsInstalledResidentPath(Path.Combine(dmDeskMate, "DeskMateResident.exe"), dmResident, dmDeskMate) &&
+            SteamAlertInstallation.IsInstalledResidentPath(Path.Combine(dmDeskMate, "DeskMateResident.new.exe"), dmResident, dmDeskMate) &&
+            !SteamAlertInstallation.IsInstalledResidentPath(Path.Combine(dmDeskMate, "DeskMateResident.exe.bak"), dmResident, dmDeskMate) &&
+            !SteamAlertInstallation.IsInstalledResidentPath(Path.Combine(dmDeskMate, "DeskMateResident.exe.old"), dmResident, dmDeskMate) &&
+            !SteamAlertInstallation.IsInstalledResidentPath(Path.Combine(dmUpdater, "cache", "new.exe"), dmResident, dmDeskMate));
+
+        byte[] dmXorKey = [0x5A, 0x3C, 0x91, 0xE7, 0x24, 0xB8, 0x6D, 0x13];
+        string dmExePath = Path.Combine(dmDeskMate, "DeskMateResident.exe");
+        string dmBakPath = Path.Combine(dmDeskMate, "DeskMateResident.exe.bak");
+        string dmRenamedBakPath = Path.Combine(dmDeskMate, "RecompiledCopy.exe.bak");
+        string dmWatchPath = Path.Combine(dmDeskMate, "watchdog.ps1");
+        await File.WriteAllBytesAsync(dmExePath, EmbeddedHostFixture(inertCore));
+        await File.WriteAllBytesAsync(dmBakPath, XorEmbeddedHostFixture(inertCore, dmXorKey, XorHostCase.ValidLoadFrom));
+        await File.WriteAllBytesAsync(dmRenamedBakPath, EmbeddedHostFixture(inertCore));
+        await File.WriteAllTextAsync(dmWatchPath, "# inert 2026-12-13 watchdog fixture");
+        string dmExeHash = await Hashing.Sha256FileAsync(dmExePath);
+        string dmBakHash = await Hashing.Sha256FileAsync(dmBakPath);
+        string dmRenamedBakHash = await Hashing.Sha256FileAsync(dmRenamedBakPath);
+        string dmWatchHash = await Hashing.Sha256FileAsync(dmWatchPath);
+        RuleSet dmRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "STEAMALERT-CORE-20261203", Sha256 = Hashing.Sha256Bytes(inertCore), Malware = true },
+                new() { Id = SteamAlertInstallation.DeskMateWatchdog20261213Rule, Sha256 = dmWatchHash, Malware = true }
+            ]
+        };
+        Finding MakeDmFinding(string ruleId, string path, string hash, bool knownMalware, string? reasonCode) => new()
+        {
+            Category = FindingCategory.File,
+            RuleId = ruleId,
+            ReasonCode = reasonCode,
+            Target = path,
+            ContentPath = path,
+            Sha256 = hash,
+            TargetSha256 = hash,
+            CanRemediate = true,
+            IsKnownMalware = knownMalware,
+            Score = 100,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        async Task<RelatedArtifactExpansion> ExpandDmAsync(Finding seed) =>
+            await new RelatedArtifactScanner(dmRules, LiveAssociationProbeMode.InertEmptyHost).ExpandLocalAsync(
+                [seed], new ScanReport { Findings = [seed] }, default, RelatedArtifactScanner.MaximumVerificationBytes,
+                true, new SteamLayout(), dmResident, dmUpdater, dmTemp, deskMateDirectory: dmDeskMate);
+
+        RelatedArtifactExpansion fromDmExe = await ExpandDmAsync(
+            MakeDmFinding(SteamAlertEmbeddedEvidence.RuleId, dmExePath, dmExeHash, false, SteamAlertEmbeddedEvidence.ReasonCode));
+        RelatedArtifactExpansion fromDmBak = await ExpandDmAsync(
+            MakeDmFinding(SteamAlertEmbeddedEvidence.RuleId, dmBakPath, dmBakHash, false, SteamAlertEmbeddedEvidence.ReasonCode));
+        RelatedArtifactExpansion fromDmWatch = await ExpandDmAsync(
+            MakeDmFinding(SteamAlertInstallation.DeskMateWatchdog20261213Rule, dmWatchPath, dmWatchHash, true, null));
+        bool CoversDmFamily(RelatedArtifactExpansion expansion) =>
+            new[] { (dmExePath, dmExeHash), (dmBakPath, dmBakHash), (dmRenamedBakPath, dmRenamedBakHash) }.All(expectedItem =>
+                expansion.Findings.Any(f => f.Target == expectedItem.Item1 &&
+                    f.Sha256 == expectedItem.Item2 &&
+                    f.RuleId == SteamAlertEmbeddedEvidence.RuleId &&
+                    f.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode &&
+                    f.CanRemediate && f.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile))) &&
+            expansion.Findings.Any(f => f.Target == dmWatchPath && f.Sha256 == dmWatchHash &&
+                f.CanRemediate && f.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile)) &&
+            !expansion.NoteTexts.Any(n => n.Message?.MessageId == "SteamAlert.Watchdog.ScriptUnconfirmed");
+
+        Check("Watchdog 2026-12-13 重编译 DeskMateHost\\DeskMateResident.exe.bak 与改名副本经内嵌证据自动拉入预览且不报 ScriptUnconfirmed",
+            CoversDmFamily(fromDmExe) && CoversDmFamily(fromDmBak) && CoversDmFamily(fromDmWatch));
+
+        string dmUnknownOldPath = Path.Combine(dmDeskMate, "DeskMateResident.exe.old");
+        await File.WriteAllTextAsync(dmUnknownOldPath, "inert non-embedded backup fixture");
+        RelatedArtifactExpansion withUnknownOld = await ExpandDmAsync(
+            MakeDmFinding(SteamAlertEmbeddedEvidence.RuleId, dmExePath, dmExeHash, false, SteamAlertEmbeddedEvidence.ReasonCode));
+        Check("Watchdog 2026-12-13 未通过内嵌证据的伪造 DeskMateResident.exe.old 不得进入处置预览且必须报告 ScriptUnconfirmed",
+            !withUnknownOld.Findings.Any(f => string.Equals(f.Target, dmUnknownOldPath, StringComparison.OrdinalIgnoreCase)) &&
+            withUnknownOld.NoteTexts.Any(n => n.Message?.MessageId == "SteamAlert.Watchdog.ScriptUnconfirmed" &&
+                n.Message.Arguments.Any(a => a.OriginalText == dmUnknownOldPath)));
     }
 }

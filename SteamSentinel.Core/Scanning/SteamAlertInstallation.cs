@@ -193,9 +193,13 @@ public static class SteamAlertInstallation
             rule.Malware && ContentDiscovery.IsLocalSafePath(path) ? FamilyRole(rule.Id) : null;
     }
 
+    /// <summary>
+    /// 判定文件是否位于本家族安装范围。内嵌核心宿主（STEAMALERT-EMBEDDED-CORE-HOST）额外覆盖驻留目录顶层
+    /// .exe.bak/.exe.old/.new.exe 回滚副本与更新器 cache\new.exe；该判定仅界定范围，绝不替代逐字节内嵌证据。
+    /// </summary>
     public static bool IsInstalled(string ruleId, string path, SteamLayout layout, string residentDirectory,
         string? updaterDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
-        ? IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) ||
+        ? IsInstalledResidentPayloadPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), updaterDirectory) ||
           IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory)
         : FamilyRole(ruleId) switch
         {
@@ -221,4 +225,61 @@ public static class SteamAlertInstallation
         string? deskMate = ResolveDeskMateDirectory(residentDirectory, null, deskMateDirectory);
         return deskMate is not null && string.Equals(parent, Path.GetFullPath(deskMate), StringComparison.OrdinalIgnoreCase);
     }
+
+    private static readonly string[] ResidentPayloadSuffixes = [".exe", ".exe.bak", ".exe.old", ".new.exe"];
+
+    /// <summary>
+    /// 判定路径是否为驻留目录（SteamAlertDemo/DeskMateHost）顶层的宿主载荷或其更新/回滚副本
+    /// （*.exe、*.exe.bak、*.exe.old、*.new.exe），或任一更新器目录下的 cache\new.exe。
+    /// 仅用于筛选需独立内嵌证据复核的候选；Run 键与进程绑定仍须使用仅限 .exe 的 <see cref="IsInstalledResidentPath"/>。
+    /// </summary>
+    /// <param name="updaterDirectory">可选更新器目录；为空时使用生产 ProgramData\SteamAlertUpdater。</param>
+    public static bool IsInstalledResidentPayloadPath(string path, string residentDirectory, string? deskMateDirectory = null,
+        string? updaterDirectory = null)
+    {
+        if (!ContentDiscovery.IsLocalSafePath(path)) return false;
+        string full = Path.GetFullPath(path);
+        string? parent = Path.GetDirectoryName(full);
+        if (string.IsNullOrEmpty(parent)) return false;
+        string name = Path.GetFileName(full);
+        if (ResidentPayloadSuffixes.Any(suffix => name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
+        {
+            string? deskMate = ResolveDeskMateDirectory(residentDirectory, null, deskMateDirectory);
+            if (SameDirectory(parent, residentDirectory) || deskMate is not null && SameDirectory(parent, deskMate)) return true;
+        }
+        return UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory).Any(directory =>
+            RelatedArtifactRelations.SamePath(full, Path.Combine(directory, "cache", "new.exe")));
+    }
+
+    /// <summary>非递归枚举驻留目录顶层可能为重编译内嵌核心宿主或其回滚副本的候选文件（跳过目录与重解析点，最多 32 个）；仅作内容复核输入。</summary>
+    internal static IReadOnlyList<string> DiscoverResidentPayloadPaths(string residentDirectory, string? updaterDirectory = null,
+        string? deskMateDirectory = null)
+    {
+        const int maximum = 32;
+        List<string> results = [];
+        foreach (string directory in ResidentDirectories(residentDirectory, updaterDirectory, deskMateDirectory))
+        {
+            try
+            {
+                if (!ContentDiscovery.IsLocalSafePath(directory) || Validation.ContainsReparsePoint(directory) || !Directory.Exists(directory)) continue;
+                int visited = 0;
+                foreach (string entry in Directory.EnumerateFiles(directory, "*", SearchOption.TopDirectoryOnly))
+                {
+                    if (++visited > 256 || results.Count >= maximum) break;
+                    try
+                    {
+                        if ((File.GetAttributes(entry) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
+                            !IsInstalledResidentPayloadPath(entry, residentDirectory, deskMateDirectory, updaterDirectory)) continue;
+                        results.Add(Path.GetFullPath(entry));
+                    }
+                    catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
+        }
+        return results;
+    }
+
+    private static bool SameDirectory(string parent, string directory) =>
+        string.Equals(parent, Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory)), StringComparison.OrdinalIgnoreCase);
 }

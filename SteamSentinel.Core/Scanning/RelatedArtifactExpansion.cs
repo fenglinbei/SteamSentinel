@@ -229,10 +229,12 @@ public sealed partial class RelatedArtifactScanner
                 string seedPath = Path.GetFullPath(seed.RelatedFilePath ?? seed.Target);
                 if (_blockedPaths.Contains(seedPath) || !_lockedIdentities.TryGetValue(seedPath, out var identity) ||
                     !identity.Hash.Equals(RelatedArtifactRelations.FileHash(seed), StringComparison.OrdinalIgnoreCase)) continue;
-                if ((seed.RuleId == SteamAlertEmbeddedEvidence.RuleId || seed.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode) &&
-                    ReadEmbeddedProof(seedPath, identity.Hash) is null) continue;
+                bool embeddedSeed = IsEmbeddedSeed(seed);
+                if (embeddedSeed && ReadEmbeddedProof(seedPath, identity.Hash) is null) continue;
                 familyLayout ??= layout ?? SteamLocator.Discover();
-                if (!SteamAlertInstallation.IsInstalled(role, seedPath, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)) continue;
+                // 已通过内嵌证据复核的宿主按内嵌规则界定安装范围，以覆盖驻留目录顶层 .exe.bak/.exe.old/.new.exe 与 cache\new.exe。
+                if (!SteamAlertInstallation.IsInstalled(embeddedSeed ? SteamAlertEmbeddedEvidence.RuleId : role, seedPath, familyLayout,
+                    residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)) continue;
                 _installedFamilyScope = true;
                 await AddInstalledFamilyPeersAsync(candidates, familyLayout, residentDirectory, report, token);
                 await AddInstalledScriptPeersAsync(candidates, report, token);
@@ -390,9 +392,14 @@ public sealed partial class RelatedArtifactScanner
         (RelatedArtifactRelations.SupportsHeuristicEntry(proof) || allowEmbedded && RelatedArtifactRelations.SupportsBoundEntry(proof, _residentDirectory, _deskMateDirectory)) &&
         BoundContentEvidence.IsDirectInvocation(Environment.ExpandEnvironmentVariables(command), path);
 
+    /// <summary>仅在驻留目录顶层宿主载荷（含 .exe.bak/.exe.old/.new.exe）、更新器 cache\new.exe 或 Caches\cs_* 上尝试内嵌核心证据；位置只是前提，仍须通过逐字节复核。</summary>
     private bool IsEmbeddedProofCandidatePath(string path) =>
-        SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory) ||
+        SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory) ||
         SteamAlertInstallation.IsResurrectionCachePath(path, _residentDirectory, _updaterDirectory, _cachesDirectory);
+
+    /// <summary>判定发现项是否以内嵌核心宿主证据作为家族种子（文件本身或其绑定的自启动/进程关联）。</summary>
+    private static bool IsEmbeddedSeed(Finding finding) =>
+        finding.RuleId == SteamAlertEmbeddedEvidence.RuleId || finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode;
 
     private async Task AddInstalledFamilyPeersAsync(HashSet<string> candidates, SteamLayout familyLayout,
         string residentDirectory, ScanReport report, CancellationToken token)
@@ -408,6 +415,17 @@ public sealed partial class RelatedArtifactScanner
                 if (hash is not null && MatchesFamilyRole(peer, hash, targetRole))
                     candidates.Add(peer);
             }
+        // 重编译宿主可能改名：非递归复核驻留目录顶层 .exe/.exe.bak/.exe.old/.new.exe，仅已知哈希或独立内嵌证据通过者纳入，其余静默跳过。
+        foreach (string payloadPeer in SteamAlertInstallation.DiscoverResidentPayloadPaths(residentDirectory, _updaterDirectory, _deskMateDirectory))
+        {
+            token.ThrowIfCancellationRequested();
+            if (candidates.Contains(payloadPeer) || _blockedPaths.Contains(payloadPeer) || !File.Exists(payloadPeer)) continue;
+            if (candidates.Count >= 64)
+            { Note(report, MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.03")); break; }
+            string? hash = await HashAsync(payloadPeer, report, token);
+            if (hash is not null && MatchesFamilyRole(payloadPeer, hash, SteamAlertInstallation.ResidentRule))
+                candidates.Add(payloadPeer);
+        }
         foreach (string cachePeer in SteamAlertInstallation.DiscoverResurrectionCachePaths(residentDirectory, _updaterDirectory, _cachesDirectory))
         {
             token.ThrowIfCancellationRequested();

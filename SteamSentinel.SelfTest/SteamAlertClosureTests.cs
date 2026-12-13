@@ -1,15 +1,18 @@
 using System.IO;
 using SteamSentinel.Broker;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
+using SteamSentinel.Core.Rules;
 using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Steam;
+using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.SelfTest;
 
 internal static partial class Program
 {
-    private static Task TestSteamAlertClosureAsync(string root)
+    private static async Task TestSteamAlertClosureAsync(string root)
     {
         string resident = Path.Combine(root, "closure", "profile", "SteamAlertDemo");
         string updater = Path.Combine(root, "closure", "program-data", "SteamAlertUpdater");
@@ -263,6 +266,243 @@ internal static partial class Program
         Check("Closure 2026-12-03: 恶意 Caches\\cs_* 遗漏隔离动作时强制阻断，纳入处置后闭合通过",
             Reject(() => BrokerEngine.RequireSteamAlertCoverage(psPlan, bindingsWithEvilCache, [ps])) &&
             !Reject(() => BrokerEngine.RequireSteamAlertCoverage(planWithEvilCache, bindingsWithEvilCache, [ps])));
-        return Task.CompletedTask;
+
+        // 核验 2026-12-13 重编译内嵌核心宿主（.exe/.exe.bak）、watchdog.ps1、Caches\cs_evil 与 Run 键端到端 Broker 闭合、依赖编排及 fail-closed 边界。
+        string e2eRoot = Path.Combine(root, "closure-embedded-20261213-" + Guid.NewGuid().ToString("N"));
+        string e2eResident = Path.Combine(e2eRoot, "SteamAlertDemo");
+        string e2eDeskMate = Path.Combine(e2eRoot, "DeskMateHost");
+        string e2eUpdater = Path.Combine(e2eRoot, "SteamAlertUpdater");
+        string e2eCaches = Path.Combine(e2eRoot, "Caches");
+        foreach (string dir in new[] { e2eResident, e2eDeskMate, e2eUpdater, e2eCaches }) Directory.CreateDirectory(dir);
+
+        byte[] e2eCore = EmbeddedCoreFixture();
+        string e2eCoreHash = Hashing.Sha256Bytes(e2eCore);
+        byte[] e2eXorKey = [0x5A, 0x3C, 0x91, 0xE7, 0x24, 0xB8, 0x6D, 0x13];
+        string e2eExe = Path.Combine(e2eDeskMate, "DeskMateResident.exe");
+        string e2eBak = Path.Combine(e2eDeskMate, "DeskMateResident.exe.bak");
+        string e2eWatch = Path.Combine(e2eDeskMate, "watchdog.ps1");
+        string e2eCacheEvil = Path.Combine(e2eCaches, "cs_evil");
+        string e2eCacheBenign = Path.Combine(e2eCaches, "cs_benign");
+        await System.IO.File.WriteAllBytesAsync(e2eExe, EmbeddedHostFixture(e2eCore));
+        await System.IO.File.WriteAllBytesAsync(e2eBak, XorEmbeddedHostFixture(e2eCore, e2eXorKey, XorHostCase.ValidLoadFrom));
+        await System.IO.File.WriteAllTextAsync(e2eWatch, "# inert 2026-12-13 watchdog fixture");
+        await System.IO.File.WriteAllBytesAsync(e2eCacheEvil, EmbeddedHostFixture(e2eCore));
+        await System.IO.File.WriteAllTextAsync(e2eCacheBenign, "inert benign windows cache");
+
+        string e2eExeHash = await Hashing.Sha256FileAsync(e2eExe);
+        string e2eBakHash = await Hashing.Sha256FileAsync(e2eBak);
+        string e2eCacheEvilHash = await Hashing.Sha256FileAsync(e2eCacheEvil);
+        RuleSet e2eRules = new()
+        {
+            KnownHashes = [new() { Id = "STEAMALERT-CORE-20261203", Sha256 = e2eCoreHash, Malware = true, Severity = FindingSeverity.Critical }]
+        };
+        string e2eRunCommand = $"\"{e2eExe}\"";
+        SteamAlertClosureRunEntry e2eRunEntry = new("HKCU", "Default", key, "SecurityHealthHost", e2eRunCommand);
+        string e2eWatchFull = Path.GetFullPath(e2eWatch);
+        SteamAlertClosureTestEnvironment e2eEnv = new()
+        {
+            ResidentDirectory = e2eResident,
+            UpdaterDirectory = e2eUpdater,
+            DeskMateDirectory = e2eDeskMate,
+            CachesDirectory = e2eCaches,
+            EmbeddedEvidenceRules = e2eRules,
+            RunEntries = [e2eRunEntry],
+            FileHashOverride = path => string.Equals(path, e2eWatchFull, StringComparison.OrdinalIgnoreCase)
+                ? SteamAlertWatchdog.DeskMateWatchdog20261213Hash : null,
+            SkipLiveProcessProbe = true
+        };
+        BrokerEngine e2eEngine = new(new FixtureTrustStore(null), new FixtureIncidentStateSecurity(), new SteamProcessController(), new SteamLayout());
+
+        RemediationAction qExe = File(e2eExe, e2eExeHash, SteamAlertEmbeddedEvidence.RuleId);
+        RemediationAction qBak = File(e2eBak, e2eBakHash, SteamAlertEmbeddedEvidence.RuleId);
+        RemediationAction qWatch = File(e2eWatch, SteamAlertWatchdog.DeskMateWatchdog20261213Hash);
+        RemediationAction qCache = File(e2eCacheEvil, e2eCacheEvilHash, SteamAlertEmbeddedEvidence.RuleId);
+        RemediationAction removeRun = new()
+        {
+            Type = RemediationActionType.RemoveRegistryValue,
+            RegistryHive = "HKCU",
+            RegistryView = "Default",
+            RegistryKey = key,
+            RegistryValueName = "SecurityHealthHost",
+            ExpectedValueData = e2eRunCommand,
+            RelatedFilePath = e2eExe,
+            RelatedFileSha256 = e2eExeHash
+        };
+        RemediationPlan e2eCompletePlan = new() { Actions = [qExe, qBak, qWatch, qCache, removeRun] };
+        Check("Closure 2026-12-13 重编译内嵌核心宿主 (.exe/.exe.bak)、watchdog.ps1、Caches\\cs_evil 与 Run 键完整计划通过 Broker 端到端闭合校验",
+            !SteamAlertWatchdog.IsFamilyHash(e2eExeHash) &&
+            !SteamAlertWatchdog.IsFamilyHash(e2eBakHash) &&
+            !SteamAlertWatchdog.IsFamilyHash(e2eCacheEvilHash) &&
+            !Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(e2eCompletePlan, e2eEnv)));
+
+        Check("Closure 2026-12-13 遗漏 .exe.bak、.exe、Caches\\cs_evil、Run 键或缺失内嵌证据标识均触发阻断（fail-closed）",
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(new() { Actions = [qExe, qWatch, qCache, removeRun] }, e2eEnv)) &&
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(new() { Actions = [qBak, qWatch, qCache, removeRun] }, e2eEnv)) &&
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(new() { Actions = [qExe, qBak, qWatch, removeRun] }, e2eEnv)) &&
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(new() { Actions = [qExe, qBak, qWatch, qCache] }, e2eEnv)) &&
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(new() { Actions = [File(e2eExe, e2eExeHash), qBak, qWatch, qCache, removeRun] }, e2eEnv)));
+
+        string e2ePsCommand = $"\"{psImage}\" -NoProfile -WindowStyle Hidden -File \"{e2eWatch}\"";
+        PowerShellScriptHostSnapshot e2ePs = new()
+        {
+            ProcessId = 34567,
+            StartedAtUtc = started,
+            ImagePath = psImage,
+            CommandLine = e2ePsCommand,
+            Status = ScriptHostReadStatus.Readable
+        };
+        RemediationAction stopE2eWatch = new()
+        {
+            Type = RemediationActionType.StopHostProcess,
+            Target = psImage,
+            ExpectedSha256 = new string('B', 64),
+            RelatedFilePath = e2eWatch,
+            RelatedFileSha256 = SteamAlertWatchdog.DeskMateWatchdog20261213Hash,
+            ConfigurationKind = SteamAlertWatchdog.ScriptHostKind,
+            ConfigurationSnapshot = e2ePsCommand,
+            ProcessId = 34567,
+            ProcessStartedAtUtc = started
+        };
+        SteamAlertClosureTestEnvironment e2eWithHostEnv = new()
+        {
+            ResidentDirectory = e2eEnv.ResidentDirectory,
+            UpdaterDirectory = e2eEnv.UpdaterDirectory,
+            DeskMateDirectory = e2eEnv.DeskMateDirectory,
+            CachesDirectory = e2eEnv.CachesDirectory,
+            EmbeddedEvidenceRules = e2eEnv.EmbeddedEvidenceRules,
+            RunEntries = e2eEnv.RunEntries,
+            ScriptHosts = [e2ePs],
+            FileHashOverride = e2eEnv.FileHashOverride,
+            SkipLiveProcessProbe = true
+        };
+        Check("Closure 2026-12-13 存在活动 PowerShell 看门狗解释器时缺失 StopHostProcess 阻断闭合，补齐后通过",
+            Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(e2eCompletePlan, e2eWithHostEnv)) &&
+            !Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(
+                new() { Actions = [qExe, qBak, qWatch, qCache, removeRun, stopE2eWatch] }, e2eWithHostEnv)));
+
+        string e2eOld = Path.Combine(e2eDeskMate, "DeskMateResident.exe.old");
+        await System.IO.File.WriteAllTextAsync(e2eOld, "inert unknown non-embedded old payload");
+        bool oldRejected = Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(e2eCompletePlan, e2eEnv));
+        System.IO.File.Delete(e2eOld);
+        await System.IO.File.WriteAllTextAsync(e2eBak, "inert tampered non-embedded bak");
+        string tamperedBakHash = await Hashing.Sha256FileAsync(e2eBak);
+        bool tamperedBakOmittedRejected = Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(
+            new() { Actions = [qExe, qWatch, qCache, removeRun] }, e2eEnv));
+        bool tamperedBakClaimRejected = Reject(() => e2eEngine.ValidateSteamAlertClosureForTesting(
+            new() { Actions = [qExe, File(e2eBak, tamperedBakHash, SteamAlertEmbeddedEvidence.RuleId), qWatch, qCache, removeRun] }, e2eEnv));
+        Check("Closure 2026-12-13 DeskMateHost 中出现未通过内嵌证明的未知 .exe.bak 或 .exe.old 阻断闭合",
+            oldRejected && tamperedBakOmittedRejected && tamperedBakClaimRejected);
+
+        RemediationAction stopE2eExe = new()
+        {
+            Type = RemediationActionType.StopProcess,
+            Target = e2eExe,
+            ExpectedSha256 = e2eExeHash,
+            ProcessId = 34568,
+            ProcessStartedAtUtc = started
+        };
+        RemediationAction unrelatedAction = File(Path.Combine(e2eRoot, "unrelated.bin"), new string('F', 64));
+        List<RemediationAction> orderedChain = [qExe, qBak, qCache, qWatch, stopE2eExe, removeRun, stopE2eWatch];
+        RemediationDependencies.AssignAndOrder(orderedChain);
+        int idxStopHost = orderedChain.IndexOf(stopE2eWatch);
+        int idxStopExe = orderedChain.IndexOf(stopE2eExe);
+        int idxRemoveRun = orderedChain.IndexOf(removeRun);
+        int idxQWatch = orderedChain.IndexOf(qWatch);
+        int idxQExe = orderedChain.IndexOf(qExe);
+        int idxQBak = orderedChain.IndexOf(qBak);
+        int idxQCache = orderedChain.IndexOf(qCache);
+        Check("Closure 2026-12-13 RemediationDependencies 将重编译内嵌核心 (.exe/.bak/cs_evil) 与 watchdog.ps1 编入同一家族链并严格先停后删",
+            RemediationDependencies.IsSteamAlertChainAction(qExe) &&
+            RemediationDependencies.IsSteamAlertChainAction(qBak) &&
+            RemediationDependencies.IsSteamAlertChainAction(qCache) &&
+            RemediationDependencies.IsSteamAlertChainAction(qWatch) &&
+            RemediationDependencies.IsSteamAlertChainAction(stopE2eWatch) &&
+            !RemediationDependencies.IsSteamAlertChainAction(unrelatedAction) &&
+            orderedChain.All(a => a.ChainId is Guid cid && cid == orderedChain[0].ChainId && cid != Guid.Empty) &&
+            idxStopHost < idxStopExe && idxStopHost < idxRemoveRun &&
+            idxStopExe < idxQWatch && idxRemoveRun < idxQWatch &&
+            idxQWatch < idxQExe && idxQWatch < idxQBak && idxQWatch < idxQCache &&
+            qExe.DependsOnActionIds.Contains(stopE2eWatch.ActionId) &&
+            qExe.DependsOnActionIds.Contains(stopE2eExe.ActionId) &&
+            qExe.DependsOnActionIds.Contains(removeRun.ActionId) &&
+            qExe.DependsOnActionIds.Contains(qWatch.ActionId));
+
+        Finding fExe = new()
+        {
+            Id = "e2e-exe",
+            RuleId = SteamAlertEmbeddedEvidence.RuleId,
+            ReasonCode = SteamAlertEmbeddedEvidence.ReasonCode,
+            Category = FindingCategory.File,
+            Target = e2eExe,
+            Sha256 = e2eExeHash,
+            TargetSha256 = e2eExeHash,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        Finding fBak = new()
+        {
+            Id = "e2e-bak",
+            RuleId = SteamAlertEmbeddedEvidence.RuleId,
+            ReasonCode = SteamAlertEmbeddedEvidence.ReasonCode,
+            Category = FindingCategory.File,
+            Target = e2eBak,
+            Sha256 = e2eBakHash,
+            TargetSha256 = e2eBakHash,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        Finding fWatch = new()
+        {
+            Id = "e2e-watch",
+            RuleId = SteamAlertInstallation.DeskMateWatchdog20261213Rule,
+            Category = FindingCategory.File,
+            Target = e2eWatch,
+            Sha256 = SteamAlertWatchdog.DeskMateWatchdog20261213Hash,
+            TargetSha256 = SteamAlertWatchdog.DeskMateWatchdog20261213Hash,
+            IsKnownMalware = true,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        Finding fRun = new()
+        {
+            Id = "e2e-run",
+            RuleId = "PERSISTENCE-RUN-BOUND",
+            Category = FindingCategory.Persistence,
+            Target = e2eRunCommand,
+            RelatedFilePath = e2eExe,
+            RelatedFileSha256 = e2eExeHash,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.RemoveRegistryValue]
+        };
+        Finding fProc = new()
+        {
+            Id = "e2e-proc",
+            RuleId = "PROCESS-BOUND-EMBEDDED",
+            ReasonCode = SteamAlertEmbeddedEvidence.ReasonCode,
+            Category = FindingCategory.Process,
+            Target = e2eExe,
+            Sha256 = e2eExeHash,
+            ProcessId = 34568,
+            ProcessStartedAtUtc = started,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.StopProcess]
+        };
+        Finding fUnrelated = new()
+        {
+            Id = "e2e-unrelated",
+            RuleId = "OTHER-UNRELATED",
+            Category = FindingCategory.File,
+            Target = Path.Combine(e2eRoot, "unrelated.bin"),
+            Sha256 = new string('F', 64),
+            IsKnownMalware = true,
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        };
+        List<Finding[]> batchGroups = RemediationBatchPlanner.DependencyGroups([fExe, fBak, fWatch, fRun, fProc, fUnrelated]);
+        Check("Closure 2026-12-13 RemediationBatchPlanner.DependencyGroups 将重编译内嵌宿主、回滚副本、脚本、Run 键与进程聚为同组并隔离无关文件",
+            batchGroups.Count == 2 &&
+            batchGroups.Any(g => g.Length == 5 &&
+                new[] { fExe.Id, fBak.Id, fWatch.Id, fRun.Id, fProc.Id }.All(id => g.Any(f => f.Id == id))) &&
+            batchGroups.Any(g => g.Length == 1 && g[0].Id == fUnrelated.Id));
     }
 }

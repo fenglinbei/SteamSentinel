@@ -1,4 +1,5 @@
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Utilities;
 using SteamSentinel.Core.Rules;
@@ -21,9 +22,13 @@ public static class RemediationDependencies
 
     // A caller-supplied chain ID cannot remove the ordering of this independently
     // identified family. Keep the watcher ahead of its in-flight child scripts.
+    /// <summary>
+    /// 判定动作是否属于 SteamAlert 家族链：已知家族哈希、更新交接证据，或请求重编译内嵌核心宿主证据的动作（其内容由 Broker 独立复核）。
+    /// 内嵌宿主的 StopProcess/RemoveRegistryValue 不携带证据字段，经 file:/sha256: 键并入同链。
+    /// </summary>
     public static bool IsSteamAlertChainAction(RemediationAction action) =>
         SteamAlertWatchdog.IsFamilyHash(action.ExpectedSha256) || SteamAlertWatchdog.IsFamilyHash(action.RelatedFileSha256) ||
-        action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId;
+        action.ContentEvidenceRuleId is SteamAlertUpdateHandoff.RuleId or SteamAlertEmbeddedEvidence.RuleId;
 
     public static int Phase(RemediationAction action)
     {

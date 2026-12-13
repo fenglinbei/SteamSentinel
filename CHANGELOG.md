@@ -16,7 +16,16 @@
 - **修复普通权限下「一键修复 Steam（保留游戏）」启动官方安装器报 Win32 740 错误（`SteamOfficialInstallerService`）**：
   - 新增 `BuildInstallerStartInfo` 与 `StartInstallerProcessWithElevationFallback`，非提权进程直接使用 `runas` 触发 UAC 启动安装器，已提权进程遇 `Win32(740)` 自动回退 `runas`，用户取消 UAC（`Win32(1223)`）转为 `OperationCanceledException`。
 - **修复 150% DPI 小窗口下处置结果页首行显示裁切（`MainWindow.xaml`）**：
-  - 微调 `BatchResultsTab` 竖向边距使 `784x460`（150% DPI）下首行完整可见，全量自检门禁基线更新至 **4113** 项。
+  - 微调 `BatchResultsTab` 竖向边距使 `784x460`（150% DPI）下首行完整可见。
+- **重编译内嵌核心宿主（`STEAMALERT-EMBEDDED-CORE-HOST`）全链路闭合（`BrokerSteamAlertClosure` / `BrokerSteamAlertWatchdog` / `SteamAlertInstallation`）**：
+  - 新增 `SteamAlertInstallation.IsInstalledResidentPayloadPath`，覆盖驻留目录顶层 `.exe` / `.exe.bak` / `.exe.old` / `.new.exe` 与更新器 `cache\new.exe`（`IsInstalledResidentPath` 仍仅限 `.exe`，供 Run 键与进程绑定使用）；
+  - Broker 闭合校验对声明内嵌证据的隔离目标、驻留目录恢复路径及 `Windows\Caches\cs_*` PE 候选在 Broker 内独立执行 `SteamAlertEmbeddedEvidence.Inspect` 复核，未通过复核的未知驻留文件严格阻断（fail-closed），普通 `cs_*` 缓存仍静默跳过；
+  - 内嵌 `.exe` 宿主纳入活动进程、`Run\SecurityHealthHost` 自启动覆盖与看门狗复活观察，待执行 `StopProcess` 按精确路径与哈希匹配。
+- **重编译 `.exe.bak` 回滚副本联动展开与依赖链排序（`RelatedArtifactExpansion` / `RemediationDependencies` / `RemediationBatchPlanner`）**：
+  - 经独立内嵌证据复核的 `DeskMateResident.exe.bak` 等改名宿主自动纳入家族预览，不再报告 `SteamAlert.Watchdog.ScriptUnconfirmed`；
+  - 内嵌证据隔离动作并入 `verified-family:SteamAlert` 同批同链，按看门狗/持久化/进程终止先于载荷隔离排序。
+- **默认勾选策略扩展（`FindingItemViewModel.ShouldDefaultSelect`）**：
+  - 在自动可处置范围内默认勾选已知恶意、内嵌核心宿主/更新交接、持久化与进程项及高危 Steam 配置修复项；`HEUR-*` 启发式文件、中危 Steam 项、参考项、用户手选风险及需确认/需核验范围保持不勾选，全量自检门禁基线更新至 **4125** 项。
 
 ## [0.4.6] - 2026-12-04
 

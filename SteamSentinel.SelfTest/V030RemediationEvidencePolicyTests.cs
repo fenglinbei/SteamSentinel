@@ -1,10 +1,12 @@
 using System.IO;
 using System.Text.Json;
 using SteamSentinel.App.ViewModels;
+using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Scanning;
+using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.SelfTest;
@@ -134,5 +136,96 @@ internal static partial class Program
         try { await new RemediationPlanBuilder(rules).BuildAsync([known, tagged], false); }
         catch (RemediationEvidenceException) { mixedRejected = true; }
         Check("0.3.0 混选弱项不静默丢弃后返回部分计划", mixedRejected && File.Exists(file));
+
+        // 核验 FindingItemViewModel.ShouldDefaultSelect 与默认勾选构造函数边界。
+        string autoPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), "Downloads", "inert-default-select.exe");
+        string consentPath = Path.Combine(Path.GetPathRoot(Environment.SystemDirectory)!, "SteamSentinel-DefaultSelect-UI", "inert-consent.exe");
+        string sensitivePath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SteamSentinel-DefaultSelect-UI", "inert-sensitive.exe");
+        RuleSet uiRules = new();
+        SteamLayout uiLayout = new();
+        FileScopeAssessment autoScope = new(FileScopeStatus.Automatic, "Automatic", false);
+        FileScopeAssessment consentScope = new(FileScopeStatus.RequiresConsent, "ExplicitConsent", false);
+        FileScopeAssessment sensitiveScope = new(FileScopeStatus.SensitiveRequiresConsent, "SensitiveConsent", true);
+        FileScopeAssessment verifyScope = new(FileScopeStatus.NeedsVerification, "NeedsVerification", false);
+        FileScopeAssessment blockedScope = new(FileScopeStatus.Blocked, "ProductProtected", false);
+
+        Finding MakeDefaultSelectFinding(
+            string ruleId,
+            FindingCategory category,
+            FindingSeverity severity,
+            bool isKnownMalware,
+            bool canRemediate,
+            SuggestedActionKind[] actions,
+            string? target = null,
+            int score = 100) => new()
+            {
+                RuleId = ruleId,
+                Category = category,
+                Severity = severity,
+                Score = score,
+                IsKnownMalware = isKnownMalware,
+                CanRemediate = canRemediate,
+                Target = target ?? autoPath,
+                Sha256 = new string('A', 64),
+                TargetSha256 = new string('A', 64),
+                SuggestedActions = actions
+            };
+
+        Finding knownDefault = MakeDefaultSelectFinding("KNOWN-MALWARE-FIXTURE", FindingCategory.File, FindingSeverity.Critical, true, true, [SuggestedActionKind.QuarantineFile]);
+        Finding embeddedDefault = MakeDefaultSelectFinding(SteamAlertEmbeddedEvidence.RuleId, FindingCategory.File, FindingSeverity.Critical, false, true, [SuggestedActionKind.QuarantineFile]);
+        Finding handoffDefault = MakeDefaultSelectFinding(SteamAlertUpdateHandoff.RuleId, FindingCategory.File, FindingSeverity.Critical, false, true, [SuggestedActionKind.QuarantineFile]);
+        Finding persistenceDefault = MakeDefaultSelectFinding("PERSISTENCE-RUN-BOUND", FindingCategory.Persistence, FindingSeverity.High, false, true, [SuggestedActionKind.RemoveRegistryValue], target: "\"C:\\inert\\host.exe\"");
+        Finding processDefault = MakeDefaultSelectFinding("STEAMALERT-SCRIPT-HOST", FindingCategory.Process, FindingSeverity.Critical, false, true, [SuggestedActionKind.StopHostProcess], target: @"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe");
+        Finding steamHighRepair = MakeDefaultSelectFinding("STEAM-UI-EXTERNAL-SCRIPT", FindingCategory.Steam, FindingSeverity.High, false, true, [SuggestedActionKind.RepairSteamConfiguration], target: @"C:\inert\Steam\steamui\sp.js");
+        Finding steamCriticalRepair = MakeDefaultSelectFinding("STEAM-CLIENT-BINARY-TAMPERED", FindingCategory.Steam, FindingSeverity.Critical, false, true, [SuggestedActionKind.RepairSteamConfiguration], target: @"C:\inert\Steam\steam.exe");
+
+        Check("默认勾选 正向条件覆盖已知恶意、内嵌核心、更新交接、持久化、进程及高危以上 Steam 修复",
+            FindingItemViewModel.ShouldDefaultSelect(knownDefault, false, false, true, autoScope) &&
+            FindingItemViewModel.ShouldDefaultSelect(embeddedDefault, false, false, true, autoScope) &&
+            FindingItemViewModel.ShouldDefaultSelect(handoffDefault, false, false, true, autoScope) &&
+            FindingItemViewModel.ShouldDefaultSelect(persistenceDefault, false, false, true, null) &&
+            FindingItemViewModel.ShouldDefaultSelect(processDefault, false, false, true, null) &&
+            FindingItemViewModel.ShouldDefaultSelect(steamHighRepair, false, false, true, null) &&
+            FindingItemViewModel.ShouldDefaultSelect(steamCriticalRepair, false, false, true, null) &&
+            new FindingItemViewModel(knownDefault, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(embeddedDefault, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(handoffDefault, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(persistenceDefault, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(processDefault, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(steamHighRepair, uiRules, uiLayout).IsSelected &&
+            new FindingItemViewModel(steamCriticalRepair, uiRules, uiLayout).IsSelected);
+
+        Finding steamMediumRepair = MakeDefaultSelectFinding("STEAM-UI-DEBUG-FLAG", FindingCategory.Steam, FindingSeverity.Medium, false, true, [SuggestedActionKind.RepairSteamConfiguration], target: @"C:\inert\Steam\cfg", score: 45);
+        Finding steamHighQuarantineOnly = MakeDefaultSelectFinding("STEAM-OTHER-HIGH", FindingCategory.Steam, FindingSeverity.High, false, true, [SuggestedActionKind.QuarantineFile]);
+        Finding heurPlugin = MakeDefaultSelectFinding("HEUR-STEAM-CREDENTIAL-PLUGIN", FindingCategory.File, FindingSeverity.High, false, true, [SuggestedActionKind.QuarantineFile], score: 90);
+        Finding heurCef = MakeDefaultSelectFinding("HEUR-STEAM-CEF-HIJACK", FindingCategory.File, FindingSeverity.High, false, true, [SuggestedActionKind.QuarantineFile], score: 90);
+        Finding riskAggressive = MakeDefaultSelectFinding("MANAGED-STEAM-CEF-HOST", FindingCategory.File, FindingSeverity.High, false, false, [SuggestedActionKind.ReviewOnly], score: 90);
+        Finding consentTarget = MakeDefaultSelectFinding(SteamAlertEmbeddedEvidence.RuleId, FindingCategory.File, FindingSeverity.Critical, false, true, [SuggestedActionKind.QuarantineFile], target: consentPath);
+        Finding sensitiveTarget = MakeDefaultSelectFinding("KNOWN-MALWARE-SENSITIVE", FindingCategory.File, FindingSeverity.Critical, true, true, [SuggestedActionKind.QuarantineFile], target: sensitivePath);
+        Finding unselectable = MakeDefaultSelectFinding(SteamAlertEmbeddedEvidence.RuleId, FindingCategory.File, FindingSeverity.Critical, true, false, [SuggestedActionKind.ReviewOnly]);
+        FindingItemViewModel riskAggressiveItem = new(riskAggressive, uiRules, uiLayout, RemediationMode.Aggressive);
+
+        Check("默认勾选 负向边界保持不预选（参考项、风险手选、不可选、中危 Steam 及 HEUR 启发式）",
+            !FindingItemViewModel.ShouldDefaultSelect(knownDefault, isReference: true, false, true, autoScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(knownDefault, false, userSelectedRisk: true, true, autoScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(knownDefault, false, false, canSelect: false, autoScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(steamMediumRepair, false, false, true, null) &&
+            !FindingItemViewModel.ShouldDefaultSelect(steamHighQuarantineOnly, false, false, true, autoScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(heurPlugin, false, false, true, autoScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(heurCef, false, false, true, autoScope) &&
+            !new FindingItemViewModel(knownDefault, uiRules, uiLayout, isReference: true).IsSelected &&
+            riskAggressiveItem.UserSelectedRisk && riskAggressiveItem.CanSelect && !riskAggressiveItem.IsSelected &&
+            !new FindingItemViewModel(unselectable, uiRules, uiLayout).IsSelected &&
+            !new FindingItemViewModel(steamMediumRepair, uiRules, uiLayout).IsSelected &&
+            !new FindingItemViewModel(heurPlugin, uiRules, uiLayout).IsSelected &&
+            !new FindingItemViewModel(heurCef, uiRules, uiLayout).IsSelected);
+
+        Check("默认勾选 非自动范围（待确认、敏感确认、需核验、阻断）保持不预选",
+            !FindingItemViewModel.ShouldDefaultSelect(embeddedDefault, false, false, true, consentScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(embeddedDefault, false, false, true, sensitiveScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(embeddedDefault, false, false, true, verifyScope) &&
+            !FindingItemViewModel.ShouldDefaultSelect(embeddedDefault, false, false, true, blockedScope) &&
+            !new FindingItemViewModel(consentTarget, uiRules, uiLayout).IsSelected &&
+            !new FindingItemViewModel(sensitiveTarget, uiRules, uiLayout).IsSelected);
     }
 }

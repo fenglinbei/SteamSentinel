@@ -356,8 +356,10 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
         {
             Finding f = findings[i];
             IEnumerable<string> keys = FileKeys(f).Select(p => "file:" + p).Append("goal:" + GoalKey(f));
+            // 重编译内嵌核心宿主（.exe/.exe.bak 等）及以其为证据的 Run/进程关联与已知家族组件同批准备，避免拆批遗漏守护链。
             if (SteamAlertWatchdog.IsFamilyHash(RelatedArtifactRelations.FileHash(f)) || f.RuleId == SteamAlertUpdateHandoff.RuleId ||
-                f.ConfigurationKind == SteamAlertUpdateHandoff.ScriptHostKind)
+                f.ConfigurationKind == SteamAlertUpdateHandoff.ScriptHostKind ||
+                f.RuleId == SteamAlertEmbeddedEvidence.RuleId || f.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode)
                 keys = keys.Append("verified-family:SteamAlert");
             if (f.ProcessId is not null) keys = keys.Append("pid:" + f.ProcessId);
             foreach (string key in keys)
