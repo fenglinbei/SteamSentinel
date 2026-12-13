@@ -12237,4 +12237,14 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="Steam.AccountExposure.Step3.Action" xml:space="preserve"><value>Cancel any unauthorized outgoing trade offers, mobile confirmations, and unexpected Community Market sell or buy orders.</value></data>
   <data name="Steam.AccountExposure.Step4.Title" xml:space="preserve"><value>Change passwords and regenerate recovery code after local cleanup</value></data>
   <data name="Steam.AccountExposure.Step4.Action" xml:space="preserve"><value>Only after confirming local malware quarantine and clean Steam verification, change your Steam and linked email passwords and generate a new Steam Guard recovery code.</value></data>
+  <data name="V050.Telemetry.CertNotFound" xml:space="preserve"><value>The built-in diagnostic upload public certificate resource was not found.</value></data>
+  <data name="V050.Telemetry.CertPublicKeyInvalid" xml:space="preserve"><value>The diagnostic upload RSA public key is missing or does not meet the minimum key size ({0} bits).</value></data>
+  <data name="V050.Telemetry.CertThumbprintMismatch" xml:space="preserve"><value>The built-in diagnostic upload certificate thumbprint check failed.</value></data>
+  <data name="V050.Telemetry.DecompressedLimitExceeded" xml:space="preserve"><value>The decompressed diagnostic payload exceeded the maximum limit of {0} bytes.</value></data>
+  <data name="V050.Telemetry.EnvelopeInvalid" xml:space="preserve"><value>The diagnostic encrypted envelope format, magic header, or key identifier is invalid.</value></data>
+  <data name="V050.Telemetry.PayloadEmpty" xml:space="preserve"><value>The diagnostic telemetry payload must not be empty.</value></data>
+  <data name="V050.Telemetry.PowChallengeInvalid" xml:space="preserve"><value>The MicroPow challenge token is empty, contains a colon, or has unsupported characters.</value></data>
+  <data name="V050.Telemetry.PowDifficultyOutOfRange" xml:space="preserve"><value>The MicroPow difficulty ({0} bits) is outside the supported range ({1}..{2}).</value></data>
+  <data name="V050.Telemetry.SanitizeSizeBudgetFailed" xml:space="preserve"><value>Unable to compress the diagnostic package within the {0} byte budget.</value></data>
+  <data name="V050.Telemetry.SlimmedNotice" xml:space="preserve"><value>Diagnostic package exceeded the {0} KiB compressed budget and was trimmed at slimming tier {1}.</value></data>
 </root>

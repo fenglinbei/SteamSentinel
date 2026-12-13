@@ -9,5 +9,6 @@
   <ItemGroup>
     <EmbeddedResource Include="Rules\default-rules.json" />
     <EmbeddedResource Include="Rules\rule-signing.cer" />
+    <EmbeddedResource Include="Telemetry\diagnostic-upload.cer" />
   </ItemGroup>
 </Project>

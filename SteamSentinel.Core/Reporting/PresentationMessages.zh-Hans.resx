@@ -12237,4 +12237,14 @@ DER SHA-256：{3}
   <data name="Steam.AccountExposure.Step3.Action" xml:space="preserve"><value>逐一核查手机确认、异常发出的待确认交易报价与历史交易记录，及时取消非本人发起的社区市场买卖挂单。</value></data>
   <data name="Steam.AccountExposure.Step4.Title" xml:space="preserve"><value>4. 确认本地环境干净后修改密码并更新救援码</value></data>
   <data name="Steam.AccountExposure.Step4.Action" xml:space="preserve"><value>务必确认本地恶意程序已彻底隔离且 Steam 校验正常后，修改 Steam 及绑定邮箱密码，并重新生成新的 Steam 令牌救援码。</value></data>
+  <data name="V050.Telemetry.CertNotFound" xml:space="preserve"><value>未找到内置诊断上报公钥证书资源。</value></data>
+  <data name="V050.Telemetry.CertPublicKeyInvalid" xml:space="preserve"><value>诊断上报 RSA 公钥缺失或密钥长度未达到最低要求（{0} 位）。</value></data>
+  <data name="V050.Telemetry.CertThumbprintMismatch" xml:space="preserve"><value>内置诊断上报证书指纹校验失败。</value></data>
+  <data name="V050.Telemetry.DecompressedLimitExceeded" xml:space="preserve"><value>解压后的诊断载荷超过了 {0} 字节安全上限。</value></data>
+  <data name="V050.Telemetry.EnvelopeInvalid" xml:space="preserve"><value>诊断加密信封格式、魔数标识或密钥标识无效。</value></data>
+  <data name="V050.Telemetry.PayloadEmpty" xml:space="preserve"><value>诊断遥测明文载荷不能为空。</value></data>
+  <data name="V050.Telemetry.PowChallengeInvalid" xml:space="preserve"><value>MicroPow 挑战令牌为空、包含冒号或含有不支持的字符。</value></data>
+  <data name="V050.Telemetry.PowDifficultyOutOfRange" xml:space="preserve"><value>MicroPow 难度位数（{0} 位）超出允许范围（{1}..{2}）。</value></data>
+  <data name="V050.Telemetry.SanitizeSizeBudgetFailed" xml:space="preserve"><value>无法将诊断遥测包压缩至 {0} 字节上限以内。</value></data>
+  <data name="V050.Telemetry.SlimmedNotice" xml:space="preserve"><value>诊断包压缩体积超过 {0} KiB 上限，已按第 {1} 级策略裁剪非关键明细。</value></data>
 </root>
