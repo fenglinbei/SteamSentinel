@@ -1,0 +1,36 @@
+[Unit]
+Description=SteamSentinel CloudHub Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=steamsentinel
+Group=steamsentinel
+WorkingDirectory=/opt/steamsentinel-cloudhub
+ExecStart=/opt/steamsentinel-cloudhub/SteamSentinel.CloudHub
+Restart=always
+RestartSec=5
+Environment=ASPNETCORE_ENVIRONMENT=Production
+Environment=ASPNETCORE_URLS=http://127.0.0.1:19520
+Environment=CLOUDHUB_DATA_ROOT=/var/lib/steamsentinel-cloudhub
+Environment=DOTNET_EnableDiagnostics=0
+Environment=DOTNET_BUNDLE_EXTRACT_BASE_DIR=/tmp/steamsentinel-extract
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/steamsentinel-cloudhub
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+LockPersonality=true
+MemoryDenyWriteExecute=false
+UMask=0027
+
+[Install]
+WantedBy=multi-user.target
