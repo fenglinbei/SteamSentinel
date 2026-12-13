@@ -12247,4 +12247,36 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Telemetry.PowDifficultyOutOfRange" xml:space="preserve"><value>The MicroPow difficulty ({0} bits) is outside the supported range ({1}..{2}).</value></data>
   <data name="V050.Telemetry.SanitizeSizeBudgetFailed" xml:space="preserve"><value>Unable to compress the diagnostic package within the {0} byte budget.</value></data>
   <data name="V050.Telemetry.SlimmedNotice" xml:space="preserve"><value>Diagnostic package exceeded the {0} KiB compressed budget and was trimmed at slimming tier {1}.</value></data>
+  <data name="V050.Network.InvalidServiceBaseUrl" xml:space="preserve"><value>Invalid service URL '{0}'. Only HTTPS URLs (or local loopback HTTP for testing) are allowed.</value></data>
+  <data name="V050.Network.InvalidSettingsFormat" xml:space="preserve"><value>The network settings file format or schema is invalid.</value></data>
+  <data name="V050.Network.Mode.AutoRulesAndNotifyApp" xml:space="preserve"><value>Automatic rule updates and app update notifications (Recommended)</value></data>
+  <data name="V050.Network.Mode.OfflineManualOnly" xml:space="preserve"><value>Offline mode (manual check only)</value></data>
+  <data name="V050.Network.SettingsFileTooLarge" xml:space="preserve"><value>Network settings file exceeds the {0} KiB size limit.</value></data>
+  <data name="V050.Network.UnsafeLocalPath" xml:space="preserve"><value>Target path '{0}' is not a safe local directory or contains an unsafe reparse point.</value></data>
+  <data name="V050.Network.UnsafeRemoteUrl" xml:space="preserve"><value>Rejected unsafe remote URL '{0}'. Only HTTPS URLs (or local loopback HTTP for testing) without credentials or fragments are allowed.</value></data>
+  <data name="V050.Update.AppAvailable" xml:space="preserve"><value>A new application version ({0}) is available (current: {1}).</value></data>
+  <data name="V050.Update.InstallerDownloadFailed" xml:space="preserve"><value>Failed to download a valid installer from all {0} configured URL(s): {1}</value></data>
+  <data name="V050.Update.InstallerHashMismatch" xml:space="preserve"><value>Downloaded installer SHA-256 did not match the signed manifest; temporary file deleted.</value></data>
+  <data name="V050.Update.InstallerNoUrls" xml:space="preserve"><value>The update manifest contains no valid installer download URLs.</value></data>
+  <data name="V050.Update.InstallerSignatureInvalid" xml:space="preserve"><value>Downloaded installer failed offline Authenticode signature verification ({0}); temporary file deleted.</value></data>
+  <data name="V050.Update.InstallerTooLarge" xml:space="preserve"><value>The installer download is empty or exceeds the {0} MiB size limit.</value></data>
+  <data name="V050.Update.ManifestFetchFailed" xml:space="preserve"><value>Failed to fetch the update manifest (HTTP {0}).</value></data>
+  <data name="V050.Update.ManifestTooLarge" xml:space="preserve"><value>The remote update manifest is empty or exceeds the {0} MiB size limit.</value></data>
+  <data name="V050.Update.RulePackageFetchFailed" xml:space="preserve"><value>Failed to download the signed rule package (HTTP {0}).</value></data>
+  <data name="V050.Update.RulePackageHashMismatch" xml:space="preserve"><value>SHA-256 verification failed for downloaded rule package {0}.</value></data>
+  <data name="V050.Update.RulePackageTooLarge" xml:space="preserve"><value>The downloaded rule package is empty or exceeds the {0} MiB size limit.</value></data>
+  <data name="V050.Update.RulesUpdated" xml:space="preserve"><value>Verified and updated rule package from {0} to {1}.</value></data>
+  <data name="V050.Update.RulesUpdatedAndAppAvailable" xml:space="preserve"><value>Updated rule package to {0}; application update {1} is also available.</value></data>
+  <data name="V050.Update.SkippedOffline" xml:space="preserve"><value>Automatic update check skipped because offline mode is enabled.</value></data>
+  <data name="V050.Update.UpToDate" xml:space="preserve"><value>Rules ({0}) and application ({1}) are up to date.</value></data>
+  <data name="V050.Ticket.ChallengeFailed" xml:space="preserve"><value>Failed to obtain a valid diagnostic upload challenge (HTTP {0}).</value></data>
+  <data name="V050.Ticket.ChallengePayloadInvalid" xml:space="preserve"><value>The diagnostic challenge response from the server is malformed or outside supported bounds.</value></data>
+  <data name="V050.Ticket.EnvelopeTooLarge" xml:space="preserve"><value>The encrypted diagnostic upload payload exceeded the {0} KiB server limit.</value></data>
+  <data name="V050.Ticket.InvalidPulseHResult" xml:space="preserve"><value>Failure pulse HRESULT must not contain file paths or forbidden characters.</value></data>
+  <data name="V050.Ticket.InvalidPulseReasonCode" xml:space="preserve"><value>Failure pulse reason code must be a path-free ASCII token.</value></data>
+  <data name="V050.Ticket.InvalidTicketCode" xml:space="preserve"><value>The server returned an invalid diagnostic ticket code.</value></data>
+  <data name="V050.Ticket.PreviewSummary" xml:space="preserve"><value>Sanitized diagnostic package: {0} finding(s) ({1} low-severity folded), {2} error log(s), {3} bytes raw -> {4} bytes Brotli compressed.</value></data>
+  <data name="V050.Ticket.PreviewSummarySlimmed" xml:space="preserve"><value>Sanitized diagnostic package (slimmed tier {5}): {0} finding(s) ({1} low-severity folded, {6} dropped), {2} error log(s), {3} bytes raw -> {4} bytes Brotli compressed.</value></data>
+  <data name="V050.Ticket.RateLimited" xml:space="preserve"><value>Diagnostic upload is temporarily rate-limited; please try again later.</value></data>
+  <data name="V050.Ticket.SubmitFailed" xml:space="preserve"><value>Failed to submit the diagnostic ticket (HTTP {0}): {1}</value></data>
 </root>

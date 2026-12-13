@@ -12247,4 +12247,36 @@ DER SHA-256：{3}
   <data name="V050.Telemetry.PowDifficultyOutOfRange" xml:space="preserve"><value>MicroPow 难度位数（{0} 位）超出允许范围（{1}..{2}）。</value></data>
   <data name="V050.Telemetry.SanitizeSizeBudgetFailed" xml:space="preserve"><value>无法将诊断遥测包压缩至 {0} 字节上限以内。</value></data>
   <data name="V050.Telemetry.SlimmedNotice" xml:space="preserve"><value>诊断包压缩体积超过 {0} KiB 上限，已按第 {1} 级策略裁剪非关键明细。</value></data>
+  <data name="V050.Network.InvalidServiceBaseUrl" xml:space="preserve"><value>无效的服务地址“{0}”。仅允许 HTTPS 地址（或测试用本机回环 HTTP）。</value></data>
+  <data name="V050.Network.InvalidSettingsFormat" xml:space="preserve"><value>联网配置文件格式或架构版本无效。</value></data>
+  <data name="V050.Network.Mode.AutoRulesAndNotifyApp" xml:space="preserve"><value>自动更新签名规则并提示应用更新（推荐）</value></data>
+  <data name="V050.Network.Mode.OfflineManualOnly" xml:space="preserve"><value>离线模式（仅手动检查）</value></data>
+  <data name="V050.Network.SettingsFileTooLarge" xml:space="preserve"><value>联网配置文件大小超过了 {0} KiB 上限。</value></data>
+  <data name="V050.Network.UnsafeLocalPath" xml:space="preserve"><value>目标路径“{0}”不是安全的本地目录或包含不安全的重解析点。</value></data>
+  <data name="V050.Network.UnsafeRemoteUrl" xml:space="preserve"><value>已拒绝不安全的远程地址“{0}”。仅允许不含凭据和片段标识的 HTTPS 地址（或测试用本机回环 HTTP）。</value></data>
+  <data name="V050.Update.AppAvailable" xml:space="preserve"><value>发现新版本应用程序 {0}（当前版本：{1}）。</value></data>
+  <data name="V050.Update.InstallerDownloadFailed" xml:space="preserve"><value>从全部 {0} 个下载地址获取安装包均失败：{1}</value></data>
+  <data name="V050.Update.InstallerHashMismatch" xml:space="preserve"><value>下载的安装包 SHA-256 与签名清单不一致，已立即删除临时文件。</value></data>
+  <data name="V050.Update.InstallerNoUrls" xml:space="preserve"><value>更新清单中未包含有效的安装包下载地址。</value></data>
+  <data name="V050.Update.InstallerSignatureInvalid" xml:space="preserve"><value>下载的安装包未通过离线 Authenticode 数字签名核验（{0}），已立即删除临时文件。</value></data>
+  <data name="V050.Update.InstallerTooLarge" xml:space="preserve"><value>安装包文件为空或超过了 {0} MiB 安全大小上限。</value></data>
+  <data name="V050.Update.ManifestFetchFailed" xml:space="preserve"><value>拉取远程更新清单失败（HTTP {0}）。</value></data>
+  <data name="V050.Update.ManifestTooLarge" xml:space="preserve"><value>远程更新清单为空或超过了 {0} MiB 大小上限。</value></data>
+  <data name="V050.Update.RulePackageFetchFailed" xml:space="preserve"><value>下载远程签名规则包失败（HTTP {0}）。</value></data>
+  <data name="V050.Update.RulePackageHashMismatch" xml:space="preserve"><value>下载的规则包 {0} SHA-256 哈希校验失败，已拒绝导入。</value></data>
+  <data name="V050.Update.RulePackageTooLarge" xml:space="preserve"><value>下载的规则包为空或超过了 {0} MiB 大小上限。</value></data>
+  <data name="V050.Update.RulesUpdated" xml:space="preserve"><value>已验签并热更新规则库：{0} -> {1}。</value></data>
+  <data name="V050.Update.RulesUpdatedAndAppAvailable" xml:space="preserve"><value>规则库已热更新至 {0}，同时发现新版本应用程序 {1}。</value></data>
+  <data name="V050.Update.SkippedOffline" xml:space="preserve"><value>当前处于离线模式，已跳过自动联网检查更新。</value></data>
+  <data name="V050.Update.UpToDate" xml:space="preserve"><value>规则库（{0}）与应用程序（{1}）均已为最新版本。</value></data>
+  <data name="V050.Ticket.ChallengeFailed" xml:space="preserve"><value>获取诊断工单上传挑战失败（HTTP {0}）。</value></data>
+  <data name="V050.Ticket.ChallengePayloadInvalid" xml:space="preserve"><value>服务端返回的诊断上传挑战载荷格式无效或超出安全范围。</value></data>
+  <data name="V050.Ticket.EnvelopeTooLarge" xml:space="preserve"><value>加密后的诊断上报载荷超过了 {0} KiB 服务端上限。</value></data>
+  <data name="V050.Ticket.InvalidPulseHResult" xml:space="preserve"><value>匿名故障脉冲的 HRESULT 不得包含文件路径或非法字符。</value></data>
+  <data name="V050.Ticket.InvalidPulseReasonCode" xml:space="preserve"><value>匿名故障脉冲的原因码必须为不含路径的安全 ASCII 标识符。</value></data>
+  <data name="V050.Ticket.InvalidTicketCode" xml:space="preserve"><value>服务端返回的诊断工单短码格式无效。</value></data>
+  <data name="V050.Ticket.PreviewSummary" xml:space="preserve"><value>已完成诊断包脱敏瘦身：{0} 条检出（已折叠 {1} 条低风险提示），{2} 份错误日志，明文 {3} 字节 -> Brotli 压缩 {4} 字节。</value></data>
+  <data name="V050.Ticket.PreviewSummarySlimmed" xml:space="preserve"><value>已完成诊断包脱敏瘦身（第 {5} 级裁剪）：{0} 条检出（已折叠 {1} 条低风险提示，已丢弃 {6} 条），{2} 份错误日志，明文 {3} 字节 -> Brotli 压缩 {4} 字节。</value></data>
+  <data name="V050.Ticket.RateLimited" xml:space="preserve"><value>诊断工单提交触发频率限制，请稍后再试。</value></data>
+  <data name="V050.Ticket.SubmitFailed" xml:space="preserve"><value>提交诊断工单失败（HTTP {0}）：{1}</value></data>
 </root>
