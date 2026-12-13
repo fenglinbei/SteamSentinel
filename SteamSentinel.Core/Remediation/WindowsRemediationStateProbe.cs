@@ -7,6 +7,7 @@ using System.Security.Cryptography;
 using Microsoft.Win32;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Inspection;
+using SteamSentinel.Core.Rules;
 using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
@@ -123,9 +124,23 @@ public sealed class WindowsRemediationStateProbe(Func<string, CancellationToken,
                     using StreamReader reader = new(stream);
                     return AssessHosts(await reader.ReadToEndAsync(cancellationToken), action.Domains);
                 }
+            case RemediationActionType.PromoteRulePackage:
+                return VerifyPromotedRulePackageState(RulePackageManager.MachineDirectory, action.ExpectedSha256, publicKey: null);
             default:
                 return State(RemediationVerificationStatus.Unknown, MessageText.Create("WindowsRemediationStateProbe.ObserveAsync.13"));
         }
+    }
+
+    /// <summary>只读核验机器级规则目录中的 active.rules.json 是否与预期 SHA-256 匹配且验签通过。</summary>
+    public static RemediationVerificationObservation VerifyPromotedRulePackageState(
+        string machineDirectory,
+        string? expectedSha256,
+        RSA? publicKey)
+    {
+        bool ok = RulePackageManager.VerifyMachineActivePackage(machineDirectory, expectedSha256 ?? string.Empty, publicKey);
+        return State(
+            ok ? RemediationVerificationStatus.Verified : RemediationVerificationStatus.ResidualDetected,
+            MessageText.Create(ok ? "V050.Rules.ProbeVerified" : "V050.Rules.ProbeMissingOrMismatch"));
     }
 
     public static RemediationVerificationObservation AssessSecurity(JsonElement state)

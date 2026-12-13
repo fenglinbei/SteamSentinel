@@ -121,9 +121,11 @@ function Assert-PreviewSourcePathAllowed {
     $normalized = $Path.Replace('\', '/')
     $allowed =
         $normalized -match '^SteamSentinel\.(App|ArchiveWorker|Broker|Core|SelfTest)/.+\.cs$' -or
+        $normalized -match '^SteamSentinel\.(App|SelfTest)/.+\.xaml$' -or
         $normalized -match '^SteamSentinel\.(App|ArchiveWorker|Broker|Core|SelfTest)/[^/]+\.csproj$' -or
         $normalized -match '^SteamSentinel\.(App|ArchiveWorker|Broker|Core|SelfTest)/packages\.lock\.json$' -or
         $normalized -eq 'SteamSentinel.SelfTest/app.manifest' -or
+        $normalized -match '^SteamSentinel\.Core/Telemetry/[^/]+\.cer$' -or
         $normalized -match '^SteamSentinel.Core/Reporting/(PresentationMessages|StatusMessages)(\.zh-Hans)?\.resx$' -or
         $normalized -eq 'Directory.Build.props' -or
         $normalized -eq 'global.json' -or
@@ -137,6 +139,10 @@ function Assert-PreviewSourcePathAllowed {
         $normalized -eq 'installer/PayloadMaintenance.cs' -or
         $normalized -eq 'installer/SetupHelperMain.cs' -or
         $normalized -eq 'scripts/build-setup-helper.ps1' -or
+        ($normalized -match '^cloud/SteamSentinel\.CloudHub/.+' -and
+         $normalized -notmatch '(^|/)\.\.(/|$)' -and
+         $normalized -notmatch '(^|/)\.env(\.|$)' -and
+         $normalized -notmatch '\.(pfx|p12|key|pem|user|exe|dll)$') -or
         $normalized -match '^\.github/workflows/[^/]+\.(yml|yaml)$'
     if (-not $allowed) {
         throw "Dirty Preview refuses added file outside the source allowlist: $Path"

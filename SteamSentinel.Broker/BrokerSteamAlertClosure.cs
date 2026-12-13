@@ -31,9 +31,16 @@ internal sealed partial class BrokerEngine
         RequireSteamAlertClosureCore(plan, duringExecution, environment);
     }
 
+    private static bool IsFamilyChainAction(RemediationAction action, RuleSet? familyRules) =>
+        RemediationDependencies.IsSteamAlertChainAction(action) ||
+        SteamAlertInstallation.IsFamilyHash(action.ExpectedSha256, familyRules) ||
+        SteamAlertInstallation.IsFamilyHash(action.RelatedFileSha256, familyRules);
+
     private void RequireSteamAlertClosureCore(RemediationPlan plan, bool duringExecution, SteamAlertClosureTestEnvironment? testEnvironment)
     {
-        RemediationAction[] family = plan.Actions.Where(RemediationDependencies.IsSteamAlertChainAction).ToArray();
+        RuleSet? familyRules = testEnvironment?.FamilyRules ?? _rules;
+        IReadOnlyDictionary<string, string>? folderOverrides = testEnvironment?.DeclarativeFolderOverrides;
+        RemediationAction[] family = plan.Actions.Where(action => IsFamilyChainAction(action, familyRules)).ToArray();
         if (family.Length == 0) return;
         HashSet<Guid> completed = [];
         if (duringExecution)
@@ -57,9 +64,9 @@ internal sealed partial class BrokerEngine
         {
             // Inspect both bindings. A caller's UserSelectedRisk or unrelated RelatedFile
             // field must not hide a compiled family hash on the actual file target.
-            if (SteamAlertWatchdog.IsFamilyHash(action.ExpectedSha256) && ContentDiscovery.IsLocalSafePath(action.Target))
+            if (SteamAlertInstallation.IsFamilyHash(action.ExpectedSha256, familyRules) && ContentDiscovery.IsLocalSafePath(action.Target))
                 AddClaim(action.Target, action.ExpectedSha256!);
-            if (SteamAlertWatchdog.IsFamilyHash(action.RelatedFileSha256))
+            if (SteamAlertInstallation.IsFamilyHash(action.RelatedFileSha256, familyRules))
                 AddClaim(action.RelatedFilePath ?? string.Empty, action.RelatedFileSha256!);
             if (action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.RuleId &&
                 action.Type == RemediationActionType.QuarantineFile &&
@@ -76,7 +83,7 @@ internal sealed partial class BrokerEngine
         long bytes = 0;
         foreach ((string path, string expected) in claims)
         {
-            bool isFamilyClaim = SteamAlertWatchdog.IsFamilyHash(expected);
+            bool isFamilyClaim = SteamAlertInstallation.IsFamilyHash(expected, familyRules);
             bool isEmbeddedClaim = embeddedClaims.Contains(path);
             bool readEmbeddedBytes = isEmbeddedClaim && !isFamilyClaim;
             ClosureFileRead? current = ReadClosureFile(
@@ -94,9 +101,9 @@ internal sealed partial class BrokerEngine
             }
             if (!expected.Equals(current.Hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
             reads[path] = current with { Content = null };
-            if (SteamAlertWatchdog.IsFamilyHash(current.Hash))
+            if (SteamAlertInstallation.IsFamilyHash(current.Hash, familyRules))
             {
-                AddSteamAlertClosureIdentity(identities, path, current.Hash);
+                AddSteamAlertClosureIdentity(identities, path, current.Hash, familyRules);
             }
             else if (isEmbeddedClaim)
             {
@@ -115,7 +122,8 @@ internal sealed partial class BrokerEngine
         }
         SteamAlertClosureScope scope = BuildSteamAlertClosureScope(scopeSeeds, _steamLayout, resident,
             updater, directory => EnumerateClosureFiles(directory, "*.ps1", MaximumClosureScripts),
-            deskMate, caches, embeddedSeedPaths);
+            deskMate, caches, embeddedSeedPaths, familyRules, folderOverrides,
+            directory => EnumerateClosureFiles(directory, "*", MaximumClosureFiles));
         foreach (string path in scope.CandidateFiles)
         {
             string fullPath = Path.GetFullPath(path);
@@ -130,9 +138,9 @@ internal sealed partial class BrokerEngine
                 hashOverride: hashOverride);
             if (current is null) continue;
             reads[fullPath] = current with { Content = null };
-            if (SteamAlertWatchdog.IsFamilyHash(current.Hash))
+            if (SteamAlertInstallation.IsFamilyHash(current.Hash, familyRules))
             {
-                AddSteamAlertClosureIdentity(identities, fullPath, current.Hash);
+                AddSteamAlertClosureIdentity(identities, fullPath, current.Hash, familyRules);
                 continue;
             }
             if (isResidentPayloadCandidate)
@@ -148,16 +156,16 @@ internal sealed partial class BrokerEngine
             }
             // An installed family's fixed restore paths and top-level scripts require
             // review when their bytes are unknown. They must never be silently skipped.
-            AddSteamAlertClosureIdentity(identities, fullPath, current.Hash);
+            AddSteamAlertClosureIdentity(identities, fullPath, current.Hash, familyRules);
         }
         if (scope.Installed)
             CollectResurrectionCacheClosureCore(scope.CachesDirectory, identities, reads, ref bytes,
-                embeddedPayloadPaths, embeddedRules, hashOverride);
+                embeddedPayloadPaths, embeddedRules, hashOverride, familyRules);
         bool inspectRuntime = scope.Installed || family.Any(action => action.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess);
         IReadOnlyList<PowerShellScriptHostSnapshot> hosts = inspectRuntime &&
-            identities.Values.Concat(scopeSeeds.Values).Any(SteamAlertWatchdog.IsScriptHash)
+            identities.Values.Concat(scopeSeeds.Values).Any(hash => SteamAlertInstallation.IsScriptHash(hash, familyRules))
             ? (testEnvironment is not null ? testEnvironment.ScriptHosts ?? [] : PowerShellScriptHost.ReadAll()) : [];
-        RequireSteamAlertCoverage(plan, identities, hosts, completed, scopeSeeds, embeddedPayloadPaths);
+        RequireSteamAlertCoverage(plan, identities, hosts, completed, scopeSeeds, embeddedPayloadPaths, familyRules);
 
         Dictionary<string, string> handoffClaims = new(StringComparer.OrdinalIgnoreCase);
         foreach (RemediationAction action in family.Where(action => action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId ||
@@ -209,8 +217,8 @@ internal sealed partial class BrokerEngine
                 ClosureFileRead? file = ReadClosureFile(payload, 16 * 1024 * 1024, false, ref bytes);
                 if (file is null) continue;
                 repeatedBytes += file.Length;
-                AddSteamAlertClosureIdentity(identities, payload, file.Hash);
-                if (SteamAlertWatchdog.RoleForHash(file.Hash) != SteamAlertWatchdog.PayloadRole) throw WatchdogClosureFailure();
+                AddSteamAlertClosureIdentity(identities, payload, file.Hash, familyRules);
+                if (SteamAlertInstallation.RoleForHash(file.Hash, familyRules) != SteamAlertWatchdog.PayloadRole) throw WatchdogClosureFailure();
             }
             bytes += repeatedBytes; // VerifyAsync independently rereads the script and payload bytes.
             if (bytes > MaximumClosureBytes) throw WatchdogClosureFailure();
@@ -221,8 +229,8 @@ internal sealed partial class BrokerEngine
                 throw WatchdogClosureFailure();
             handoffs.Add(proof);
         }
-        RequireSteamAlertCoverage(plan, identities, hosts, completed, scopeSeeds, embeddedPayloadPaths);
-        RequireSteamAlertHandoffCoverage(plan, handoffs, cmdHosts, completed, handoffClaims.Keys.ToArray());
+        RequireSteamAlertCoverage(plan, identities, hosts, completed, scopeSeeds, embeddedPayloadPaths, familyRules);
+        RequireSteamAlertHandoffCoverage(plan, handoffs, cmdHosts, completed, handoffClaims.Keys.ToArray(), familyRules);
 
         if (!inspectRuntime && handoffs.Count == 0) return; // Quarantining offline samples does not inspect unrelated live installations.
         Dictionary<string, string> established = new(scopeSeeds, StringComparer.OrdinalIgnoreCase);
@@ -230,7 +238,7 @@ internal sealed partial class BrokerEngine
         if (testEnvironment?.SkipLiveProcessProbe != true)
         {
             foreach ((string path, string hash) in established.Where(pair =>
-                SteamAlertWatchdog.RoleForHash(pair.Value) == SteamAlertWatchdog.PayloadRole ||
+                SteamAlertInstallation.RoleForHash(pair.Value, familyRules) == SteamAlertWatchdog.PayloadRole ||
                 (embeddedPayloadPaths.Contains(pair.Key) || embeddedSeedPaths.Contains(pair.Key)) &&
                 pair.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
             {
@@ -259,7 +267,7 @@ internal sealed partial class BrokerEngine
                 finally { foreach (Process process in processes) process.Dispose(); }
             }
         }
-        RequireSteamAlertRunCoverage(plan, established, completed, testEnvironment is null ? null : testEnvironment.RunEntries ?? []);
+        RequireSteamAlertRunCoverage(plan, established, completed, testEnvironment is null ? null : testEnvironment.RunEntries ?? [], familyRules);
 
         void AddClaim(string path, string hash)
         {
@@ -277,21 +285,50 @@ internal sealed partial class BrokerEngine
 
     internal static SteamAlertClosureScope BuildSteamAlertClosureScope(IReadOnlyDictionary<string, string> seeds,
         SteamLayout layout, string resident, string updater, Func<string, IReadOnlyList<string>> enumerateScripts,
-        string? deskMate = null, string? caches = null, IReadOnlySet<string>? embeddedPaths = null)
+        string? deskMate = null, string? caches = null, IReadOnlySet<string>? embeddedPaths = null) =>
+        BuildSteamAlertClosureScope(seeds, layout, resident, updater, enumerateScripts, deskMate, caches, embeddedPaths,
+            familyRules: null, folderOverrides: null, enumerateResidentFiles: null);
+
+    /// <summary>构建包含内置与 Schema v2 声明式家族路径边界的 Broker 闭合范围。</summary>
+    internal static SteamAlertClosureScope BuildSteamAlertClosureScope(IReadOnlyDictionary<string, string> seeds,
+        SteamLayout layout, string resident, string updater, Func<string, IReadOnlyList<string>> enumerateScripts,
+        string? deskMate, string? caches, IReadOnlySet<string>? embeddedPaths,
+        RuleSet? familyRules, IReadOnlyDictionary<string, string>? folderOverrides = null,
+        Func<string, IReadOnlyList<string>>? enumerateResidentFiles = null)
     {
         bool installed = seeds.Any(pair => ContentDiscovery.IsLocalSafePath(pair.Key) &&
-            (SteamAlertWatchdog.RoleForHash(pair.Value) is { } role &&
-             SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater, deskMate, caches) ||
+            (SteamAlertInstallation.RoleForHash(pair.Value, familyRules) is { } role &&
+             SteamAlertInstallation.IsInstalled(role, pair.Key, layout, resident, updater, deskMate, caches, familyRules, folderOverrides) ||
              IsEmbeddedPath(pair.Key, embeddedPaths) &&
-             SteamAlertInstallation.IsInstalled(SteamAlertEmbeddedEvidence.RuleId, pair.Key, layout, resident, updater, deskMate, caches)));
+             SteamAlertInstallation.IsInstalled(SteamAlertEmbeddedEvidence.RuleId, pair.Key, layout, resident, updater, deskMate, caches, familyRules, folderOverrides)));
         HashSet<string> candidates = seeds.Keys.Select(Path.GetFullPath).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (installed)
         {
             foreach (string role in new[] { SteamAlertInstallation.ResidentRule, SteamAlertWatchdog.WatchdogRole,
                 SteamAlertWatchdog.UpdaterRole, SteamAlertWatchdog.LauncherRole })
                 candidates.UnionWith(SteamAlertInstallation.ProbePaths(role, layout, resident, updater, deskMate));
+
+            if (familyRules?.Families is { Count: > 0 })
+            {
+                Func<string, IReadOnlyList<string>> residentEnumerator = enumerateResidentFiles ??
+                    (directory => EnumerateClosureFiles(directory, "*", MaximumClosureFiles));
+                foreach (string declResident in SteamAlertInstallation.DeclarativeClosureDirectories(
+                    familyRules, updater: false, resident, updater, folderOverrides))
+                {
+                    foreach (string entry in residentEnumerator(declResident))
+                    {
+                        if (SteamAlertInstallation.IsInstalledResidentPayloadPath(entry, resident, deskMate, updater, familyRules, folderOverrides))
+                            candidates.Add(Path.GetFullPath(entry));
+                    }
+                }
+            }
+
             int count = 0;
-            foreach (string directory in SteamAlertInstallation.UpdaterDirectories(resident, updater, deskMate))
+            HashSet<string> updaterDirs = SteamAlertInstallation.UpdaterDirectories(resident, updater, deskMate)
+                .ToHashSet(StringComparer.OrdinalIgnoreCase);
+            updaterDirs.UnionWith(SteamAlertInstallation.DeclarativeClosureDirectories(
+                familyRules, updater: true, resident, updater, folderOverrides));
+            foreach (string directory in updaterDirs)
             {
                 IReadOnlyList<string> scripts = enumerateScripts(directory);
                 count += scripts.Count;
@@ -305,31 +342,33 @@ internal sealed partial class BrokerEngine
             }
         }
         if (candidates.Count > MaximumClosureFiles) throw WatchdogClosureFailure();
-        return new(installed, resident, updater, candidates.ToArray(), deskMate, caches);
+        return new(installed, resident, updater, candidates.ToArray(), deskMate, caches, familyRules, folderOverrides);
     }
 
-    internal static void AddSteamAlertClosureIdentity(IDictionary<string, string> identities, string path, string? hash)
+    internal static void AddSteamAlertClosureIdentity(IDictionary<string, string> identities, string path, string? hash,
+        RuleSet? familyRules = null)
     {
         if (hash is null) return; // Only a positively established missing file reaches this branch.
-        if (!SteamAlertWatchdog.IsFamilyHash(hash) || !FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure();
+        if (!SteamAlertInstallation.IsFamilyHash(hash, familyRules) || !FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure();
         path = Path.GetFullPath(path);
         if (identities.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
         identities[path] = hash;
     }
 
     internal static void CollectResurrectionCacheClosure(string? cachesDirectory, IDictionary<string, string> identities, ref long bytes) =>
-        CollectResurrectionCacheClosureCore(cachesDirectory, identities, null, ref bytes, null, null, null);
+        CollectResurrectionCacheClosureCore(cachesDirectory, identities, null, ref bytes, null, null, null, null);
 
-    internal static bool TryAddResurrectionCacheIdentity(IDictionary<string, string> identities, string path, string? hash)
+    internal static bool TryAddResurrectionCacheIdentity(IDictionary<string, string> identities, string path, string? hash,
+        RuleSet? familyRules = null)
     {
-        if (SteamAlertWatchdog.RoleForHash(hash) != SteamAlertWatchdog.PayloadRole) return false;
-        AddSteamAlertClosureIdentity(identities, path, hash);
+        if (SteamAlertInstallation.RoleForHash(hash, familyRules) != SteamAlertWatchdog.PayloadRole) return false;
+        AddSteamAlertClosureIdentity(identities, path, hash, familyRules);
         return true;
     }
 
     private static void CollectResurrectionCacheClosureCore(string? cachesDirectory, IDictionary<string, string> identities,
         IDictionary<string, ClosureFileRead>? reads, ref long bytes, ISet<string>? embeddedPayloadPaths,
-        RuleSet? embeddedRules, Func<string, string?>? hashOverride)
+        RuleSet? embeddedRules, Func<string, string?>? hashOverride, RuleSet? familyRules)
     {
         if (string.IsNullOrWhiteSpace(cachesDirectory)) return;
         foreach (string path in EnumerateClosureFiles(cachesDirectory, "cs_*", MaximumClosureHandoffs))
@@ -341,7 +380,7 @@ internal sealed partial class BrokerEngine
             if (current is null) continue;
             if (reads is not null) reads[fullPath] = current with { Content = null };
             // Windows\Caches 属于系统共享目录：仅已知恶意驻留载荷或经内嵌证明确认的载荷纳入闭合检查，未知或正常 cs_* 文件必须静默跳过。
-            if (TryAddResurrectionCacheIdentity(identities, fullPath, current.Hash)) continue;
+            if (TryAddResurrectionCacheIdentity(identities, fullPath, current.Hash, familyRules)) continue;
             if (current.Content is not null && TryVerifyEmbeddedPayload(current.Content, embeddedRules))
             {
                 if (identities.TryGetValue(fullPath, out string? previous) && !previous.Equals(current.Hash, StringComparison.OrdinalIgnoreCase))
@@ -355,9 +394,9 @@ internal sealed partial class BrokerEngine
     internal static bool IsSteamAlertHandoffInScope(SteamAlertUpdateHandoffDescriptor descriptor, IReadOnlyDictionary<string, string> identities,
         SteamAlertClosureScope scope, SteamLayout layout, IReadOnlySet<string>? embeddedPaths = null) =>
         new[] { descriptor.TargetExe, descriptor.StagedExe, descriptor.BackupExe }.Any(path =>
-            identities.Any(pair => (SteamAlertWatchdog.RoleForHash(pair.Value) == SteamAlertWatchdog.PayloadRole ||
+            identities.Any(pair => (SteamAlertInstallation.RoleForHash(pair.Value, scope.FamilyRules) == SteamAlertWatchdog.PayloadRole ||
                 IsEmbeddedPath(pair.Key, embeddedPaths)) && PathsEquivalent(pair.Key, path)) ||
-            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory, scope.DeskMateDirectory, scope.CachesDirectory));
+            scope.Installed && SteamAlertInstallation.IsInstalled(SteamAlertInstallation.ResidentRule, path, layout, scope.ResidentDirectory, scope.UpdaterDirectory, scope.DeskMateDirectory, scope.CachesDirectory, scope.FamilyRules, scope.FolderOverrides));
 
     private static IReadOnlyList<string> EnumerateClosureFiles(string directory, string pattern, int maximum)
     {
@@ -440,7 +479,7 @@ internal sealed partial class BrokerEngine
     }
 
     private static bool IsResidentPayloadCandidate(string fullPath, SteamAlertClosureScope scope) =>
-        SteamAlertInstallation.IsInstalledResidentPayloadPath(fullPath, scope.ResidentDirectory, scope.DeskMateDirectory, scope.UpdaterDirectory);
+        SteamAlertInstallation.IsInstalledResidentPayloadPath(fullPath, scope.ResidentDirectory, scope.DeskMateDirectory, scope.UpdaterDirectory, scope.FamilyRules, scope.FolderOverrides);
 
     private static bool IsEmbeddedPath(string path, IReadOnlySet<string>? embeddedPaths)
     {
@@ -477,7 +516,8 @@ internal sealed partial class BrokerEngine
     internal static void RequireSteamAlertCoverage(RemediationPlan plan, IReadOnlyDictionary<string, string> identities,
         IReadOnlyList<PowerShellScriptHostSnapshot> hosts, IReadOnlySet<Guid>? completed = null,
         IReadOnlyDictionary<string, string>? historicalBindings = null,
-        IReadOnlySet<string>? embeddedPayloadPaths = null)
+        IReadOnlySet<string>? embeddedPayloadPaths = null,
+        RuleSet? familyRules = null)
     {
         if (identities.Count > 64 || hosts.Count > 256) throw WatchdogClosureFailure();
         if (embeddedPayloadPaths is not null &&
@@ -489,7 +529,7 @@ internal sealed partial class BrokerEngine
         foreach ((string path, string hash) in identities) bindings[path] = hash;
         foreach ((string path, string hash) in identities)
         {
-            bool isFamily = SteamAlertWatchdog.IsFamilyHash(hash);
+            bool isFamily = SteamAlertInstallation.IsFamilyHash(hash, familyRules);
             bool isEmbedded = IsEmbeddedPath(path, embeddedPayloadPaths);
             if (!isFamily && !isEmbedded) continue;
             if (!plan.Actions.Any(action => action.Type == RemediationActionType.QuarantineFile && completed?.Contains(action.ActionId) != true &&
@@ -510,12 +550,12 @@ internal sealed partial class BrokerEngine
             }
             if (!PowerShellScriptHost.TryParse(host.CommandLine, out var invocation))
             {
-                if (bindings.Any(pair => SteamAlertWatchdog.IsScriptHash(pair.Value) &&
+                if (bindings.Any(pair => SteamAlertInstallation.IsScriptHash(pair.Value, familyRules) &&
                     MentionsClosurePath(host.CommandLine!, pair.Key))) throw WatchdogClosureFailure();
                 continue;
             }
             string? hash = bindings.FirstOrDefault(pair => PathsEquivalent(pair.Key, invocation.ScriptPath)).Value;
-            if (!SteamAlertWatchdog.IsScriptHash(hash)) continue;
+            if (!SteamAlertInstallation.IsScriptHash(hash, familyRules)) continue;
             if (!PowerShellScriptHost.IsTrustedImagePath(host.ImagePath)) throw WatchdogClosureFailure();
             if (!plan.Actions.Any(action => action.Type == RemediationActionType.StopHostProcess && completed?.Contains(action.ActionId) != true &&
                 action.ConfigurationKind == SteamAlertWatchdog.ScriptHostKind && action.ProcessId == host.ProcessId &&
@@ -527,7 +567,8 @@ internal sealed partial class BrokerEngine
     }
 
     internal static void RequireSteamAlertHandoffCoverage(RemediationPlan plan, IReadOnlyList<SteamAlertUpdateHandoffProof> proofs,
-        IReadOnlyList<PowerShellScriptHostSnapshot> hosts, IReadOnlySet<Guid>? completed = null, IReadOnlyList<string>? knownScriptPaths = null)
+        IReadOnlyList<PowerShellScriptHostSnapshot> hosts, IReadOnlySet<Guid>? completed = null, IReadOnlyList<string>? knownScriptPaths = null,
+        RuleSet? familyRules = null)
     {
         if (proofs.Count > MaximumClosureHandoffs || hosts.Count > 256) throw WatchdogClosureFailure();
         HashSet<string> paths = proofs.Select(proof => proof.Descriptor.ScriptPath).Concat(knownScriptPaths ?? [])
@@ -539,7 +580,7 @@ internal sealed partial class BrokerEngine
                     action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId && PathsEquivalent(action.Target, proof.Descriptor.ScriptPath) &&
                     string.Equals(action.ExpectedSha256, proof.ScriptSha256, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure();
             foreach (SteamAlertUpdatePayloadProof payload in proof.Payloads)
-                if (SteamAlertWatchdog.RoleForHash(payload.Sha256) != SteamAlertWatchdog.PayloadRole ||
+                if (SteamAlertInstallation.RoleForHash(payload.Sha256, familyRules) != SteamAlertWatchdog.PayloadRole ||
                     !new[] { proof.Descriptor.TargetExe, proof.Descriptor.StagedExe, proof.Descriptor.BackupExe }.Any(path => PathsEquivalent(path, payload.Path)) ||
                     !plan.Actions.Any(action => action.Type == RemediationActionType.QuarantineFile && completed?.Contains(action.ActionId) != true &&
                         PathsEquivalent(action.Target, payload.Path) && string.Equals(action.ExpectedSha256, payload.Sha256, StringComparison.OrdinalIgnoreCase)))
@@ -576,12 +617,13 @@ internal sealed partial class BrokerEngine
     }
 
     private static void RequireSteamAlertRunCoverage(RemediationPlan plan, IReadOnlyDictionary<string, string> identities,
-        IReadOnlySet<Guid>? completed = null, IReadOnlyList<SteamAlertClosureRunEntry>? testEntries = null)
+        IReadOnlySet<Guid>? completed = null, IReadOnlyList<SteamAlertClosureRunEntry>? testEntries = null,
+        RuleSet? familyRules = null)
     {
         if (testEntries is not null)
         {
             foreach (SteamAlertClosureRunEntry entry in testEntries)
-                RequireSteamAlertRunEntry(plan, identities, entry, completed);
+                RequireSteamAlertRunEntry(plan, identities, entry, completed, familyRules);
             return;
         }
         foreach ((RegistryHive hive, RegistryView view) in new[]
@@ -601,18 +643,18 @@ internal sealed partial class BrokerEngine
                     if (key.GetValueKind(name) is not (RegistryValueKind.String or RegistryValueKind.ExpandString) ||
                         key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string command) continue;
                     RequireSteamAlertRunEntry(plan, identities, new(hive == RegistryHive.CurrentUser ? "HKCU" : "HKLM",
-                        view.ToString(), keyName, name, command), completed);
+                        view.ToString(), keyName, name, command), completed, familyRules);
                 }
             }
     }
 
     internal static void RequireSteamAlertRunEntry(RemediationPlan plan, IReadOnlyDictionary<string, string> identities,
-        SteamAlertClosureRunEntry entry, IReadOnlySet<Guid>? completed = null)
+        SteamAlertClosureRunEntry entry, IReadOnlySet<Guid>? completed = null, RuleSet? familyRules = null)
     {
         string expanded = Environment.ExpandEnvironmentVariables(entry.Command);
         foreach ((string path, string hash) in identities)
         {
-            bool direct = SteamAlertWatchdog.IsScriptHash(hash)
+            bool direct = SteamAlertInstallation.IsScriptHash(hash, familyRules)
                 ? PowerShellScriptHost.TryParse(expanded, out var invocation) && PathsEquivalent(invocation.ScriptPath, path)
                 : BoundContentEvidence.IsDirectInvocation(expanded, path);
             if (!direct)
@@ -634,7 +676,8 @@ internal sealed partial class BrokerEngine
 }
 
 internal sealed record SteamAlertClosureScope(bool Installed, string ResidentDirectory, string UpdaterDirectory,
-    IReadOnlyList<string> CandidateFiles, string? DeskMateDirectory = null, string? CachesDirectory = null);
+    IReadOnlyList<string> CandidateFiles, string? DeskMateDirectory = null, string? CachesDirectory = null,
+    RuleSet? FamilyRules = null, IReadOnlyDictionary<string, string>? FolderOverrides = null);
 internal sealed record SteamAlertClosureRunEntry(string Hive, string View, string Key, string Name, string Command);
 
 /// <summary>仅供内部闭合回归测试使用的环境覆盖；生产执行路径始终传入 null，不得放宽规则或目录边界。</summary>
@@ -645,6 +688,8 @@ internal sealed class SteamAlertClosureTestEnvironment
     public string? DeskMateDirectory { get; init; }
     public string? CachesDirectory { get; init; }
     public RuleSet? EmbeddedEvidenceRules { get; init; }
+    public RuleSet? FamilyRules { get; init; }
+    public IReadOnlyDictionary<string, string>? DeclarativeFolderOverrides { get; init; }
     public IReadOnlyList<SteamAlertClosureRunEntry>? RunEntries { get; init; }
     public IReadOnlyList<PowerShellScriptHostSnapshot>? ScriptHosts { get; init; }
     public IReadOnlyList<PowerShellScriptHostSnapshot>? CmdHosts { get; init; }

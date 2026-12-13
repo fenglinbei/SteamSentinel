@@ -26,6 +26,9 @@ internal sealed partial class BrokerEngine
     private readonly SteamProcessController _steamProcessController;
     private readonly Func<string, SafeFileHandle?, SignatureResult>? _verifySteamPackageExecutable;
     private readonly string? _testQuarantineRoot;
+    private readonly string? _testMachineRulesDirectory;
+    private readonly IRuleWatermarkStore? _testRuleWatermarkStore;
+    private readonly RSA? _testRulePublicKey;
     private readonly IIncidentTrustStore _incidentTrustStore;
     private readonly IIncidentStateSecurity _incidentStateSecurity;
     private RemediationRunResult _result = null!;
@@ -53,14 +56,17 @@ internal sealed partial class BrokerEngine
         this(incidentTrustStore, incidentStateSecurity, steamProcessController, null, null, null)
     { }
 
-    // 仅向内部测试暴露 Steam 进程控制器、布局、PE 签名校验器与隔离根目录覆盖，生产路径默认发现真实环境与受保护系统隔离根目录。
+    // 仅向内部测试暴露 Steam 进程控制器、布局、PE 签名校验器、隔离根目录与规则提升注入边界，生产路径默认发现真实环境与受保护系统状态。
     internal BrokerEngine(
         IIncidentTrustStore incidentTrustStore,
         IIncidentStateSecurity incidentStateSecurity,
         SteamProcessController steamProcessController,
         SteamLayout? steamLayoutOverride,
         Func<string, SafeFileHandle?, SignatureResult>? verifySteamPackageExecutable = null,
-        string? testQuarantineRoot = null)
+        string? testQuarantineRoot = null,
+        string? testMachineRulesDirectory = null,
+        IRuleWatermarkStore? testRuleWatermarkStore = null,
+        RSA? testRulePublicKey = null)
     {
         _incidentTrustStore = incidentTrustStore ?? throw new ArgumentNullException(nameof(incidentTrustStore));
         _incidentStateSecurity = incidentStateSecurity ?? throw new ArgumentNullException(nameof(incidentStateSecurity));
@@ -69,6 +75,9 @@ internal sealed partial class BrokerEngine
         _steamLayout = steamLayoutOverride ?? SteamLocator.Discover();
         _verifySteamPackageExecutable = verifySteamPackageExecutable;
         _testQuarantineRoot = string.IsNullOrWhiteSpace(testQuarantineRoot) ? null : Path.GetFullPath(testQuarantineRoot);
+        _testMachineRulesDirectory = string.IsNullOrWhiteSpace(testMachineRulesDirectory) ? null : Path.GetFullPath(testMachineRulesDirectory);
+        _testRuleWatermarkStore = testRuleWatermarkStore;
+        _testRulePublicKey = testRulePublicKey;
     }
 
     public async Task<RemediationRunResult> ExecuteAsync(RemediationPlan plan, CancellationToken cancellationToken = default)
@@ -105,8 +114,14 @@ internal sealed partial class BrokerEngine
             ProcessResult output = await RunEncodedPowerShellAsync(script, null, token);
             return output.ExitCode == 0 && output.Output.Length <= 16_384 ? output.Output.Trim() : null;
         }, _result.IncidentId);
-        _verification = new(_steamLayoutOverride is null ? innerProbe : new BrokerScopedStateProbe(innerProbe, _steamLayoutOverride));
-        _persistOwnManifest = plan.Actions[0].Type is not (RemediationActionType.RollbackIncident or RemediationActionType.DeleteIncident);
+        _verification = new(
+            _steamLayoutOverride is null && _testMachineRulesDirectory is null && _testRulePublicKey is null
+                ? innerProbe
+                : new BrokerScopedStateProbe(innerProbe, _steamLayoutOverride, _testMachineRulesDirectory, _testRulePublicKey));
+        _persistOwnManifest = plan.Actions[0].Type is not (
+            RemediationActionType.RollbackIncident or
+            RemediationActionType.DeleteIncident or
+            RemediationActionType.PromoteRulePackage);
         if (_persistOwnManifest)
         {
             _incidentRoot = Path.Combine(_testQuarantineRoot ?? AppPaths.QuarantineRoot, _result.IncidentId.ToString("D"));
@@ -194,7 +209,9 @@ internal sealed partial class BrokerEngine
             plan.Actions.Select(action => action.ActionId).Distinct().Count() != plan.Actions.Count)
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidatePlan.08"), sourceText => new InvalidDataException(sourceText));
         bool hasIncidentLifecycleAction = plan.Actions.Any(action =>
-            action.Type is RemediationActionType.RollbackIncident or RemediationActionType.DeleteIncident);
+            action.Type is RemediationActionType.RollbackIncident or
+                RemediationActionType.DeleteIncident or
+                RemediationActionType.PromoteRulePackage);
         if (hasIncidentLifecycleAction && plan.Actions.Count != 1)
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidatePlan.09"), sourceText => new InvalidDataException(sourceText));
         ValidateUserRiskRequestShape(plan);
@@ -286,6 +303,13 @@ internal sealed partial class BrokerEngine
             case RemediationActionType.DeleteIncident:
                 if (!Guid.TryParse(action.IncidentId ?? action.Target, out _)) throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidateAction.10"), sourceText => new InvalidDataException(sourceText));
                 break;
+            case RemediationActionType.PromoteRulePackage:
+                if (action.UserSelectedRisk || action.IsKnownMalware ||
+                    !FileScopeSafety.IsLocalFilePath(action.Target) ||
+                    Validation.ContainsReparsePoint(action.Target) ||
+                    !Validation.IsHexSha256(action.ExpectedSha256))
+                    throw MessageExceptions.Create(MessageText.Create("V050.Rules.InvalidPromoteAction"), sourceText => new InvalidDataException(sourceText));
+                break;
             default:
                 throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidateAction.11", (action.Type)), sourceText => new NotSupportedException(sourceText));
         }
@@ -314,8 +338,28 @@ internal sealed partial class BrokerEngine
             await ExecuteConfigurationActionAsync(action, cancellationToken),
         RemediationActionType.RollbackIncident => await RollbackIncidentAsync(action, cancellationToken),
         RemediationActionType.DeleteIncident => await DeleteIncidentAsync(action, cancellationToken),
+        RemediationActionType.PromoteRulePackage => await PromoteRulePackageAsync(action, cancellationToken),
         _ => throw new NotSupportedException()
     };
+
+    /// <summary>锁定待提升规则包句柄，重新校验哈希与签名并原子写入 ProgramData\SteamSentinel\Rules 并单调推进 HKLM 水位线。</summary>
+    private async Task<MessageText> PromoteRulePackageAsync(RemediationAction action, CancellationToken cancellationToken)
+    {
+        await using SecureFileLease lease = SecureFileLease.Open(action.Target);
+        byte[] packageBytes = await lease.ReadBytesAsync(RulePackageManager.MaximumPackageBytes, cancellationToken);
+        string actualHash = Convert.ToHexString(SHA256.HashData(packageBytes));
+        if (!actualHash.Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
+            throw MessageExceptions.Create(MessageText.Create("V050.Rules.InvalidPromoteAction"), sourceText => new InvalidDataException(sourceText));
+
+        ActiveRuleSnapshot snapshot = RulePackageManager.PromoteToMachineStore(
+            packageBytes,
+            action.ExpectedSha256!,
+            machineDirectory: _testMachineRulesDirectory,
+            watermarkStore: _testRuleWatermarkStore,
+            publicKey: _testRulePublicKey,
+            applyProtectedAcl: _testMachineRulesDirectory is null);
+        return MessageText.Create("V050.Rules.BrokerPromoted", snapshot.Metadata.Version);
+    }
 
     private async Task<MessageText> StopProcessAsync(RemediationAction action, CancellationToken cancellationToken)
     {
@@ -1130,11 +1174,23 @@ sourceText));
         if (_testQuarantineRoot is null) MachineStateSecurity.ProtectPayloadFile(path);
     }
 
-    private sealed class BrokerScopedStateProbe(IRemediationStateProbe inner, SteamLayout steamLayout) : IRemediationStateProbe
+    private sealed class BrokerScopedStateProbe(
+        IRemediationStateProbe inner,
+        SteamLayout? steamLayout,
+        string? machineRulesDirectory,
+        RSA? rulePublicKey) : IRemediationStateProbe
     {
         public async Task<RemediationVerificationObservation> ObserveAsync(RemediationAction action, CancellationToken cancellationToken)
         {
-            if (action.Type != RemediationActionType.RepairSteamConfiguration)
+            if (action.Type == RemediationActionType.PromoteRulePackage &&
+                (machineRulesDirectory is not null || rulePublicKey is not null))
+            {
+                return WindowsRemediationStateProbe.VerifyPromotedRulePackageState(
+                    machineRulesDirectory ?? RulePackageManager.MachineDirectory,
+                    action.ExpectedSha256,
+                    rulePublicKey);
+            }
+            if (action.Type != RemediationActionType.RepairSteamConfiguration || steamLayout is null)
                 return await inner.ObserveAsync(action, cancellationToken).ConfigureAwait(false);
             bool repaired = await SteamConfigurationRepairTarget.IsRepairedAsync(action, steamLayout, cancellationToken).ConfigureAwait(false);
             return new RemediationVerificationObservation

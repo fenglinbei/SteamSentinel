@@ -659,8 +659,98 @@ public static class SteamSentinelMachineStateBootstrap
     }
     public static MachineStateResult Run(string mode)
     {
-        return Execute(mode, new Config { Parent = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
-            Install = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SteamSentinel"), Key = RegistryPath, Trust = Trusted, Manifests = LegacyManifests });
+        Config c = new Config
+        {
+            Parent = Environment.GetFolderPath(Environment.SpecialFolder.CommonApplicationData),
+            Install = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "SteamSentinel"),
+            Key = RegistryPath,
+            Trust = Trusted,
+            Manifests = LegacyManifests
+        };
+        MachineStateResult result = Execute(mode, c);
+        EnsureRulesDirectory(mode, c, result);
+        return result;
+    }
+
+    // 初始化并核验 {commonappdata}\SteamSentinel\Rules 受保护目录；保持 Execute 既有四目录日志契约兼容现有测试。
+    static void EnsureRulesDirectory(string mode, Config c, MachineStateResult result)
+    {
+        List<Pin> held = new List<Pin>();
+        try
+        {
+            c.Parent = NormalizeLocal(c.Parent, "<parent>");
+            c.LocalGroup = Group();
+            string path = Path.Combine(c.Root, "Rules");
+            FileAttributes attr;
+            bool exists = true;
+            try { attr = File.GetAttributes(path); }
+            catch (FileNotFoundException) { attr = 0; exists = false; }
+            catch (DirectoryNotFoundException) { attr = 0; exists = false; }
+
+            if (!exists)
+            {
+                result.Before.Add(Missing("Rules"));
+                if (mode == "Verify") throw Error("StateDirectoryMissing", "Rules");
+                if (mode == "Prepare")
+                {
+                    Pin made = CreateDirectory("Rules", c, held);
+                    result.CreatedDirectories.Add("Rules");
+                    result.Operations.Add("Created:Rules");
+                    result.After.Add(made.Read());
+                }
+                else if (mode == "Inspect" && result.ReasonCode == "StateReady")
+                {
+                    result.ReasonCode = "StateDirectoriesWillBeCreated";
+                }
+                return;
+            }
+
+            if ((attr & FileAttributes.Directory) == 0 ||
+                ((attr & FileAttributes.ReparsePoint) != 0 && IsRedirectingPath(path)))
+                throw Error("UnsafeStatePath", "Rules");
+
+            Pin pin = new Pin(path, "Rules", true, mode == "Prepare", c, false);
+            held.Add(pin);
+            result.Before.Add(pin.Initial);
+            if (!TrustedAcl(pin.Initial, c))
+            {
+                if (mode == "Prepare" && EmptyWeakAclAllowed(pin.Initial, c) && pin.Entries(0).Count == 0)
+                {
+                    pin.SetDacl();
+                    MachineStateNode after = pin.Read();
+                    if (!IdentityEqual(pin.Initial, after) || !TrustedAcl(after, c) || !IsTarget(after))
+                        throw Error("StatePermissionsChangeFailed", "Rules");
+                    result.ChangedDirectories.Add("Rules");
+                    result.Operations.Add("Restricted:Rules");
+                    result.After.Add(after);
+                    return;
+                }
+                if (mode == "Inspect" && EmptyWeakAclAllowed(pin.Initial, c) && pin.Entries(0).Count == 0)
+                {
+                    result.MigrationRequired = true;
+                    if (result.ReasonCode == "StateReady") result.ReasonCode = "LegacyStateMigrationRequired";
+                    result.After.Add(pin.Initial);
+                    return;
+                }
+                throw Error(mode == "Verify" ? "UnsafeStatePermissions" : "LegacyStateUnsupportedAcl", "Rules");
+            }
+
+            result.After.Add(pin.Initial);
+        }
+        catch (Exception ex)
+        {
+            MachineStateException error = ex as MachineStateException ?? Error("StateOperationFailed", "Rules");
+            result.Succeeded = false;
+            result.ReasonCode = error.Code;
+            result.RelativePath = error.RelativePath;
+            result.Win32Error = error.Win32Error;
+            error.Result = result;
+            throw error;
+        }
+        finally
+        {
+            for (int i = held.Count - 1; i >= 0; i--) held[i].Dispose();
+        }
     }
 #if STEAMSENTINEL_INSTALLER_TESTS
     public static MachineStateResult RunForTests(string mode, string stateParent, string installRoot, string registrySubKey,

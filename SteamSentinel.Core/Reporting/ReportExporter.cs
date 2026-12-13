@@ -280,6 +280,7 @@ public static class ReportExporter
         RemediationActionType.RestoreSecurityControls => MessageText.Create("Report.ActionLabel.RestoreSecurityControls.01"),
         RemediationActionType.RollbackIncident => MessageText.Create("Report.ActionLabel.RollbackIncident.01"),
         RemediationActionType.DeleteIncident => MessageText.Create("Report.ActionLabel.DeleteIncident.01"),
+        RemediationActionType.PromoteRulePackage => MessageText.Create("V050.Rules.ActionLabel.PromoteRulePackage"),
         _ => MessageText.Create("Report.ActionLabel.01")
     };
 

@@ -287,6 +287,7 @@ internal static partial class Program
         }),
         new("SteamDiscovery", false, false, 5, (_, _) => { TestSteamDiscovery(); return Task.CompletedTask; }),
         new("P2ADetectionPerformance", false, false, 10, (r, _) => TestP2ADetectionPerformanceAsync(r)),
+        new("V050Phase1Rules", false, false, 15, (r, _) => TestV050Phase1RulesAsync(r)),
         new("SelfTestHarness", false, false, 5, (_, _) =>
         {
             TestSelfTestHarnessContracts();

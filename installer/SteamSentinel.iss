@@ -8,7 +8,7 @@
   #error SetupHelperPath must be supplied by the release build.
 #endif
 #ifndef AppVersion
-#define AppVersion "0.4.7"
+#define AppVersion "0.5.0"
 #endif
 #ifndef ArtifactBaseName
 #define ArtifactBaseName "SteamSentinel-" + AppVersion
@@ -142,6 +142,7 @@ Name: "{commonappdata}\SteamSentinel"; Flags: uninsneveruninstall
 Name: "{commonappdata}\SteamSentinel\Quarantine"; Flags: uninsneveruninstall
 Name: "{commonappdata}\SteamSentinel\Results"; Flags: uninsneveruninstall
 Name: "{commonappdata}\SteamSentinel\BrokerTemp"; Flags: uninsneveruninstall
+Name: "{commonappdata}\SteamSentinel\Rules"; Flags: uninsneveruninstall
 
 [Icons]
 Name: "{autoprograms}\SteamSentinel"; Filename: "{app}\SteamSentinel.exe"; WorkingDir: "{app}"

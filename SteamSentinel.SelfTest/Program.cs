@@ -894,6 +894,12 @@ internal static partial class Program
                 catch (Exception ex) { Failures.Add(ex.ToString()); Console.Error.WriteLine(ex); }
                 await JsonFile.WriteAtomicAsync(Path.Combine(args[1], "p2a-results.json"), new { passed = _passed, failed = Failures.Count, skipped = _skipped, failures = Failures });
                 return Failures.Count == 0 ? 0 : 1;
+            case "--v050-rules-tests" when args.Length == 2:
+                Directory.CreateDirectory(Path.GetFullPath(args[1]));
+                try { await TestV050Phase1RulesAsync(Path.GetFullPath(args[1])); }
+                catch (Exception ex) { Failures.Add(ex.ToString()); Console.Error.WriteLine(ex); }
+                await JsonFile.WriteAtomicAsync(Path.Combine(args[1], "v050-rules-results.json"), new { passed = _passed, failed = Failures.Count, skipped = _skipped, failures = Failures });
+                return Failures.Count == 0 ? 0 : 1;
             case "--false-positive-tests" when args.Length == 2:
                 Directory.CreateDirectory(Path.GetFullPath(args[1]));
                 try

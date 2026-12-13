@@ -1,6 +1,7 @@
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Remediation;
+using SteamSentinel.Core.Rules;
 using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Utilities;
 
@@ -33,6 +34,21 @@ public static class SteamAlertInstallation
     internal static readonly string[] FamilyRoles = [LoaderRule, ResidentRule,
         SteamAlertWatchdog.WatchdogRole, SteamAlertWatchdog.UpdaterRole, SteamAlertWatchdog.LauncherRole];
 
+    /// <summary>将声明式或内置家族角色名称规范化为内置常量角色标识；未知角色返回 null。</summary>
+    public static string? NormalizeRole(string? role)
+    {
+        if (string.IsNullOrWhiteSpace(role)) return null;
+        return role.Trim().ToUpperInvariant() switch
+        {
+            "LOADER" or "MODLOADER" or "MOD-LOADER" or LoaderRule => LoaderRule,
+            "RESIDENT" or "PAYLOAD" or ResidentRule => ResidentRule,
+            "WATCHDOG" or SteamAlertWatchdog.WatchdogRole => SteamAlertWatchdog.WatchdogRole,
+            "UPDATER" or SteamAlertWatchdog.UpdaterRole => SteamAlertWatchdog.UpdaterRole,
+            "LAUNCHER" or SteamAlertWatchdog.LauncherRole => SteamAlertWatchdog.LauncherRole,
+            _ => null
+        };
+    }
+
     internal static string? FamilyRole(string ruleId) => ruleId switch
     {
         LoaderRule or RimWorldLoaderRule => LoaderRule,
@@ -42,6 +58,244 @@ public static class SteamAlertInstallation
         SteamAlertWatchdog.LauncherRole or "STEAMALERT-LAUNCHER-NOBOM" => SteamAlertWatchdog.LauncherRole,
         _ => null
     };
+
+    /// <summary>结合内置角色表与 Schema v2 声明式家族 RoleMappings 查找规则对应的家族角色。</summary>
+    internal static string? FamilyRole(string? ruleId, RuleSet? rules)
+    {
+        if (string.IsNullOrWhiteSpace(ruleId)) return null;
+        if (FamilyRole(ruleId) is { } builtIn) return builtIn;
+        if (rules?.Families is null || rules.Families.Count == 0) return null;
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family?.RoleMappings is null) continue;
+            foreach ((string mappedRuleId, string mappedRole) in family.RoleMappings)
+            {
+                if (mappedRuleId.Equals(ruleId, StringComparison.OrdinalIgnoreCase))
+                    return NormalizeRole(mappedRole);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>根据内置家族哈希与规则集声明式角色映射判定文件哈希所属家族角色。</summary>
+    public static string? RoleForHash(string? hash, RuleSet? rules)
+    {
+        if (SteamAlertWatchdog.RoleForHash(hash) is { } builtIn) return builtIn;
+        if (rules is null || string.IsNullOrWhiteSpace(hash) || !Validation.IsHexSha256(hash)) return null;
+        foreach (HashRule rule in rules.KnownHashes)
+        {
+            if (rule.Malware && rule.Sha256.Equals(hash, StringComparison.OrdinalIgnoreCase))
+                return FamilyRole(rule.Id, rules);
+        }
+        return null;
+    }
+
+    public static bool IsScriptHash(string? hash, RuleSet? rules) =>
+        RoleForHash(hash, rules) is SteamAlertWatchdog.WatchdogRole or SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole;
+
+    public static bool IsFamilyHash(string? hash, RuleSet? rules) =>
+        RoleForHash(hash, rules) is not null;
+
+    private static bool TryResolveSafeTemplatePath(string? template, IReadOnlyDictionary<string, string>? folderOverrides,
+        bool rejectReparsePoints, out string expandedPath)
+    {
+        expandedPath = string.Empty;
+        if (!RuleLoader.IsValidSafeDirectoryTemplate(template)) return false;
+
+        string rootToken;
+        Environment.SpecialFolder specialFolder;
+        if (template!.StartsWith(@"%LOCALAPPDATA%\", StringComparison.OrdinalIgnoreCase))
+        {
+            rootToken = "%LOCALAPPDATA%";
+            specialFolder = Environment.SpecialFolder.LocalApplicationData;
+        }
+        else if (template.StartsWith(@"%APPDATA%\", StringComparison.OrdinalIgnoreCase))
+        {
+            rootToken = "%APPDATA%";
+            specialFolder = Environment.SpecialFolder.ApplicationData;
+        }
+        else if (template.StartsWith(@"%PROGRAMDATA%\", StringComparison.OrdinalIgnoreCase))
+        {
+            rootToken = "%PROGRAMDATA%";
+            specialFolder = Environment.SpecialFolder.CommonApplicationData;
+        }
+        else
+        {
+            return false;
+        }
+
+        string? baseRoot = ResolveTemplateRoot(rootToken, specialFolder, folderOverrides);
+        if (string.IsNullOrWhiteSpace(baseRoot) || !Path.IsPathFullyQualified(baseRoot))
+            return false;
+
+        string relative = template[(rootToken.Length + 1)..];
+        try
+        {
+            string full = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Path.Combine(baseRoot, relative)));
+            if (rejectReparsePoints && (!ContentDiscovery.IsLocalSafePath(full) || Validation.ContainsReparsePoint(full)))
+                return false;
+            expandedPath = full;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>将已校验的声明式目录模板展开为绝对安全路径；遇非法模板、非本地驱动器或重解析点时严格拒绝。</summary>
+    internal static bool TryExpandSafeDirectoryTemplate(string? template,
+        IReadOnlyDictionary<string, string>? folderOverrides, out string expandedPath) =>
+        TryResolveSafeTemplatePath(template, folderOverrides, rejectReparsePoints: true, out expandedPath);
+
+    /// <summary>供 Broker 闭合检查解析声明式目录候选，保留潜在重解析点路径以便由闭合枚举严格失败关闭。</summary>
+    public static IReadOnlyList<string> DeclarativeClosureDirectories(RuleSet? rules, bool updater,
+        string residentDirectory, string? updaterDirectory = null, IReadOnlyDictionary<string, string>? folderOverrides = null)
+    {
+        if (rules?.Families is null || rules.Families.Count == 0 ||
+            !ShouldExpandHostDeclarativePaths(residentDirectory, updaterDirectory, folderOverrides))
+            return [];
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family is null) continue;
+            if (updater && family.UpdaterDirectoryTemplates is not null)
+            {
+                foreach (string template in family.UpdaterDirectoryTemplates)
+                {
+                    if (TryResolveSafeTemplatePath(template, folderOverrides, rejectReparsePoints: false, out string expanded) &&
+                        seen.Add(expanded))
+                        results.Add(expanded);
+                }
+            }
+            if (family.ResidentDirectoryTemplates is not null)
+            {
+                foreach (string template in family.ResidentDirectoryTemplates)
+                {
+                    if (!TryResolveSafeTemplatePath(template, folderOverrides, rejectReparsePoints: false, out string expandedResident))
+                        continue;
+                    string candidate = updater ? Path.Combine(expandedResident, "Updater") : expandedResident;
+                    if (seen.Add(candidate)) results.Add(candidate);
+                }
+            }
+        }
+        return results;
+    }
+
+    private static string? ResolveTemplateRoot(string rootToken, Environment.SpecialFolder specialFolder,
+        IReadOnlyDictionary<string, string>? folderOverrides)
+    {
+        if (folderOverrides is not null)
+        {
+            string bareName = rootToken.Trim('%');
+            foreach ((string key, string value) in folderOverrides)
+            {
+                if (key.Equals(rootToken, StringComparison.OrdinalIgnoreCase) ||
+                    key.Equals(bareName, StringComparison.OrdinalIgnoreCase))
+                    return value;
+            }
+            return null;
+        }
+        return Environment.GetFolderPath(specialFolder);
+    }
+
+    // 仅在显式提供测试目录映射或处于生产默认驻留根目录时展开声明式宿主机目录，确保隔离测试不受宿主机污染。
+    private static bool ShouldExpandHostDeclarativePaths(string residentDirectory, string? updaterDirectory,
+        IReadOnlyDictionary<string, string>? folderOverrides) =>
+        folderOverrides is not null ||
+        (updaterDirectory is null && RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory));
+
+    /// <summary>收集声明式家族展开后的驻留目录（仅限通过安全边界与重解析点校验的目录）。</summary>
+    internal static IReadOnlyList<string> DeclarativeResidentDirectories(RuleSet? rules, string residentDirectory,
+        string? updaterDirectory = null, IReadOnlyDictionary<string, string>? folderOverrides = null)
+    {
+        if (rules?.Families is null || rules.Families.Count == 0 ||
+            !ShouldExpandHostDeclarativePaths(residentDirectory, updaterDirectory, folderOverrides))
+            return [];
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family?.ResidentDirectoryTemplates is null) continue;
+            foreach (string template in family.ResidentDirectoryTemplates)
+            {
+                if (TryExpandSafeDirectoryTemplate(template, folderOverrides, out string expanded) && seen.Add(expanded))
+                    results.Add(expanded);
+            }
+        }
+        return results;
+    }
+
+    /// <summary>收集声明式家族展开后的更新器目录及其驻留 Updater 子目录。</summary>
+    internal static IReadOnlyList<string> DeclarativeUpdaterDirectories(RuleSet? rules, string residentDirectory,
+        string? updaterDirectory = null, IReadOnlyDictionary<string, string>? folderOverrides = null)
+    {
+        if (rules?.Families is null || rules.Families.Count == 0 ||
+            !ShouldExpandHostDeclarativePaths(residentDirectory, updaterDirectory, folderOverrides))
+            return [];
+
+        List<string> results = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family?.UpdaterDirectoryTemplates is not null)
+            {
+                foreach (string template in family.UpdaterDirectoryTemplates)
+                {
+                    if (TryExpandSafeDirectoryTemplate(template, folderOverrides, out string expanded) && seen.Add(expanded))
+                        results.Add(expanded);
+                }
+            }
+            if (family?.ResidentDirectoryTemplates is not null)
+            {
+                foreach (string template in family.ResidentDirectoryTemplates)
+                {
+                    if (TryExpandSafeDirectoryTemplate(template, folderOverrides, out string expandedResident))
+                    {
+                        string nestedUpdater = Path.Combine(expandedResident, "Updater");
+                        if (ContentDiscovery.IsLocalSafePath(nestedUpdater) && !Validation.ContainsReparsePoint(nestedUpdater) && seen.Add(nestedUpdater))
+                            results.Add(nestedUpdater);
+                    }
+                }
+            }
+        }
+        return results;
+    }
+
+    /// <summary>收集声明式家族定义的合法备份文件后缀。</summary>
+    internal static IReadOnlyList<string> DeclarativeBackupExtensions(RuleSet? rules)
+    {
+        if (rules?.Families is null || rules.Families.Count == 0) return [];
+        List<string> extensions = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family?.BackupExtensions is null) continue;
+            foreach (string ext in family.BackupExtensions)
+            {
+                if (RuleLoader.IsValidBackupExtension(ext) && seen.Add(ext))
+                    extensions.Add(ext);
+            }
+        }
+        return extensions;
+    }
+
+    /// <summary>判定脚本正文是否满足任一声明式家族定义的全部守护关键特征词元。</summary>
+    public static bool MatchesWatchdogTokens(string? content, RuleSet? rules)
+    {
+        if (string.IsNullOrEmpty(content) || rules?.Families is null || rules.Families.Count == 0) return false;
+        foreach (DeclarativeFamilyDefinition family in rules.Families)
+        {
+            if (family?.WatchdogRequiredTokens is null || family.WatchdogRequiredTokens.Count == 0) continue;
+            if (family.WatchdogRequiredTokens.All(token => !string.IsNullOrEmpty(token) &&
+                content.Contains(token, StringComparison.OrdinalIgnoreCase)))
+                return true;
+        }
+        return false;
+    }
 
     /// <summary>解析是否应纳入 DeskMateHost 目录：仅在显式提供或处于生产默认驻留目录时返回，确保隔离测试不受宿主机影响。</summary>
     internal static string? ResolveDeskMateDirectory(string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null)
@@ -198,32 +452,46 @@ public static class SteamAlertInstallation
     /// .exe.bak/.exe.old/.new.exe 回滚副本与更新器 cache\new.exe；该判定仅界定范围，绝不替代逐字节内嵌证据。
     /// </summary>
     public static bool IsInstalled(string ruleId, string path, SteamLayout layout, string residentDirectory,
-        string? updaterDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
-        ? IsInstalledResidentPayloadPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), updaterDirectory) ||
+        string? updaterDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null) =>
+        IsInstalled(ruleId, path, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory, rules: null, folderOverrides: null);
+
+    /// <summary>判定文件是否位于内置或 Schema v2 声明式家族安装范围内。</summary>
+    public static bool IsInstalled(string ruleId, string path, SteamLayout layout, string residentDirectory,
+        string? updaterDirectory, string? deskMateDirectory, string? cachesDirectory,
+        RuleSet? rules, IReadOnlyDictionary<string, string>? folderOverrides = null) => ruleId == SteamAlertEmbeddedEvidence.RuleId
+        ? IsInstalledResidentPayloadPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), updaterDirectory, rules, folderOverrides) ||
           IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory)
-        : FamilyRole(ruleId) switch
+        : FamilyRole(ruleId, rules) switch
         {
-            ResidentRule => IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory)) ||
+            ResidentRule => IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), rules, folderOverrides) ||
                 IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory) ||
                 ProbePaths(ResidentRule, layout, residentDirectory, updaterDirectory, deskMateDirectory).Any(probe => RelatedArtifactRelations.SamePath(path, probe)),
             SteamAlertWatchdog.WatchdogRole or SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole =>
                 ContentDiscovery.IsLocalSafePath(path) && Path.GetExtension(path).Equals(".ps1", StringComparison.OrdinalIgnoreCase) &&
-                UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory).Any(directory =>
-                    RelatedArtifactRelations.SamePath(Path.GetDirectoryName(Path.GetFullPath(path))!, directory)),
+                UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory)
+                    .Concat(DeclarativeUpdaterDirectories(rules, residentDirectory, updaterDirectory, folderOverrides))
+                    .Any(directory => RelatedArtifactRelations.SamePath(Path.GetDirectoryName(Path.GetFullPath(path))!, directory)),
             LoaderRule => layout.ContentRoots.Any(root => root.Kind == "mod" && ContentDiscovery.IsWithin(path, root.Path)) ||
                 ContentDiscovery.IsWorkshopContentPath(path) && layout.WorkshopRoots.Any(root => ContentDiscovery.IsWithin(path, root)),
             _ => false
         };
 
-    public static bool IsInstalledResidentPath(string path, string residentDirectory, string? deskMateDirectory = null)
+    public static bool IsInstalledResidentPath(string path, string residentDirectory, string? deskMateDirectory = null) =>
+        IsInstalledResidentPath(path, residentDirectory, deskMateDirectory, rules: null, folderOverrides: null);
+
+    /// <summary>判定 .exe 路径是否位于内置或声明式家族的驻留根目录。</summary>
+    public static bool IsInstalledResidentPath(string path, string residentDirectory, string? deskMateDirectory,
+        RuleSet? rules, IReadOnlyDictionary<string, string>? folderOverrides = null)
     {
         if (!ContentDiscovery.IsLocalSafePath(path) ||
             !Path.GetExtension(path).Equals(".exe", StringComparison.OrdinalIgnoreCase)) return false;
         string? parent = Path.GetDirectoryName(Path.GetFullPath(path));
         if (string.IsNullOrEmpty(parent)) return false;
-        if (string.Equals(parent, Path.GetFullPath(residentDirectory), StringComparison.OrdinalIgnoreCase)) return true;
+        if (SameDirectory(parent, residentDirectory)) return true;
         string? deskMate = ResolveDeskMateDirectory(residentDirectory, null, deskMateDirectory);
-        return deskMate is not null && string.Equals(parent, Path.GetFullPath(deskMate), StringComparison.OrdinalIgnoreCase);
+        if (deskMate is not null && SameDirectory(parent, deskMate)) return true;
+        return DeclarativeResidentDirectories(rules, residentDirectory, updaterDirectory: null, folderOverrides)
+            .Any(dir => SameDirectory(parent, dir));
     }
 
     private static readonly string[] ResidentPayloadSuffixes = [".exe", ".exe.bak", ".exe.old", ".new.exe"];
@@ -235,29 +503,44 @@ public static class SteamAlertInstallation
     /// </summary>
     /// <param name="updaterDirectory">可选更新器目录；为空时使用生产 ProgramData\SteamAlertUpdater。</param>
     public static bool IsInstalledResidentPayloadPath(string path, string residentDirectory, string? deskMateDirectory = null,
-        string? updaterDirectory = null)
+        string? updaterDirectory = null) =>
+        IsInstalledResidentPayloadPath(path, residentDirectory, deskMateDirectory, updaterDirectory, rules: null, folderOverrides: null);
+
+    /// <summary>扩展判定是否命中内置或声明式家族的驻留宿主/备份副本或更新器 cache\new.exe 路径。</summary>
+    public static bool IsInstalledResidentPayloadPath(string path, string residentDirectory, string? deskMateDirectory,
+        string? updaterDirectory, RuleSet? rules, IReadOnlyDictionary<string, string>? folderOverrides = null)
     {
         if (!ContentDiscovery.IsLocalSafePath(path)) return false;
         string full = Path.GetFullPath(path);
         string? parent = Path.GetDirectoryName(full);
         if (string.IsNullOrEmpty(parent)) return false;
         string name = Path.GetFileName(full);
-        if (ResidentPayloadSuffixes.Any(suffix => name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)))
+        IReadOnlyList<string> declarativeBackupExts = DeclarativeBackupExtensions(rules);
+        bool matchesPayloadSuffix =
+            ResidentPayloadSuffixes.Any(suffix => name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) ||
+            declarativeBackupExts.Any(ext => name.Length > ext.Length && name.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
+        if (matchesPayloadSuffix)
         {
-            string? deskMate = ResolveDeskMateDirectory(residentDirectory, null, deskMateDirectory);
-            if (SameDirectory(parent, residentDirectory) || deskMate is not null && SameDirectory(parent, deskMate)) return true;
+            string? deskMate = ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory);
+            if (SameDirectory(parent, residentDirectory) ||
+                (deskMate is not null && SameDirectory(parent, deskMate)) ||
+                DeclarativeResidentDirectories(rules, residentDirectory, updaterDirectory, folderOverrides).Any(dir => SameDirectory(parent, dir)))
+                return true;
         }
-        return UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory).Any(directory =>
-            RelatedArtifactRelations.SamePath(full, Path.Combine(directory, "cache", "new.exe")));
+        return UpdaterDirectories(residentDirectory, updaterDirectory, deskMateDirectory)
+            .Concat(DeclarativeUpdaterDirectories(rules, residentDirectory, updaterDirectory, folderOverrides))
+            .Any(directory => RelatedArtifactRelations.SamePath(full, Path.Combine(directory, "cache", "new.exe")));
     }
 
     /// <summary>非递归枚举驻留目录顶层可能为重编译内嵌核心宿主或其回滚副本的候选文件（跳过目录与重解析点，最多 32 个）；仅作内容复核输入。</summary>
     internal static IReadOnlyList<string> DiscoverResidentPayloadPaths(string residentDirectory, string? updaterDirectory = null,
-        string? deskMateDirectory = null)
+        string? deskMateDirectory = null, RuleSet? rules = null, IReadOnlyDictionary<string, string>? folderOverrides = null)
     {
         const int maximum = 32;
         List<string> results = [];
-        foreach (string directory in ResidentDirectories(residentDirectory, updaterDirectory, deskMateDirectory))
+        HashSet<string> seenFiles = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string directory in ResidentDirectories(residentDirectory, updaterDirectory, deskMateDirectory)
+            .Concat(DeclarativeResidentDirectories(rules, residentDirectory, updaterDirectory, folderOverrides)))
         {
             try
             {
@@ -269,8 +552,9 @@ public static class SteamAlertInstallation
                     try
                     {
                         if ((File.GetAttributes(entry) & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0 ||
-                            !IsInstalledResidentPayloadPath(entry, residentDirectory, deskMateDirectory, updaterDirectory)) continue;
-                        results.Add(Path.GetFullPath(entry));
+                            !IsInstalledResidentPayloadPath(entry, residentDirectory, deskMateDirectory, updaterDirectory, rules, folderOverrides)) continue;
+                        string fullEntry = Path.GetFullPath(entry);
+                        if (seenFiles.Add(fullEntry)) results.Add(fullEntry);
                     }
                     catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException) { }
                 }

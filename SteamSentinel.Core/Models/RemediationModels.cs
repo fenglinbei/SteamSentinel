@@ -22,7 +22,8 @@ public enum RemediationActionType
     DisableRelatedFirewallRule,
     RemoveBoundCertificate,
     RestoreBoundProxyConfiguration,
-    RepairSteamConfiguration
+    RepairSteamConfiguration,
+    PromoteRulePackage
 }
 
 public enum RemediationMode { Conservative, Aggressive }

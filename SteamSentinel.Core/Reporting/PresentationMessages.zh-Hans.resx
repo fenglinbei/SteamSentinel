@@ -12183,4 +12183,15 @@ DER SHA-256：{3}
   <data name="FindingHandling.PersistenceOrProcess.Reason" xml:space="preserve"><value>检测到可疑进程或自启动关联线索，因包含复杂命令参数或同名程序暂不自动清除；请结合详情路径核实后手动处理。</value></data>
   <data name="FindingHandling.RelatedObservation.Reason" xml:space="preserve"><value>由宿主进程或加载关系定位到的只读关联线索，未直接确认为病毒；可点击「进一步检查」核实目标文件。</value></data>
   <data name="FindingHandling.HighRiskReview.Reason" xml:space="preserve"><value>检测到高危异常特征，但尚不足以自动隔离删除；若非本人确认的安全文件，请勿运行并手动删除。</value></data>
+  <data name="V050.Rules.ActionLabel.PromoteRulePackage" xml:space="preserve"><value>提升同步已验签规则包至受保护机器目录</value></data>
+  <data name="V050.Rules.BrokerPromoted" xml:space="preserve"><value>已将已验签规则包 {0} 提升同步至受保护机器规则目录。</value></data>
+  <data name="V050.Rules.ConflictingRevokedRule" xml:space="preserve"><value>规则 ID“{0}”不能同时出现在有效规则与 RevokedRuleIds 撤回列表中。</value></data>
+  <data name="V050.Rules.InvalidDeclarativeFamily" xml:space="preserve"><value>声明式恶意家族定义“{0}”无效。</value></data>
+  <data name="V050.Rules.InvalidPromoteAction" xml:space="preserve"><value>规则包提升同步的目标路径、安全属性或 SHA-256 绑定无效。</value></data>
+  <data name="V050.Rules.InvalidRevokedRule" xml:space="preserve"><value>墓碑撤回规则项“{0}”为空、重复或格式无效。</value></data>
+  <data name="V050.Rules.ProbeMissingOrMismatch" xml:space="preserve"><value>受保护机器规则包缺失、未通过验签或与预期 SHA-256 不一致。</value></data>
+  <data name="V050.Rules.ProbeVerified" xml:space="preserve"><value>受保护机器规则包已通过预期 SHA-256 与签名核验。</value></data>
+  <data name="V050.Rules.ProtectedRuleCannotBeRevoked" xml:space="preserve"><value>内置关键自保护规则“{0}”不可被撤回。</value></data>
+  <data name="V050.Rules.UnsafeFamilyPathTemplate" xml:space="preserve"><value>声明式恶意家族“{0}”包含不安全目录模板“{1}”。</value></data>
+  <data name="V050.Rules.WatermarkDowngradeNotice" xml:space="preserve"><value>当前生效规则版本 {0} 低于机器水位线 {1}；可能发生规则包回退或被删除，请核验受保护规则目录。</value></data>
 </root>

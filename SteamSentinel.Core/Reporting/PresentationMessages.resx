@@ -12183,4 +12183,15 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="FindingHandling.PersistenceOrProcess.Reason" xml:space="preserve"><value>Suspicious process or startup linkage was found, but complex command arguments or shared names prevent automatic removal; verify the target path in details and clean up manually.</value></data>
   <data name="FindingHandling.RelatedObservation.Reason" xml:space="preserve"><value>Read-only association clue observed from host or module relations and not confirmed as malware; click Inspect further to check the target file.</value></data>
   <data name="FindingHandling.HighRiskReview.Reason" xml:space="preserve"><value>High-risk anomaly detected without enough proof for automatic quarantine; if you do not trust this file, do not run it and delete it manually.</value></data>
+  <data name="V050.Rules.ActionLabel.PromoteRulePackage" xml:space="preserve"><value>Promote verified rule package to machine store</value></data>
+  <data name="V050.Rules.BrokerPromoted" xml:space="preserve"><value>Promoted signed rule package {0} to the protected machine store.</value></data>
+  <data name="V050.Rules.ConflictingRevokedRule" xml:space="preserve"><value>Rule ID '{0}' cannot appear in both active rules and RevokedRuleIds.</value></data>
+  <data name="V050.Rules.InvalidDeclarativeFamily" xml:space="preserve"><value>Declarative family definition '{0}' is invalid.</value></data>
+  <data name="V050.Rules.InvalidPromoteAction" xml:space="preserve"><value>Rule package promotion target, permissions, or SHA-256 binding is invalid.</value></data>
+  <data name="V050.Rules.InvalidRevokedRule" xml:space="preserve"><value>Revoked rule entry '{0}' is empty, duplicated, or malformed.</value></data>
+  <data name="V050.Rules.ProbeMissingOrMismatch" xml:space="preserve"><value>Protected machine rule package is missing, untrusted, or does not match the expected SHA-256.</value></data>
+  <data name="V050.Rules.ProbeVerified" xml:space="preserve"><value>Protected machine rule package matches the expected SHA-256 and signature.</value></data>
+  <data name="V050.Rules.ProtectedRuleCannotBeRevoked" xml:space="preserve"><value>Critical built-in self-protection rule '{0}' cannot be revoked.</value></data>
+  <data name="V050.Rules.UnsafeFamilyPathTemplate" xml:space="preserve"><value>Declarative family '{0}' contains an unsafe directory template '{1}'.</value></data>
+  <data name="V050.Rules.WatermarkDowngradeNotice" xml:space="preserve"><value>Active rule version {0} is older than the machine watermark {1}; verify the protected rule store to rule out a downgrade.</value></data>
 </root>

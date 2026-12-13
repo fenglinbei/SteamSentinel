@@ -1,7 +1,59 @@
+using System.Globalization;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace SteamSentinel.Core.Models;
+
+/// <summary>兼容字符串（"1"/"2"）与整数（1/2）格式规则架构版本号的 JSON 转换器。</summary>
+public sealed class RuleSchemaVersionStringConverter : JsonConverter<string>
+{
+    public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
+        reader.TokenType switch
+        {
+            JsonTokenType.String => reader.GetString() ?? throw new JsonException("规则架构版本不能为空。"),
+            JsonTokenType.Number when reader.TryGetInt32(out int numeric) => numeric.ToString(CultureInfo.InvariantCulture),
+            _ => throw new JsonException("规则架构版本格式无效。")
+        };
+
+    public override void Write(Utf8JsonWriter writer, string value, JsonSerializerOptions options) =>
+        writer.WriteStringValue(value);
+}
+
+/// <summary>兼容整数（1/2）与字符串（"1"/"2"）格式规则架构版本号的 JSON 转换器。</summary>
+public sealed class RuleSchemaVersionIntConverter : JsonConverter<int>
+{
+    public override int Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number)
+        {
+            if (!reader.TryGetInt32(out int number))
+                throw new JsonException("规则架构版本整数格式无效。");
+            return number;
+        }
+
+        if (reader.TokenType == JsonTokenType.String)
+        {
+            string? text = reader.GetString();
+            if (string.IsNullOrEmpty(text) ||
+                !text.All(char.IsAsciiDigit) ||
+                (text.Length > 1 && text[0] == '0') ||
+                !int.TryParse(text, NumberStyles.None, CultureInfo.InvariantCulture, out int parsed))
+            {
+                throw new JsonException("规则架构版本字符串格式无效。");
+            }
+            return parsed;
+        }
+
+        throw new JsonException("规则架构版本类型无效。");
+    }
+
+    public override void Write(Utf8JsonWriter writer, int value, JsonSerializerOptions options) =>
+        writer.WriteNumberValue(value);
+}
 
 public sealed class RuleSet
 {
+    [JsonConverter(typeof(RuleSchemaVersionStringConverter))]
     public string SchemaVersion { get; init; } = "1";
     public string Version { get; init; } = string.Empty;
     public DateTimeOffset PublishedAtUtc { get; init; }
@@ -15,6 +67,21 @@ public sealed class RuleSet
     public List<string> SteamInjectionNames { get; init; } = [];
     public List<string> DangerousExtensions { get; init; } = [];
     public List<string> ArchiveExtensions { get; init; } = [];
+    /// <summary>由签名规则包显式撤回的误报规则或声明式家族标识集合（Schema v2）。</summary>
+    public List<string> RevokedRuleIds { get; init; } = [];
+    /// <summary>声明式恶意家族拓扑定义列表（Schema v2）。</summary>
+    public List<DeclarativeFamilyDefinition> Families { get; init; } = [];
+}
+
+/// <summary>声明式恶意家族拓扑清单（Schema v2），用于在不升级二进制的前提下扩展家族目录、备份后缀、守护词元与角色映射。</summary>
+public sealed partial class DeclarativeFamilyDefinition
+{
+    public string FamilyId { get; init; } = string.Empty;
+    public List<string> ResidentDirectoryTemplates { get; init; } = [];
+    public List<string> UpdaterDirectoryTemplates { get; init; } = [];
+    public List<string> BackupExtensions { get; init; } = [];
+    public List<string> WatchdogRequiredTokens { get; init; } = [];
+    public Dictionary<string, string> RoleMappings { get; init; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
 public sealed partial class HashRule
@@ -48,9 +115,9 @@ public sealed record RuleSetMetadata(
 /// <summary>包含完整规则集及其来源元数据的只读快照。</summary>
 public sealed record ActiveRuleSnapshot(RuleSet Rules, RuleSetMetadata Metadata);
 
-/// <summary>离线签名规则包的明文载荷，仅允许追加兼容规则与 IOC。</summary>
+/// <summary>离线签名规则包的明文载荷，支持 Schema v1 增量规则与 Schema v2 墓碑撤回及声明式家族定义。</summary>
 public sealed record RulePackagePayload(
-    int SchemaVersion,
+    [property: JsonConverter(typeof(RuleSchemaVersionIntConverter))] int SchemaVersion,
     string Product,
     string Version,
     DateTimeOffset PublishedAtUtc,
@@ -63,11 +130,28 @@ public sealed record RulePackagePayload(
     List<string>? KnownTaskNames = null,
     List<string>? KnownPathTemplates = null,
     List<StringRule>? SuspiciousStrings = null,
-    List<string>? SteamInjectionNames = null);
+    List<string>? SteamInjectionNames = null,
+    List<string>? RevokedRuleIds = null,
+    List<DeclarativeFamilyDefinition>? Families = null);
 
-/// <summary>离线签名规则包外层信封（绑定固定 KeyId 与 RSA-PSS/SHA-256 签名）。</summary>
+/// <summary>离线签名规则包及在线更新清单外层信封（绑定固定 KeyId 与 RSA-PSS/SHA-256 签名）。</summary>
 public sealed record RulePackageEnvelope(
-    int SchemaVersion,
+    [property: JsonConverter(typeof(RuleSchemaVersionIntConverter))] int SchemaVersion,
     string KeyId,
     string PayloadBase64,
     string SignatureBase64);
+
+/// <summary>带签名信封的在线更新清单明文载荷契约（Schema v2）。</summary>
+public sealed record RemoteUpdateManifest(
+    [property: JsonConverter(typeof(RuleSchemaVersionIntConverter))] int SchemaVersion,
+    DateTimeOffset PublishedAtUtc,
+    DateTimeOffset ExpiresAtUtc,
+    string LatestRuleVersion,
+    string RulePackageUrl,
+    string RulePackageSha256,
+    string LatestAppVersion,
+    string MinimumSupportedAppVersion,
+    List<string> AppDownloadUrls,
+    string AppInstallerSha256,
+    string ReleaseNotesZh,
+    string ReleaseNotesEn);
