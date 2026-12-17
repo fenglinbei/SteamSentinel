@@ -35,6 +35,10 @@ public sealed record SignatureResult(SignatureStatus Status, string Detail)
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsUntrustedRootOnly { get; init; }
 
+    /// <summary>WinVerifyTrust 原始返回码（HRESULT，例如 0x800B0100），仅用于零隐私排障；不参与任何信任判定。</summary>
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public int? RawWinTrustStatus { get; init; }
+
     [System.Text.Json.Serialization.JsonIgnore]
     public SteamSentinel.Core.Reporting.MessageText DetailText
     {
@@ -131,21 +135,29 @@ public static class AuthenticodeVerifier
         }
     }
 
+    // 每个分支都透传 WinVerifyTrust 原始返回码，便于诊断工单区分具体失败原因（状态枚举语义保持不变）。
     internal static SignatureResult InterpretOfflineResult(int result) => result switch
     {
-        0 => new(SignatureStatus.Valid, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.01")),
-        unchecked((int)0x800B0100) => new(SignatureStatus.Unsigned, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.02")),
-        unchecked((int)0x80096010) => new(SignatureStatus.HashMismatch, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.03")),
+        0 => new(SignatureStatus.Valid, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.01"))
+            { RawWinTrustStatus = result },
+        unchecked((int)0x800B0100) => new(SignatureStatus.Unsigned, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.02"))
+            { RawWinTrustStatus = result },
+        unchecked((int)0x80096010) => new(SignatureStatus.HashMismatch, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.03"))
+            { RawWinTrustStatus = result },
         unchecked((int)0x800B0109) =>
             new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04"))
             {
-                IsUntrustedRootOnly = true
+                IsUntrustedRootOnly = true,
+                RawWinTrustStatus = result
             },
         unchecked((int)0x800B0111) or unchecked((int)0x800B0004) =>
-            new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04")),
+            new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04"))
+            { RawWinTrustStatus = result },
         unchecked((int)0x800B010A) or unchecked((int)0x80092013) or unchecked((int)0x800B010E) =>
-            new(SignatureStatus.Unavailable, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.05")),
+            new(SignatureStatus.Unavailable, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.05"))
+            { RawWinTrustStatus = result },
         _ => new(SignatureStatus.Error, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.06", (System.FormattableString.Invariant($"{result:X8}"))))
+            { RawWinTrustStatus = result }
     };
 
     public static SignatureResult Verify(string filePath)

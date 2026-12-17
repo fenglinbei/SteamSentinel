@@ -101,6 +101,27 @@ public static class FileTypeDetector
         return Detect(head.AsSpan(0, read), Path.GetExtension(displayPath));
     }
 
+    /// <summary>
+    /// 常见的合法 PE 辅助模块扩展名（ASI 插件、ActiveX 控件、DirectShow 滤镜、驱动/过滤器、3D 插件）。
+    /// 仅用于降低格式不符提示的展示等级，绝不豁免哈希、字符串、AMSI 或签名等实质检测。
+    /// </summary>
+    public static bool IsCommonAuxiliaryPeExtension(string? extension) =>
+        !string.IsNullOrEmpty(extension) &&
+        (extension.Equals(".asi", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".ocx", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".ax", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".drv", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".flt", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".m3d", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>
+    /// 常见的 PE 备份扩展名（.bak/.old）。调用方必须另行确认有效 Authenticode 签名后才可降级。
+    /// </summary>
+    public static bool IsBackupPeExtension(string? extension) =>
+        !string.IsNullOrEmpty(extension) &&
+        (extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".old", StringComparison.OrdinalIgnoreCase));
+
     public static FileTypeResult Detect(ReadOnlySpan<byte> head, string? extension)
     {
         extension = extension?.ToLowerInvariant() ?? string.Empty;
