@@ -450,12 +450,17 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                     Category = FindingCategory.Steam,
                     Severity = isMalwareFile ? FindingSeverity.Critical : highConfidence ? FindingSeverity.High : FindingSeverity.Medium,
                     Score = isMalwareFile ? 100 : highConfidence ? 90 : 55,
-                    TitleText = isMalwareFile ? MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.03") : MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.04"),
+                    TitleText = isMalwareFile
+                        ? MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.03")
+                        : highConfidence
+                            ? MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.04")
+                            : MessageText.Create("V051.Detect.SteamUi.SingleSignalTitle"),
                     DescriptionText = MessageText.List(signals.Count == 0 ? [known!.LabelText] : signals),
                     Target = path,
                     EvidenceText = MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.05", (sha256), (System.FormattableString.Invariant($"{capturedLength:N0}"))),
+                    // 单一信号且可官方分包还原时，使用更平和的处置说明（仅与官方原版不一致，未确诊恶意）
                     HandlingDetailsText = canPackageRestore
-                        ? MessageText.Create("SteamConfig.PackageRestoreDescription")
+                        ? MessageText.Create(highConfidence ? "SteamConfig.PackageRestoreDescription" : "V051.Handling.SteamUiSingleSignal.Reason")
                         : isRemediableUiFile ? MessageText.Create("SteamConfig.UiFileHandling") : (MessageText)"",
                     Sha256 = sha256,
                     TargetSha256 = canRemediate ? sha256 : null,
@@ -597,11 +602,96 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
     {
         if (!catalog.HasVerifiedInstalledIndex) return false;
         string rel = Path.GetRelativePath(steamRoot, path);
-        return catalog.TryGetInstalledEntry(rel, out SteamInstalledFileEntry? entry) &&
+        // 主索引优先、副索引（历史 / 跨架构 .installed，均已通过 SHA-1 自校验）兜底，仅用于身份放行，不参与 PackageRestore
+        return catalog.TryGetAnyInstalledEntry(rel, out SteamInstalledFileEntry? entry, out _) &&
                !entry.IsDirectory &&
                entry.Size == fileLength &&
                entry.Size <= SteamPackageArchive.MaximumExtractedFileBytes &&
                crc32 == entry.Crc32;
+    }
+
+    /// <summary>
+    /// 判断文件是否命中规则包 Schema v3 中经人工核验的 Steam 官方二进制白名单（相对路径与 SHA-256 同时匹配，且规则未被撤回）。
+    /// 调用方必须先排除已知恶意哈希；白名单永远不能覆盖恶意判定。
+    /// </summary>
+    public static bool IsVerifiedSteamBinaryHash(RuleSet rules, string steamRoot, string fullPath, string? sha256)
+    {
+        if (rules is null || rules.VerifiedSteamBinaryHashes.Count == 0 || string.IsNullOrWhiteSpace(sha256) ||
+            string.IsNullOrWhiteSpace(steamRoot) || string.IsNullOrWhiteSpace(fullPath))
+            return false;
+
+        string relative;
+        try
+        {
+            relative = Path.GetRelativePath(Path.GetFullPath(steamRoot), Path.GetFullPath(fullPath));
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+
+        if (!SteamPackageCatalog.TryNormalizeRelativePath(relative, out string normalizedRelative))
+            return false;
+
+        foreach (VerifiedSteamBinaryRule rule in rules.VerifiedSteamBinaryHashes)
+        {
+            if (rule is null || string.IsNullOrWhiteSpace(rule.Id) ||
+                rules.RevokedRuleIds.Contains(rule.Id, StringComparer.OrdinalIgnoreCase))
+                continue;
+            if (!rule.Sha256.Equals(sha256, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (SteamPackageCatalog.TryNormalizeRelativePath(rule.RelativePath, out string ruleRelative) &&
+                ruleRelative.Equals(normalizedRelative, StringComparison.OrdinalIgnoreCase))
+                return true;
+        }
+
+        return false;
+    }
+
+    /// <summary>零隐私 PE 排障元数据（仅大小、时间戳、版本资源与签名状态，不含路径外的任何内容）。</summary>
+    private readonly record struct UnlistedBinaryMetadata(
+        DateTimeOffset? LastWriteTimeUtc,
+        string? FileVersion,
+        string? ProductName,
+        string? CompanyName);
+
+    private static UnlistedBinaryMetadata CollectUnlistedBinaryMetadata(string fullPath, SafeFileHandle? handle)
+    {
+        DateTimeOffset? lastWrite = null;
+        try
+        {
+            // 优先使用已打开的拒写句柄读取时间戳，避免路径被替换后读到其他文件
+            DateTime utc = handle is { IsInvalid: false, IsClosed: false }
+                ? File.GetLastWriteTimeUtc(handle)
+                : new FileInfo(fullPath).LastWriteTimeUtc;
+            lastWrite = new DateTimeOffset(DateTime.SpecifyKind(utc, DateTimeKind.Utc), TimeSpan.Zero);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or ObjectDisposedException)
+        {
+            lastWrite = null;
+        }
+
+        string? fileVersion = null, productName = null, companyName = null;
+        try
+        {
+            System.Diagnostics.FileVersionInfo info = System.Diagnostics.FileVersionInfo.GetVersionInfo(fullPath);
+            fileVersion = NormalizeMetadataText(info.FileVersion);
+            productName = NormalizeMetadataText(info.ProductName);
+            companyName = NormalizeMetadataText(info.CompanyName);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            // 版本资源读取失败仅缺失排障字段，不影响检测结论
+        }
+
+        return new UnlistedBinaryMetadata(lastWrite, fileVersion, productName, companyName);
+    }
+
+    private static string? NormalizeMetadataText(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        string trimmed = value.Trim();
+        return trimmed.Length > 256 ? trimmed[..256] : trimmed;
     }
 
     private async Task ScanUnlistedBinariesInDirectoryAsync(
@@ -677,7 +767,10 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                     sha256 = Convert.ToHexString(hasher.GetHashAndReset());
                     known = FindKnownHash(sha256);
                     knownMalware = known?.Malware == true;
-                    // 若未命中已知恶意哈希且完整匹配官方 .installed 条目，则为正版自带组件直接放行
+                    // 未命中已知恶意哈希且命中规则包核验白名单（路径 + SHA-256，未撤回）时直接放行
+                    if (!knownMalware && IsVerifiedSteamBinaryHash(rules, fullSteamRoot, fullPath, sha256))
+                        continue;
+                    // 若未命中已知恶意哈希且完整匹配官方 .installed（主或副）条目，则为正版自带组件直接放行
                     if (!knownMalware && HasMatchingInstalledEntry(fullSteamRoot, fullPath, fileLength, crc ^ 0xFFFFFFFFu, catalog))
                         continue;
 
@@ -721,13 +814,69 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                         sha256 = Convert.ToHexString(hasher.GetHashAndReset());
                         known = FindKnownHash(sha256);
                         knownMalware = known?.Malware == true;
+                        if (!knownMalware && IsVerifiedSteamBinaryHash(rules, fullSteamRoot, fullPath, sha256))
+                            continue;
                     }
                 }
 
+                UnlistedBinaryMetadata metadata = CollectUnlistedBinaryMetadata(fullPath, stream.SafeFileHandle);
                 bool confirmedMalicious = knownMalware || embeddedProof is not null;
-                MessageText titleText = confirmedMalicious
-                    ? MessageText.Create("V050.Detect.UnlistedBinary.ConfirmedTitle")
-                    : MessageText.Create("V050.Detect.UnlistedBinary.Title");
+
+                // 未确诊恶意时按签名状态与官方伴随证据分级；确诊恶意保持 Critical + 隔离
+                FindingSeverity severity = FindingSeverity.Critical;
+                int score = 100;
+                MessageText titleText = MessageText.Create("V050.Detect.UnlistedBinary.ConfirmedTitle");
+                MessageText descriptionText = MessageText.Create("V050.Detect.UnlistedBinary.Description");
+                string? configurationKind = null;
+                bool canRemediate = confirmedMalicious;
+                IReadOnlyList<SuggestedActionKind> suggestedActions = confirmedMalicious
+                    ? [SuggestedActionKind.QuarantineFile]
+                    : [SuggestedActionKind.ReviewOnly];
+                if (!confirmedMalicious)
+                {
+                    bool brokenSignature = signature.Status is SignatureStatus.HashMismatch or SignatureStatus.Untrusted or SignatureStatus.Invalid;
+                    bool removableSize = sha256 is not null && fileLength <= SteamConfigurationRepair.MaximumRemovableBinaryBytes;
+                    if (brokenSignature)
+                    {
+                        severity = FindingSeverity.High;
+                        score = 85;
+                        titleText = MessageText.Create("V051.Detect.UnlistedBinary.UntrustedTitle");
+                    }
+                    else if (removableSize && SteamPackageCatalog.IsVerifiedCryptCompanionBinary(fullSteamRoot, fullPath, catalog))
+                    {
+                        // 根目录旧版组件旁存在经已校验 .installed 背书的 .crypt/.md5，Steam 可按需重建：降级并允许手动勾选备份移除
+                        severity = FindingSeverity.Medium;
+                        score = 45;
+                        titleText = MessageText.Create("V051.Detect.UnlistedBinary.CryptCompanionTitle");
+                        descriptionText = MessageText.Create("V051.Detect.UnlistedBinary.CryptCompanionDesc");
+                        configurationKind = SteamConfigurationRepair.CryptCompanionBinary;
+                        canRemediate = true;
+                        suggestedActions = [SuggestedActionKind.RepairSteamConfiguration];
+                    }
+                    else if (removableSize && SteamPackageCatalog.IsLegacyCefUnlistedBinary(fullSteamRoot, fullPath, catalog))
+                    {
+                        // 位于当前清单已不再使用的旧版 CEF 目录：降级并允许手动勾选备份清理
+                        severity = FindingSeverity.Medium;
+                        score = 45;
+                        titleText = MessageText.Create("V051.Detect.UnlistedBinary.LegacyCefTitle");
+                        descriptionText = MessageText.Create("V051.Detect.UnlistedBinary.LegacyCefDesc");
+                        configurationKind = SteamConfigurationRepair.LegacyCefBinary;
+                        canRemediate = true;
+                        suggestedActions = [SuggestedActionKind.RepairSteamConfiguration];
+                    }
+                    else if (signature.Status is SignatureStatus.Unavailable or SignatureStatus.Error)
+                    {
+                        severity = FindingSeverity.Medium;
+                        score = 55;
+                        titleText = MessageText.Create("V051.Detect.UnlistedBinary.UnavailableTitle");
+                    }
+                    else
+                    {
+                        severity = FindingSeverity.High;
+                        score = 82;
+                        titleText = MessageText.Create("V050.Detect.UnlistedBinary.Title");
+                    }
+                }
                 MessageText evidenceText = knownMalware
                     ? MessageText.Create("V050.Detect.UnlistedBinary.EvidenceKnownMalware",
                         known!.Id, signature.DetailText, sha256 ?? string.Empty)
@@ -741,20 +890,28 @@ public sealed partial class SteamSecurityScanner(RuleSet rules)
                 {
                     RuleId = "STEAM-UNLISTED-UNSIGNED-BINARY",
                     Category = FindingCategory.Steam,
-                    Severity = confirmedMalicious ? FindingSeverity.Critical : FindingSeverity.High,
-                    Score = confirmedMalicious ? 100 : 82,
+                    Severity = severity,
+                    Score = score,
                     TitleText = titleText,
-                    DescriptionText = MessageText.Create("V050.Detect.UnlistedBinary.Description"),
+                    DescriptionText = descriptionText,
                     Target = fullPath,
                     EvidenceText = evidenceText,
                     Sha256 = sha256,
-                    TargetSha256 = confirmedMalicious ? sha256 : null,
+                    TargetSha256 = canRemediate ? sha256 : null,
+                    ConfigurationKind = configurationKind,
                     IsKnownMalware = knownMalware,
-                    CanRemediate = confirmedMalicious,
+                    CanRemediate = canRemediate,
                     ReasonCode = !knownMalware && embeddedProof is not null ? SteamAlertEmbeddedEvidence.ReasonCode : null,
-                    SuggestedActions = confirmedMalicious
-                        ? [SuggestedActionKind.QuarantineFile]
-                        : [SuggestedActionKind.ReviewOnly]
+                    SuggestedActions = suggestedActions,
+                    FileSize = fileLength,
+                    FileLastWriteTimeUtc = metadata.LastWriteTimeUtc,
+                    PeFileVersion = metadata.FileVersion,
+                    PeProductName = metadata.ProductName,
+                    PeCompanyName = metadata.CompanyName,
+                    SignatureStatusName = signature.Status.ToString(),
+                    WinTrustErrorHex = signature.RawWinTrustStatus is int raw
+                        ? System.FormattableString.Invariant($"0x{raw:X8}")
+                        : null
                 });
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)

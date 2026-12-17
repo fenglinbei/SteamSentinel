@@ -1,5 +1,6 @@
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Models;
+using SteamSentinel.Core.Rules;
 
 namespace SteamSentinel.Core.Scanning;
 
@@ -9,7 +10,7 @@ public static class TrustProxyCorrelator
     public const string SourceKind = "trust-proxy-diagnostics";
     public const int MaximumRelations = 16384;
 
-    public static void Apply(ScanReport report, TrustProxyDiagnosticReport diagnostic)
+    public static void Apply(ScanReport report, TrustProxyDiagnosticReport diagnostic, RuleSet? rules = null)
     {
         report.TrustProxyDiagnostics = diagnostic;
         diagnostic.Relations.Clear();
@@ -111,6 +112,8 @@ public static class TrustProxyCorrelator
             });
         }
 
+        AddUnknownRootCaHints(report, diagnostic, rules);
+
         foreach (DiagnosticCheck check in diagnostic.Checks.Where(IsIncomplete))
         {
             report.Coverage = ScanCoverage.Partial;
@@ -145,4 +148,126 @@ public static class TrustProxyCorrelator
 
     private static bool HasReviewName(CertificateObservation certificate) => new[] { "mitmproxy", "help.steampowered.com", "store.steampowered.com" }
         .Any(name => certificate.Subject.Contains(name, StringComparison.OrdinalIgnoreCase) || certificate.Issuer.Contains(name, StringComparison.OrdinalIgnoreCase));
+
+    public const string UnknownRootCaRuleId = "CERTIFICATE-UNKNOWN-ROOT-CA";
+
+    /// <summary>
+    /// 常见公共根 CA / Windows 内置根证书的组织或名称片段（按单词边界、忽略大小写匹配主题）。
+    /// 仅用于抑制「未知自签根证书」信息级提示，不代表任何信任或放行决策；严禁加入 Ysnet、mitmproxy、steampowered.com 等。
+    /// </summary>
+    private static readonly string[] PublicRootCaNameFragments =
+    [
+        // Microsoft / Windows 自带根（含早期 Authenticode、时间戳与 Xbox Live IPsec 签发 CA）
+        "Microsoft", "MSFT", "Root Agency", "XBL Client IPsec Issuing CA", "XBL Server IPsec Issuing CA",
+        // 国际主流公共 CA
+        "DigiCert", "VeriSign", "Symantec", "GeoTrust", "thawte", "RapidSSL", "GlobalSign", "Sectigo", "COMODO",
+        "USERTrust", "AAA Certificate", "AddTrust", "UTN-USERFirst", "Entrust", "Go Daddy", "GoDaddy", "Starfield",
+        "Baltimore", "Amazon", "Google Trust Services", "GTS Root", "Internet Security Research Group", "ISRG",
+        "Digital Signature Trust", "IdenTrust", "QuoVadis", "Certum", "Unizeto", "Asseco", "Buypass", "Actalis",
+        "SwissSign", "T-TeleSec", "Deutsche Telekom", "D-TRUST", "Certigna", "Dhimyotis", "Apple", "Cisco",
+        "Cloudflare", "SSL.com", "SSL Corporation", "TeliaSonera", "Telia", "TrustCor", "Trustwave", "SecureTrust",
+        "XRamp", "AffirmTrust", "Equifax", "Network Solutions", "Certainly", "DFN-Verein", "NAVER", "Viking Cloud",
+        "emSign", "eMudhra", "E-Tugra", "HARICA", "Hellenic Academic", "Hongkong Post", "Izenpe", "Microsec",
+        "NetLock", "OISTE", "WISeKey", "SECOM", "Security Communication", "Atos", "certSIGN", "Disig", "Camerfirma",
+        "Firmaprofesional", "ACCV", "Staat der Nederlanden", "KISA", "Autoridad de Certificacion", "Certplus",
+        // 大中华区常见根
+        "Chunghwa", "TWCA", "TAIWAN-CA", "Government Root Certification Authority", "GDCA", "CFCA",
+        "China Financial Certification Authority", "WoSign", "CNNIC", "vTrus", "iTrusChina", "UniTrust", "BJCA", "SHECA"
+    ];
+
+    private static readonly Lazy<IReadOnlyList<KnownLocalCaHintRule>> EmbeddedLocalCaHints = new(() =>
+    {
+        try
+        {
+            RuleSet embedded = RuleLoader.LoadEmbedded();
+            return ActiveLocalCaHints(embedded);
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or IOException or System.Text.Json.JsonException or ArgumentException)
+        {
+            return [];
+        }
+    }, LazyThreadSafetyMode.ExecutionAndPublication);
+
+    private static IReadOnlyList<KnownLocalCaHintRule> ActiveLocalCaHints(RuleSet rules) => rules.KnownLocalCaHints
+        .Where(hint => hint is not null &&
+                       !string.IsNullOrWhiteSpace(hint.SubjectContains) &&
+                       !rules.RevokedRuleIds.Contains(hint.Id, StringComparer.OrdinalIgnoreCase))
+        .ToList();
+
+    /// <summary>
+    /// 对位于 Root 存储区、自签且声明为 CA、不属于常见公共根 / 已知本地 CA 提示 / 名称复核规则的证书，
+    /// 生成只读 Information 级提示。绝不提供删除动作。
+    /// </summary>
+    private static void AddUnknownRootCaHints(ScanReport report, TrustProxyDiagnosticReport diagnostic, RuleSet? rules)
+    {
+        Dictionary<string, CertificateStoreObservation> rootStores = diagnostic.CertificateStores
+            .Where(store => store.StoreName.Equals("Root", StringComparison.OrdinalIgnoreCase) && !string.IsNullOrEmpty(store.Id))
+            .GroupBy(store => store.Id, StringComparer.Ordinal)
+            .ToDictionary(group => group.Key, group => group.First(), StringComparer.Ordinal);
+        if (rootStores.Count == 0) return;
+
+        IReadOnlyList<KnownLocalCaHintRule> hints = rules is not null ? ActiveLocalCaHints(rules) : EmbeddedLocalCaHints.Value;
+        IEnumerable<CertificateObservation> candidates = diagnostic.Certificates.Where(certificate =>
+            rootStores.ContainsKey(certificate.StoreObservationId) &&
+            certificate.IsCertificateAuthority == true &&
+            certificate.SubjectEqualsIssuer &&
+            !string.IsNullOrWhiteSpace(certificate.Subject) &&
+            !HasReviewName(certificate) &&
+            !MatchesKnownLocalCaHint(certificate, hints) &&
+            !IsCommonPublicRootCa(certificate.Subject));
+
+        foreach (IGrouping<string, CertificateObservation> group in candidates
+            .GroupBy(c => string.IsNullOrEmpty(c.DerSha256) ? c.Id : c.DerSha256, StringComparer.OrdinalIgnoreCase))
+        {
+            CertificateObservation[] certificates = group.ToArray();
+            CertificateObservation first = certificates[0];
+            string storeLabel = string.Join(", ", certificates
+                .Select(c => rootStores[c.StoreObservationId])
+                .Select(store => $"{store.Scope}/{store.StoreName}")
+                .Distinct(StringComparer.OrdinalIgnoreCase));
+            report.Findings.Add(new()
+            {
+                RuleId = UnknownRootCaRuleId,
+                Category = FindingCategory.Certificate,
+                Severity = FindingSeverity.Information,
+                Score = 5,
+                TitleText = MessageText.Create("V051.Detect.Cert.UnknownRootCaTitle"),
+                Target = first.Subject,
+                Sha256 = string.IsNullOrEmpty(first.DerSha256) ? null : first.DerSha256,
+                DescriptionText = MessageText.Create("V051.Detect.Cert.UnknownRootCaDesc"),
+                EvidenceText = MessageText.Create("V051.Detect.Cert.UnknownRootCaEvidence", first.Subject, first.Sha1Thumbprint, storeLabel),
+                HandlingReason = FindingHandlingReason.InsufficientEvidence,
+                CanRemediate = false,
+                IsKnownMalware = false,
+                SuggestedActions = [SuggestedActionKind.ReviewOnly],
+                SourceKind = SourceKind,
+                DiagnosticObservationIds = certificates.Select(c => c.Id).ToList()
+            });
+        }
+    }
+
+    private static bool MatchesKnownLocalCaHint(CertificateObservation certificate, IReadOnlyList<KnownLocalCaHintRule> hints) =>
+        hints.Any(hint => certificate.Subject.Contains(hint.SubjectContains.Trim(), StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>按单词边界判断主题是否属于常见公共根 CA（避免「Entrust」误匹配「Ysnet Trust」之类的子串碰撞）。</summary>
+    internal static bool IsCommonPublicRootCa(string? subject)
+    {
+        if (string.IsNullOrWhiteSpace(subject)) return false;
+        foreach (string fragment in PublicRootCaNameFragments)
+        {
+            int start = 0;
+            while (start <= subject.Length - fragment.Length)
+            {
+                int index = subject.IndexOf(fragment, start, StringComparison.OrdinalIgnoreCase);
+                if (index < 0) break;
+                int end = index + fragment.Length;
+                bool leftBoundary = index == 0 || !char.IsLetterOrDigit(subject[index - 1]);
+                bool rightBoundary = end >= subject.Length || !char.IsLetterOrDigit(subject[end]);
+                if (leftBoundary && rightBoundary) return true;
+                start = index + 1;
+            }
+        }
+
+        return false;
+    }
 }

@@ -25,7 +25,7 @@ public sealed class TrustProxyDiagnosticScanner
     { _proxies = proxies; _certificates = certificates; _userSid = userSid; }
 
     public void Collect(ScanReport report, IProgress<ScanProgress>? progress = null,
-        CancellationToken cancellationToken = default, DiagnosticScanLimits? limits = null)
+        CancellationToken cancellationToken = default, DiagnosticScanLimits? limits = null, RuleSet? rules = null)
     {
         limits ??= new();
         string sid;
@@ -57,7 +57,7 @@ public sealed class TrustProxyDiagnosticScanner
             new() { NameText = MessageText.Create("Backend.Core.TrustProxyDiagnosticScanner.Collect.19"), Status = DiagnosticReadStatus.NotChecked, Required = false, DetailText = MessageText.Create("Backend.Core.TrustProxyDiagnosticScanner.Collect.20") }
         ]);
         diagnostic.CompletedAtUtc = DateTimeOffset.UtcNow;
-        TrustProxyCorrelator.Apply(report, diagnostic);
+        TrustProxyCorrelator.Apply(report, diagnostic, rules);
     }
 
     private static void RunCollector(Action<TrustProxyDiagnosticReport, DiagnosticScanLimits, CancellationToken> collector,
