@@ -495,12 +495,26 @@ internal static partial class Program
                 new SingleInstanceCommand(SingleInstanceCommandKind.Inspect, inspectTarget),
                 TimeSpan.FromSeconds(2));
 
-            await twoCommandsReceived.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            bool allReceived = false;
+            if (showForwarded && inspectForwarded)
+            {
+                try
+                {
+                    await twoCommandsReceived.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    allReceived = true;
+                }
+                catch (TimeoutException)
+                {
+                    allReceived = false;
+                }
+            }
+
             SingleInstanceCommand[] list = received.ToArray();
 
             Check("V050 SingleInstanceIpc Show 与 Inspect 命令在 2 秒内成功转发并标准化本地路径",
                 showForwarded &&
                 inspectForwarded &&
+                allReceived &&
                 list.Length == 2 &&
                 list[0] == new SingleInstanceCommand(SingleInstanceCommandKind.Show, null) &&
                 list[1] == new SingleInstanceCommand(SingleInstanceCommandKind.Inspect, Path.GetFullPath(inspectTarget)));
@@ -529,6 +543,37 @@ internal static partial class Program
 
             Check("V050 SingleInstanceIpc 序列化端同样拒绝超限与不安全路径命令",
                 clientRejectsOversize && clientRejectsUnc);
+
+            const string expectedSid = "S-1-5-21-1000-2000-3000-1001";
+            bool identityMatrixOk =
+                SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 1, expectedSid) &&
+                SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 1, expectedSid.ToLowerInvariant()) &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(0, 1, expectedSid, 1, expectedSid) &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 2, expectedSid) &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, null, expectedSid) &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 1, "S-1-5-21-1000-2000-3000-1002") &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 1, null) &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, expectedSid, 1, "   ") &&
+                !SingleInstanceIpc.IsPeerIdentityAllowed(1234, 1, "   ", 1, expectedSid);
+
+            Check("V050 SingleInstanceIpc IsPeerIdentityAllowed 严格核验 PID、Session 与 TokenUser SID 边界矩阵",
+                identityMatrixOk);
+
+            int beforeRejectedServerCount = received.Count;
+            bool verifyServerCalled = false;
+            bool rejectedServerForward = await SingleInstanceIpc.TryForwardToRunningInstanceAsync(
+                new SingleInstanceCommand(SingleInstanceCommandKind.Show),
+                pipeName,
+                TimeSpan.FromSeconds(2),
+                handle =>
+                {
+                    verifyServerCalled = handle is { IsInvalid: false, IsClosed: false };
+                    return false;
+                });
+            await Task.Delay(100);
+
+            Check("V050 SingleInstanceIpc 客户端对端校验失败时立即中止转发且服务端零接收",
+                verifyServerCalled && !rejectedServerForward && received.Count == beforeRejectedServerCount);
         }
 
         // 释放后：新实例可重新抢占互斥体，且无服务端监听时转发安全超时返回 false
@@ -541,6 +586,40 @@ internal static partial class Program
 
         Check("V050 SingleInstanceIpc DisposeAsync 释放互斥体与管道后支持重新抢占且无服务时返回 false",
             canReacquire && !forwardWhenNoServer);
+
+        string rejectClientMutex = $"Local\\SteamSentinel.P4RejectTest.{Guid.NewGuid():N}";
+        string rejectClientPipe = $"SteamSentinel.P4RejectPipe.{Guid.NewGuid():N}";
+        int rejectedClientCallbackCount = 0;
+        TaskCompletionSource<bool> verifierSawValidHandle = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        await using (SingleInstanceIpc rejectingServer = new(
+            rejectClientMutex,
+            rejectClientPipe,
+            handle =>
+            {
+                verifierSawValidHandle.TrySetResult(handle is { IsInvalid: false, IsClosed: false });
+                return false;
+            }))
+        {
+            rejectingServer.StartServer(_ => Interlocked.Increment(ref rejectedClientCallbackCount));
+            bool forwardedToRejectingServer = await SingleInstanceIpc.TryForwardToRunningInstanceAsync(
+                new SingleInstanceCommand(SingleInstanceCommandKind.Show),
+                rejectClientPipe,
+                TimeSpan.FromSeconds(2));
+            bool verifierInvoked = false;
+            try
+            {
+                verifierInvoked = await verifierSawValidHandle.Task.WaitAsync(TimeSpan.FromSeconds(1));
+            }
+            catch (TimeoutException)
+            {
+                verifierInvoked = false;
+            }
+
+            await Task.Delay(100);
+
+            Check("V050 SingleInstanceIpc 服务端对端校验失败时静默断开且不触发回调也不返回 0x06",
+                verifierInvoked && !forwardedToRejectingServer && Volatile.Read(ref rejectedClientCallbackCount) == 0);
+        }
     }
 
     private static async Task TestRestrictedWorkerPriorityAsync(string workDir)
