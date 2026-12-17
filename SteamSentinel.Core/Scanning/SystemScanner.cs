@@ -352,31 +352,8 @@ public sealed partial class SystemScanner
                     {
                         report.Metrics.PersistenceItemsVisited++;
                         string value = key.GetValue(valueName)?.ToString() ?? string.Empty;
-                        bool knownName = _rules.KnownRunValueNames.Contains(valueName, StringComparer.OrdinalIgnoreCase);
-                        bool knownIndicator = ContainsKnownIndicator(value);
-                        bool confirmed = IsConfirmedRunIndicator(valueName, value);
-                        if (!knownName && !knownIndicator) continue;
-
-                        report.Findings.Add(new Finding
-                        {
-                            RuleId = "PERSISTENCE-RUN-KNOWN",
-                            Category = FindingCategory.Persistence,
-                            Severity = confirmed ? FindingSeverity.Critical : FindingSeverity.High,
-                            Score = confirmed ? 100 : 75,
-                            TitleText = MessageText.Create("Backend.Core.SystemScanner.ScanRunKeys.01"),
-                            DescriptionText = $"{hiveName}\\{keyPath}\\{valueName}",
-                            Target = value,
-                            EvidenceText = value,
-                            RegistryHive = hiveName.StartsWith("HKCU", StringComparison.Ordinal) ? "HKCU" : "HKLM",
-                            RegistryView = view.ToString(),
-                            RegistryKey = keyPath,
-                            RegistryValueName = valueName,
-                            IsKnownMalware = confirmed,
-                            CanRemediate = knownName,
-                            SuggestedActions = knownName
-                                ? [SuggestedActionKind.RemoveRegistryValue, SuggestedActionKind.BlockKnownDomains]
-                                : [SuggestedActionKind.ReviewOnly]
-                        });
+                        if (InspectRunEntry(hiveName, view, keyPath, valueName, value) is { } finding)
+                            report.Findings.Add(finding);
                     }
                 }
                 catch
@@ -384,6 +361,218 @@ public sealed partial class SystemScanner
                     // A single inaccessible registry view should not abort scanning.
                 }
             }
+    }
+
+    /// <summary>
+    /// 评估单条 Run/RunOnce 注册表自启动项；仅当 HKCU\...\Run\SteamSentinelTray 的命令行严格为
+    /// 单一加引号本机安全 SteamSentinel.exe + --tray（无链接/管道/重定向/额外参数且位于受信任本地安全目录或有效产品二进制）时才放行。
+    /// </summary>
+    internal Finding? InspectRunEntry(
+        string hiveName,
+        RegistryView view,
+        string keyPath,
+        string valueName,
+        string value,
+        string? trustedProductDirectoryOverride = null)
+    {
+        if (IsLegitimateTrayAutoStartEntry(hiveName, keyPath, valueName, value, trustedProductDirectoryOverride) &&
+            TryParseLegitimateTrayCommand(value, out string trayExePath) &&
+            !(TryHashSafeLocalFile(trayExePath) is { } trayHash &&
+              _hashRules.TryGetValue(trayHash, out HashRule? trayMalwareRule) &&
+              trayMalwareRule.Malware))
+        {
+            return null;
+        }
+
+        bool knownName = _rules.KnownRunValueNames.Contains(valueName, StringComparer.OrdinalIgnoreCase);
+        bool knownIndicator = ContainsKnownIndicator(value);
+        bool confirmed = IsConfirmedRunIndicator(valueName, value);
+        if (!knownName && !knownIndicator) return null;
+
+        return new Finding
+        {
+            RuleId = "PERSISTENCE-RUN-KNOWN",
+            Category = FindingCategory.Persistence,
+            Severity = confirmed ? FindingSeverity.Critical : FindingSeverity.High,
+            Score = confirmed ? 100 : 75,
+            TitleText = MessageText.Create("Backend.Core.SystemScanner.ScanRunKeys.01"),
+            DescriptionText = $"{hiveName}\\{keyPath}\\{valueName}",
+            Target = value,
+            EvidenceText = value,
+            RegistryHive = hiveName.StartsWith("HKCU", StringComparison.Ordinal) ? "HKCU" : "HKLM",
+            RegistryView = view.ToString(),
+            RegistryKey = keyPath,
+            RegistryValueName = valueName,
+            IsKnownMalware = confirmed,
+            CanRemediate = knownName,
+            SuggestedActions = knownName
+                ? [SuggestedActionKind.RemoveRegistryValue, SuggestedActionKind.BlockKnownDomains]
+                : [SuggestedActionKind.ReviewOnly]
+        };
+    }
+
+    /// <summary>
+    /// 校验自启动项是否为合法的 SteamSentinelTray 托盘启动配置，绝不仅凭值名放行伪装恶意命令行。
+    /// </summary>
+    public static bool IsLegitimateTrayAutoStartEntry(
+        string hiveName,
+        string keyPath,
+        string valueName,
+        string value) =>
+        IsLegitimateTrayAutoStartEntry(hiveName, keyPath, valueName, value, trustedProductDirectoryOverride: null);
+
+    internal static bool IsLegitimateTrayAutoStartEntry(
+        string hiveName,
+        string keyPath,
+        string valueName,
+        string value,
+        string? trustedProductDirectoryOverride)
+    {
+        if (!hiveName.Equals("HKCU", StringComparison.OrdinalIgnoreCase) ||
+            !keyPath.Equals(@"Software\Microsoft\Windows\CurrentVersion\Run", StringComparison.OrdinalIgnoreCase) ||
+            !valueName.Equals("SteamSentinelTray", StringComparison.OrdinalIgnoreCase))
+        {
+            return false;
+        }
+
+        if (!TryParseLegitimateTrayCommand(value, out string fullExecutablePath))
+        {
+            return false;
+        }
+
+        return IsTrustedLocalTrayExecutable(fullExecutablePath, trustedProductDirectoryOverride);
+    }
+
+    private static bool TryParseLegitimateTrayCommand(string? command, out string fullExecutablePath)
+    {
+        fullExecutablePath = string.Empty;
+        if (string.IsNullOrWhiteSpace(command) || command.Length > 2048)
+        {
+            return false;
+        }
+
+        // 严禁命令行中出现环境变量占位、换行、空字符及任何命令链接/管道/重定向元字符
+        if (command.IndexOfAny(['\r', '\n', '\0', '%', '&', '|', '<', '>', ';', '`', '$', '^']) >= 0)
+        {
+            return false;
+        }
+
+        string trimmed = command.Trim();
+        if (trimmed.Length < 10 || trimmed[0] != '"')
+        {
+            return false;
+        }
+
+        int closeQuote = trimmed.IndexOf('"', 1);
+        if (closeQuote <= 1)
+        {
+            return false;
+        }
+
+        string remainder = trimmed[(closeQuote + 1)..];
+        if (remainder.Length < 7 ||
+            remainder.Contains('"', StringComparison.Ordinal) ||
+            remainder[0] is not (' ' or '\t') ||
+            !remainder.Trim().Equals("--tray", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        string rawExePath = trimmed[1..closeQuote];
+        if (string.IsNullOrWhiteSpace(rawExePath) ||
+            !Path.IsPathFullyQualified(rawExePath) ||
+            rawExePath.StartsWith(@"\\", StringComparison.Ordinal) ||
+            !Validation.IsSafeExactTarget(rawExePath) ||
+            !ContentDiscovery.IsLocalSafePath(rawExePath) ||
+            Validation.ContainsReparsePoint(rawExePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(rawExePath);
+            if (!Path.GetFileName(full).Equals("SteamSentinel.exe", StringComparison.OrdinalIgnoreCase) ||
+                !File.Exists(full) ||
+                Directory.Exists(full))
+            {
+                return false;
+            }
+
+            fullExecutablePath = full;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsTrustedLocalTrayExecutable(string fullExecutablePath, string? trustedProductDirectoryOverride)
+    {
+        try
+        {
+            using FileStream stream = RelatedArtifactReader.Open(fullExecutablePath);
+            string? exeDirRaw = Path.GetDirectoryName(fullExecutablePath);
+            if (string.IsNullOrWhiteSpace(exeDirRaw))
+            {
+                return false;
+            }
+
+            string exeDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(exeDirRaw));
+            if (!string.IsNullOrWhiteSpace(trustedProductDirectoryOverride))
+            {
+                string overrideDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(trustedProductDirectoryOverride));
+                if (exeDir.Equals(overrideDir, StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            string currentAppDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(AppContext.BaseDirectory));
+            if (exeDir.Equals(currentAppDir, StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(Path.Combine(exeDir, "SteamSentinel.dll")))
+            {
+                return true;
+            }
+
+            string[] programFilesRoots =
+            [
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+                Environment.GetFolderPath(Environment.SpecialFolder.ProgramFilesX86)
+            ];
+            if (programFilesRoots.Where(r => !string.IsNullOrWhiteSpace(r)).Any(r => IsWithin(exeDir, r)) &&
+                InstallationSecurity.CheckAcl(new DirectoryInfo(exeDir)).IsProtected &&
+                InstallationSecurity.CheckAcl(new FileInfo(fullExecutablePath)).IsProtected)
+            {
+                return true;
+            }
+
+            if (InstallationSecurity.Evaluate(exeDir, InstallationVerificationDepth.Fast).CanRemediate)
+            {
+                return true;
+            }
+
+            SignatureResult sig = AuthenticodeVerifier.VerifyOffline(fullExecutablePath, stream.SafeFileHandle);
+            bool validProductSignature = sig.Status == SignatureStatus.Valid ||
+                (sig.IsUntrustedRootOnly &&
+                 string.Equals(sig.SignerThumbprint, Rules.RulePackageManager.SigningKeyId, StringComparison.OrdinalIgnoreCase));
+            if (validProductSignature)
+            {
+                FileVersionInfo versionInfo = FileVersionInfo.GetVersionInfo(fullExecutablePath);
+                if (!string.IsNullOrWhiteSpace(versionInfo.ProductName) &&
+                    versionInfo.ProductName.StartsWith("SteamSentinel", StringComparison.OrdinalIgnoreCase))
+                {
+                    return true;
+                }
+            }
+
+            return false;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or Win32Exception or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
     }
 
     private async Task ScanTaskFilesAsync(ScanReport report, CancellationToken cancellationToken)

@@ -290,6 +290,7 @@ internal static partial class Program
         new("V050Phase1Rules", false, false, 15, (r, _) => TestV050Phase1RulesAsync(r)),
         new("V050Phase2Telemetry", false, false, 15, (r, _) => TestV050Phase2TelemetryAsync(r)),
         new("V050Phase3Services", false, false, 15, (r, _) => TestV050Phase3ServicesAsync(r)),
+        new("V050Phase4Guard", false, false, 15, (r, rules) => TestV050Phase4GuardAsync(r, rules)),
         new("SelfTestHarness", false, false, 5, (_, _) =>
         {
             TestSelfTestHarnessContracts();

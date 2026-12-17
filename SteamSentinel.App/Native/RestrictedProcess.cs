@@ -1,5 +1,6 @@
 using SteamSentinel.Core.Reporting;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Security.Principal;
 using System.Text;
@@ -55,8 +56,13 @@ internal sealed class RestrictedProcess : IDisposable
         }
     }
 
-    public static RestrictedProcess Start(string executable, string workingDirectory, JobObject job)
+    public static RestrictedProcess Start(
+        string executable,
+        string workingDirectory,
+        JobObject job,
+        ProcessPriorityClass? priorityClass = null)
     {
+        uint priorityFlag = ResolveCreationPriorityFlag(priorityClass);
         string fullExecutable = Path.GetFullPath(executable);
         string fullWorkingDirectory = Path.GetFullPath(workingDirectory);
         Directory.CreateDirectory(fullWorkingDirectory);
@@ -111,7 +117,7 @@ internal sealed class RestrictedProcess : IDisposable
                 AttributeList = attributes
             };
             StringBuilder commandLine = new($"\"{fullExecutable}\"");
-            uint flags = CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment | 0x00080000;
+            uint flags = CreateSuspended | CreateNoWindow | CreateUnicodeEnvironment | 0x00080000 | priorityFlag;
             if (!CreateProcessAsUser(
                     restrictedToken,
                     fullExecutable,
@@ -184,6 +190,30 @@ internal sealed class RestrictedProcess : IDisposable
         // Query the original handle, never reopen a possibly exited/reused PID.
         while (!HasExited) await Task.Delay(25, cancellationToken).ConfigureAwait(false);
     }
+
+    /// <summary>查询当前受限子进程句柄对应的进程优先级类别。</summary>
+    internal ProcessPriorityClass GetProcessPriorityClass()
+    {
+        uint raw = GetPriorityClass(_processHandle);
+        if (raw == 0)
+        {
+            throw new Win32Exception(Marshal.GetLastWin32Error());
+        }
+
+        return (ProcessPriorityClass)raw;
+    }
+
+    /// <summary>将可选进程优先级类别映射为 CreateProcessAsUser 的创建标志位（默认返回 0 以保持原有继承行为）。</summary>
+    internal static uint ResolveCreationPriorityFlag(ProcessPriorityClass? priorityClass) => priorityClass switch
+    {
+        null => 0,
+        ProcessPriorityClass.Normal => 0x00000020,
+        ProcessPriorityClass.Idle => 0x00000040,
+        ProcessPriorityClass.High => 0x00000080,
+        ProcessPriorityClass.BelowNormal => 0x00004000,
+        ProcessPriorityClass.AboveNormal => 0x00008000,
+        _ => throw new ArgumentOutOfRangeException(nameof(priorityClass), priorityClass, "不支持的受限子进程优先级类别。")
+    };
 
     public void Kill()
     {
@@ -614,6 +644,9 @@ internal sealed class RestrictedProcess : IDisposable
 
     [DllImport("kernel32.dll")]
     private static extern IntPtr LocalFree(IntPtr memory);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern uint GetPriorityClass(SafeKernelHandle process);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     [return: MarshalAs(UnmanagedType.Bool)]

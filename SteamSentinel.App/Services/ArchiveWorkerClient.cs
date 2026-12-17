@@ -13,9 +13,19 @@ internal sealed class ArchiveWorkerClient
 {
     private static readonly JsonSerializerOptions CompactJson = new(JsonFile.Options) { WriteIndented = false };
     private readonly string? _workerPathOverride;
+    private readonly ProcessPriorityClass? _defaultPriorityClass;
 
-    public ArchiveWorkerClient(string? workerPathOverride = null) =>
+    public ArchiveWorkerClient(string? workerPathOverride = null)
+        : this(workerPathOverride, defaultPriorityClass: null)
+    {
+    }
+
+    /// <summary>构造隔离归档扫描客户端，可按需配置默认子进程优先级（如 BelowNormal）。</summary>
+    internal ArchiveWorkerClient(string? workerPathOverride, ProcessPriorityClass? defaultPriorityClass)
+    {
         _workerPathOverride = workerPathOverride;
+        _defaultPriorityClass = defaultPriorityClass;
+    }
 
     internal static TimeSpan? HardTimeoutOverride { get; set; }
 
@@ -73,12 +83,22 @@ internal sealed class ArchiveWorkerClient
         ExcludedRoots = [.. o.ExcludedRoots]
     };
 
-    public async Task<ScanReport> RunAsync(
+    public Task<ScanReport> RunAsync(
         ScanOptions options,
         Func<ArchivePasswordRequest, CancellationToken, Task<ArchivePasswordResponse>> passwordCallback,
         IProgress<ScanProgress>? progress,
         CancellationToken cancellationToken,
-        Func<ScanResourceProposal, CancellationToken, Task<ScanLimitResponse>>? resourceCallback = null)
+        Func<ScanResourceProposal, CancellationToken, Task<ScanLimitResponse>>? resourceCallback = null) =>
+        RunAsync(options, passwordCallback, progress, cancellationToken, resourceCallback, priorityClass: null);
+
+    /// <summary>以可选指定进程优先级启动受限低完整性 Worker 执行内容扫描。</summary>
+    internal async Task<ScanReport> RunAsync(
+        ScanOptions options,
+        Func<ArchivePasswordRequest, CancellationToken, Task<ArchivePasswordResponse>> passwordCallback,
+        IProgress<ScanProgress>? progress,
+        CancellationToken cancellationToken,
+        Func<ScanResourceProposal, CancellationToken, Task<ScanLimitResponse>>? resourceCallback,
+        ProcessPriorityClass? priorityClass)
     {
         ContainerRequestValidation.Validate(options);
         _ = ScanHardTimeout(options);
@@ -132,7 +152,11 @@ internal sealed class ArchiveWorkerClient
         try
         {
             using JobObject job = new(options.MaximumWorkerMemoryBytes);
-            using RestrictedProcess worker = RestrictedProcess.Start(workerPath, workingDirectory, job);
+            using RestrictedProcess worker = RestrictedProcess.Start(
+                workerPath,
+                workingDirectory,
+                job,
+                priorityClass ?? _defaultPriorityClass);
             ScanReport report = producedReport = await RunProtocolAsync(worker, workerOptions, passwordCallback, progress, cancellationToken,
                 job, workingDirectory, preflight, resourceCallback).ConfigureAwait(false);
             PreserveSettings(report);

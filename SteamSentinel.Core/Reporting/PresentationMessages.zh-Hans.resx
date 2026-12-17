@@ -12347,4 +12347,30 @@ DER SHA-256：{3}
   <data name="V050.Ui.StopLoss.AccountRecentTag" xml:space="preserve"><value> [最近登录]</value></data>
   <data name="V050.Ui.StopLoss.NoAccounts" xml:space="preserve"><value>未读取到本地 loginusers.vdf 账号记录</value></data>
   <data name="V050.Ui.StopLoss.ChecklistProgress" xml:space="preserve"><value>止损核对进度：已完成 {0}/{1} 项</value></data>
+  <data name="V050.Guard.SettingsFileTooLarge" xml:space="preserve"><value>哨兵守护配置文件大小超过了 {0} KiB 上限。</value></data>
+  <data name="V050.Guard.InvalidSettingsFormat" xml:space="preserve"><value>哨兵守护配置文件格式或架构版本无效。</value></data>
+  <data name="V050.Guard.UnsafeLocalPath" xml:space="preserve"><value>目标路径“{0}”不是安全的本地路径或包含不安全的重解析点。</value></data>
+  <data name="V050.Guard.ContextMenu.Inspect" xml:space="preserve"><value>用 SteamSentinel 沙箱预检</value></data>
+  <data name="V050.Guard.InvalidLauncherPath" xml:space="preserve"><value>启动器路径“{0}”无效、不存在、包含重解析点或未指向合法的 SteamSentinel.exe。</value></data>
+  <data name="V050.Guard.InvalidRegistryPrefix" xml:space="preserve"><value>注册表根前缀“{0}”格式无效。</value></data>
+  <data name="V050.Guard.IpcPayloadTooLarge" xml:space="preserve"><value>单实例 IPC 控制消息大小超过了 {0} KiB 上限。</value></data>
+  <data name="V050.Guard.IpcInvalidCommand" xml:space="preserve"><value>单实例 IPC 命令格式或目标路径无效。</value></data>
+  <data name="V050.Guard.Alert.SteamCfgTitle" xml:space="preserve"><value>检测到异常 Steam 禁更配置改动 (steam.cfg)</value></data>
+  <data name="V050.Guard.Alert.SteamCfgDetail" xml:space="preserve"><value>检测到 {0} 中写入了禁止更新或强制离线配置（SHA-256={1}）。</value></data>
+  <data name="V050.Guard.Alert.DebugMarkerTitle" xml:space="preserve"><value>检测到 Steam 远程调试标记文件</value></data>
+  <data name="V050.Guard.Alert.DebugMarkerDetail" xml:space="preserve"><value>检测到远程调试标记文件被创建或修改：{0}（SHA-256={1}）。</value></data>
+  <data name="V050.Guard.Alert.ClientBinaryTamperedTitle" xml:space="preserve"><value>Steam 主程序数字签名校验失败</value></data>
+  <data name="V050.Guard.Alert.ClientBinaryTamperedDetail" xml:space="preserve"><value>{0} 处的 steam.exe 未通过 Valve 可信签名校验（{1}；SHA-256={2}）。</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryTitle" xml:space="preserve"><value>Steam 敏感目录出现未清单无签名侧载二进制</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryMalwareTitle" xml:space="preserve"><value>Steam 敏感目录拦截到已确认恶意组件</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryDetail" xml:space="preserve"><value>可疑二进制文件 {0} 不在官方安装清单内且未通过可信签名校验（{1}；SHA-256={2}）。</value></data>
+  <data name="V050.Guard.Alert.UiTamperedTitle" xml:space="preserve"><value>检测到 Steam 界面脚本或样式可疑篡改</value></data>
+  <data name="V050.Guard.Alert.UiTamperedDetail" xml:space="preserve"><value>检测到 {0} 存在异常篡改特征：{1}（SHA-256={2}）。</value></data>
+  <data name="V050.Guard.Alert.IfeoHijackTitle" xml:space="preserve"><value>检测到 Steam 主程序 IFEO 调试器映像劫持</value></data>
+  <data name="V050.Guard.Alert.IfeoHijackDetail" xml:space="preserve"><value>检测到新增或变更的 IFEO Debugger 劫持项 {0}：{1}</value></data>
+  <data name="V050.Guard.Alert.RunKeyTitle" xml:space="preserve"><value>检测到命中高危规则的自启动 Run 注册表项</value></data>
+  <data name="V050.Guard.Alert.RunKeyDetail" xml:space="preserve"><value>注册表自启动项 {0} 命中已知威胁特征：{1}</value></data>
+  <data name="V050.Guard.Alert.FindingDescription" xml:space="preserve"><value>由 SteamSentinel 主动守护实时发现（仅只读核验与告警，未自动修改或删除文件）。</value></data>
+  <data name="V050.Guard.Alert.WorkshopTitle" xml:space="preserve"><value>在新增或更新的工坊/Mod 中检出高危风险：{0}</value></data>
+  <data name="V050.Guard.Alert.WorkshopDetail" xml:space="preserve"><value>增量沙箱预检发现 {0} 项高危或确认恶意证据；首要命中规则 {1}（目标：{2}）。</value></data>
 </root>

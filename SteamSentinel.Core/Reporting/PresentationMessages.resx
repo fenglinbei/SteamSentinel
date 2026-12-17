@@ -12347,4 +12347,30 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Ui.StopLoss.AccountRecentTag" xml:space="preserve"><value> [recent]</value></data>
   <data name="V050.Ui.StopLoss.NoAccounts" xml:space="preserve"><value>No local loginusers.vdf account records found</value></data>
   <data name="V050.Ui.StopLoss.ChecklistProgress" xml:space="preserve"><value>Checklist progress: {0}/{1} completed</value></data>
+  <data name="V050.Guard.SettingsFileTooLarge" xml:space="preserve"><value>Guard settings file exceeds the {0} KiB size limit.</value></data>
+  <data name="V050.Guard.InvalidSettingsFormat" xml:space="preserve"><value>The guard settings file format or schema version is invalid.</value></data>
+  <data name="V050.Guard.UnsafeLocalPath" xml:space="preserve"><value>Target path '{0}' is not a safe local path or contains an unsafe reparse point.</value></data>
+  <data name="V050.Guard.ContextMenu.Inspect" xml:space="preserve"><value>Inspect in SteamSentinel Sandbox</value></data>
+  <data name="V050.Guard.InvalidLauncherPath" xml:space="preserve"><value>The launcher path '{0}' is invalid, missing, a reparse point, or does not point to SteamSentinel.exe.</value></data>
+  <data name="V050.Guard.InvalidRegistryPrefix" xml:space="preserve"><value>The registry key root prefix '{0}' is invalid.</value></data>
+  <data name="V050.Guard.IpcPayloadTooLarge" xml:space="preserve"><value>Single-instance IPC message exceeds the {0} KiB limit.</value></data>
+  <data name="V050.Guard.IpcInvalidCommand" xml:space="preserve"><value>The single-instance IPC command or target path is invalid.</value></data>
+  <data name="V050.Guard.Alert.SteamCfgTitle" xml:space="preserve"><value>Abnormal Steam update-suppression configuration detected (steam.cfg)</value></data>
+  <data name="V050.Guard.Alert.SteamCfgDetail" xml:space="preserve"><value>Suspicious update-suppression or offline setting modified in {0} (SHA-256={1}).</value></data>
+  <data name="V050.Guard.Alert.DebugMarkerTitle" xml:space="preserve"><value>Steam remote debugging marker file detected</value></data>
+  <data name="V050.Guard.Alert.DebugMarkerDetail" xml:space="preserve"><value>A remote debugging marker was created or modified at {0} (SHA-256={1}).</value></data>
+  <data name="V050.Guard.Alert.ClientBinaryTamperedTitle" xml:space="preserve"><value>Steam client executable signature verification failed</value></data>
+  <data name="V050.Guard.Alert.ClientBinaryTamperedDetail" xml:space="preserve"><value>steam.exe at {0} failed trusted Valve signature verification ({1}; SHA-256={2}).</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryTitle" xml:space="preserve"><value>Unlisted or untrusted binary detected in Steam directory</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryMalwareTitle" xml:space="preserve"><value>Confirmed malicious binary detected in Steam directory</value></data>
+  <data name="V050.Guard.Alert.UnlistedBinaryDetail" xml:space="preserve"><value>Unexpected PE {0} is not in the official Steam manifest and failed trusted signature verification ({1}; SHA-256={2}).</value></data>
+  <data name="V050.Guard.Alert.UiTamperedTitle" xml:space="preserve"><value>Suspicious Steam UI script or style tampering detected</value></data>
+  <data name="V050.Guard.Alert.UiTamperedDetail" xml:space="preserve"><value>Unexpected modification with tampering indicators in {0}: {1} (SHA-256={2}).</value></data>
+  <data name="V050.Guard.Alert.IfeoHijackTitle" xml:space="preserve"><value>Steam executable IFEO Debugger hijack detected</value></data>
+  <data name="V050.Guard.Alert.IfeoHijackDetail" xml:space="preserve"><value>A new or modified IFEO Debugger entry was found at {0}: {1}</value></data>
+  <data name="V050.Guard.Alert.RunKeyTitle" xml:space="preserve"><value>Suspicious startup Run registry entry detected</value></data>
+  <data name="V050.Guard.Alert.RunKeyDetail" xml:space="preserve"><value>Registry entry {0} matches known threat indicators: {1}</value></data>
+  <data name="V050.Guard.Alert.FindingDescription" xml:space="preserve"><value>Detected in real time by SteamSentinel active guard without modifying files.</value></data>
+  <data name="V050.Guard.Alert.WorkshopTitle" xml:space="preserve"><value>High-risk threat detected in downloaded Mod: {0}</value></data>
+  <data name="V050.Guard.Alert.WorkshopDetail" xml:space="preserve"><value>Incremental sandbox scan found {0} high-risk finding(s); primary rule {1} on {2}.</value></data>
 </root>
