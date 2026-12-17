@@ -1,5 +1,34 @@
 # Changelog
 
+## [0.5.1] - 2026-12-17
+
+- **中央版本升级至 `0.5.1` 与 Schema v3 规则架构（`RuleModels` / `RuleLoader` / `RulePackageManager` / `default-rules.json` / `publish-rules.ps1` / `new-rule-package.ps1`）**：
+  - `Directory.Build.props`、4 个清单文件（`SteamSentinel.App` / `SteamSentinel.Broker` / `SteamSentinel.SelfTest` / `native/SteamSentinel.WorkerHost.manifest`）、`installer/SteamSentinel.iss`、`CloudTelemetryClient` 回退版本与 `V0117ReleaseTests` 统一升级至 `0.5.1`；
+  - 规则包载荷新增 **Schema v3**（仅 `0.5.1+` 引擎解析），引入 `VerifiedSteamBinaryHashes`（官方验证 Steam 二进制哈希白名单）与 `KnownLocalCaHints`（常见本地自签 CA 提示列表）；内置 `default-rules.json` 升级至 `schemaVersion = "3"`（基线规则版本保持 `2026.12.13.1`，既有恶意规则不变，预置 `10` 条常见本地 CA 提示、`verifiedSteamBinaryHashes` 保持为空）；
+  - 严格保持与 `0.5.0` 客户端的 **向下兼容**：外层签名信封封顶 `schemaVersion = min(SchemaVersion, 2)`，`manifest.sjson` 保持内外层 Schema v2；`SchemaVersion < 3` 的规则包严禁携带 v3 字段（对称 fail-closed 拒收）；`0.5.1` 加载 v1/v2 规则包合并时保留内置 v3 条目（遵守 `RevokedRuleIds`，有效架构版本取 `max`）；严格校验 ID 唯一性/撤回冲突、恶意哈希冲突、非法/通配符/`steam.exe` 路径与过泛 CA 主题子串；`scripts/publish-rules.ps1` 与 `scripts/new-rule-package.ps1` 支持 `-SchemaVersion 3`（要求 `MinimumEngineVersion >= 0.5.1`），线上仍支持发布 `-SchemaVersion 2` 以保障 `0.5.0` 正常热更新。
+- **Steam 清单选择增强与可重建旧版二进制安全备份修复（`SteamPackageCatalog` / `SteamConfigurationRepair` / `SteamConfigurationRepairTarget` / `BrokerSteamConfigurationRepair`）**：
+  - `SteamPackageCatalog` 增强多渠道清单选择与已校验副 `.installed` 索引检索（`HasVerifiedInstalledIndex` / `TryGetAnyInstalledEntry`，仅收录 `sha1Verified == true` 的副清单），并新增 `.crypt`/`.md5` 官方伴随文件校验（经 `RelatedArtifactReader.Open` 禁重解析点并二次 `ValidatePath`，核验长度与 IEEE CRC32）及旧版 CEF 目录识别；
+  - 新增两种 `SteamConfigurationRepair` 可逆移除类型（单文件流式上限 **64 MiB**）：`CryptCompanionBinary`（带有官方已校验 `.crypt`/`.md5` 伴随文件的 Steam 根目录可重建二进制，移除后 Steam 按需重建）与 `LegacyCefBinary`（不在当前激活清单及已校验 `.installed` 索引中的旧版 CEF 目录遗留二进制），二者在界面均默认**不勾选**（`Medium`、非已知恶意，需人工勾选确认）；
+  - `BrokerSteamConfigurationRepair` 坚持 fail-closed：在 `SecureFileLease.OpenWithSecurity` 与 `BrokerDirectoryLease.OpenParent` 锁句柄上独立重验 SHA-256、NTFS 文件身份（`ReadLinkCount == 1`、`EnsureOnlyDefaultStream`）与签名 `!= Valid`（`VerifyRemovableBinaryEligibility`），独立重加载清单核验 `.crypt`/`.md5` 并排除 `steam.exe`；`RestoreSteamMarkerAsync` 支持 64 MiB 流式 SHA-256 复核并拒绝覆盖已改动目标。
+- **Steam 扫描精准降噪、主动哨兵对齐与未知自签根 CA 只读提示（`SteamSecurityScanner` / `SteamChokepointWatcher` / `TrustProxyCorrelator`）**：
+  - `STEAM-UNLISTED-UNSIGNED-BINARY` 接入规则包 `VerifiedSteamBinaryHashes` 与已校验副 `.installed` 放行，细化离线验签不可用（`Unavailable`）与签名损坏/不受信任（`Untrusted`）双语标题及处置说明；符合条件的 `.crypt`/`.md5` 伴随组件与旧版 CEF 遗留文件降级为 `Medium` 并提供手动勾选可逆移除（超 64 MiB 仍按高风险只读上报）；
+  - `ScanSteamUiAsync` 为单信号异常提供更准确的双语标题与恢复官方原版指引；`steam.cfg` 仅导出安全配置键名（不含值）；
+  - `SteamChokepointWatcher` 同步接入白名单、副 `.installed` 及 `.crypt`/`.md5` / 旧版 CEF 静默逻辑，减少托盘红卡误报，同时确保确诊恶意（命中已知规则或内嵌核心证据）永不跳过告警；
+  - `TrustProxyCorrelator` 新增 `CERTIFICATE-UNKNOWN-ROOT-CA`（`Information` 级、`CanRemediate = false`、纯只读 `ReviewOnly`，绝无删除动作）：仅扫描物理注册表 `Root`（`CERT_STORE_PROV_SYSTEM_REGISTRY_W`）中的自签 CA，排除既有重点复核名（不误伤 `mitmproxy` 与 Steam 相关域名）、未撤回 `KnownLocalCaHints` 及公共根 CA 名称片段（单词边界匹配）。
+- **多检测器误报降噪与 WinTrust 原始状态透传（`AuthenticodeVerifier` / `FileTypeDetector` / `ContentScanner` / `SystemScanner` / `ScanCoordinator`）**：
+  - `SignatureResult` 新增 `RawWinTrustStatus`（`WhenWritingNull`），在 `InterpretOfflineResult` 全部分支透传原始 WinTrust 状态码；
+  - `FileTypeDetector` 新增 `IsCommonAuxiliaryPeExtension` 与 `IsBackupPeExtension`：`CONTENT-EXTENSION-MISMATCH` 将 `.asi`/`.ocx`/`.ax`/`.drv`/`.flt`/`.m3d` 常见辅助 PE 以及持有句柄绑定有效 Authenticode 签名的顶层本地 `.bak`/`.old` PE 降级为 `Low`（15 分）；
+  - `SECURITY-CONTROLS-DISABLED` 在检测到已启用第三方杀毒软件且仅 Windows 防火墙部分配置文件关闭时降级为 `Medium`（45 分）并展示专属双语提示；
+  - `WORKSHOP-PROJECT-METADATA` 在确认 Wallpaper Engine 项目目录安全为空（退订残留）时降级为 `Information`（5 分）。
+- **零隐私诊断元数据扩展与严格脱敏（`ScanModels` / `TelemetrySanitizer`）**：
+  - `Finding` 新增零隐私排障元数据字段（`WhenWritingNull`）：`FileSize`、`FileLastWriteTimeUtc`、`PeFileVersion`、`PeProductName`、`PeCompanyName`、`SignatureStatusName`、`WinTrustErrorHex` 与 `ConfigKeyNames`（`steam.cfg` 仅含键名，绝不包含配置值）；
+  - `TelemetrySanitizer` 对 `PeFileVersion` / `PeProductName` / `PeCompanyName` 剥离控制字符、经 `SanitizeText` 擦除路径/用户/主机/SID/密钥并安全截断至 128 字符；对 `SignatureStatusName`、`WinTrustErrorHex`、`ConfigKeyNames`（去重上限 64）及证书 `StoreLocation` / `StoreName` 执行严格正则白名单校验。
+- **双语资源、优先级折叠与结果横幅细分（`PresentationMessages` / `FindingPriorityPresentation` / `FindingHandlingPresentation` / `MainWindow` / `RemediationPreviewWindow` / `BrokerConfirmationWindow`）**：
+  - 新增 26 对 `V051.*` 中英双语资源键（占位符完全对齐），并在处置预览窗与 Broker 最终确认窗补齐 `CryptCompanionBinary` / `LegacyCefBinary` 专属动作描述；
+  - `FindingPriorityPresentation` 将 `Low` 级 `CONTENT-EXTENSION-MISMATCH`（需描述消息合法）及无网络/证书/代理告警共存时的 `Information` 级 `CERTIFICATE-UNKNOWN-ROOT-CA` 自动折叠至「信息与参考」；
+  - `MainWindow` 将待确认结果横幅细分为代理/证书/Steam 配置、Steam 目录/待确认文件（`V051.Verdict.ReviewSteamFiles`）与混合待确认（`V051.Verdict.ReviewMixed`）三分支，并在普通权限扫描遇到 `System32\Tasks` 覆盖缺口时提示切换管理员窗口重扫（`V051.Coverage.AdminTasksHint`）；
+  - 新增 6 个 `V051*` 自检套件（`V051RulesSchema`、`V051UiAndVerdict`、`V051SteamScanner`、`V051CatalogAndRepair`、`V051DetectorsNoise`、`V051TelemetryMetadata`，共新增 `136` 项），全量自检门禁基线由 `4343` 更新至 **4479** 项。
+
 ## [0.5.0] - 2026-12-16
 
 - **中央版本升级至 `0.5.0` 与 Schema v2 规则引擎（`RuleModels` / `RuleLoader` / `RulePackageManager` / `BrokerEngine`）**：

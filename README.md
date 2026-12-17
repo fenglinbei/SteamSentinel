@@ -2,14 +2,15 @@
 
 <img src="SteamSentinel.App/Assets/App.png" width="96" height="96" alt="SteamSentinel 应用图标" />
 
-SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.5.0 预发布版**，支持 Schema v2 规则热更新（默认基线规则版本 `2026.12.13.1`）。本版在 0.4.7 的基础上引入六项核心能力：
+SteamSentinel 是面向 Windows 的本地优先扫描、辨别、隔离与 Steam 恢复工具，针对已观察到的 Steam / Wallpaper Engine / VPet“假红信”诈骗链及相近落地方式。当前源码版本为 **0.5.1 预发布版**，支持 Schema v3 规则热更新（向下兼容 v1/v2，默认基线规则版本 `2026.12.13.1`）。本版核心能力包括：
 
 1. **Schema v2 声明式规则大脑与防降级水位线**：支持 `RevokedRuleIds` 误报撤回、`DeclarativeFamilyDefinition` 声明式家族拓展（安全路径模板 + Broker 闭环校验）、`%PROGRAMDATA%` / `%LOCALAPPDATA%` 双层签名规则库取高版本、`HKLM` 单调防降级水位线与 `RemoteUpdateManifest` RSA-PSS/SHA-256 验签。
 2. **检测纵深升级**：新增基于官方清单与离线 Authenticode 签名的 Steam 敏感目录未知无签名侧载 PE 差集检测（`STEAM-UNLISTED-UNSIGNED-BINARY`）、`BoundedPayloadUnpacker`（16 MiB/深度 3 纯内存 `GZip` / `Deflate` / `Costura.Fody`、`AES-CBC` / `AES-ECB` `.cctor` 解密与 PowerShell `-enc`/`FromBase64String` 静态展开），以及开始菜单 `Startup` 目录 `.lnk` / 脚本 / PE 查杀。
 3. **透明联网更新、证书钉扎直下与静默安装**：首次启动弹出透明联网引导（默认推荐「自动更新病毒规则库 + 新版本提醒」，也可切换「纯离线手动模式」）；所有规则与清单经本地内置公钥 RSA-PSS 验签，安装包下载强制执行 `SHA-256`、离线 Authenticode 与内置发布者证书指纹钉扎（仅对匹配指纹且缺本地信任根的官方安装包放行，免打开发布页即可按 `/SP- /SILENT /CLOSEAPPLICATIONS /NORESTART` 静默升级并优雅退场，失败即物理删档）。
 4. **零 PII 加密诊断短码（阿里云 `https://sentinel.yoxu.me`）**：支持一键生成经 `TelemetrySanitizer` 脱敏瘦身（抹除 Windows 用户名/主机名/SID 与非工坊私人文件名，保留公开工坊路径与恶意证据）的 `Brotli` + `AES-256-GCM` + `RSA-4096 OAEP-SHA256`（`SSDIAG1`）加密信封，经 `MicroPow` 提交获取 `SS-XXXX-XXXX` 只写诊断短码并在本地 `%LOCALAPPDATA%\SteamSentinel\SentTickets\` 留档（无设备指纹、不落盘 IP）；Opt-in 匿名脉冲雷达默认严格关闭。
 5. **Steam 账号四步保库存止损向导**：清毒处置后自动通过 `SteamAccountExposureAssessor` 只读脱敏解析 `loginusers.vdf`（仅留首尾掩码与 SteamID64 末 4 位，不触碰密码/Sentry/Token），在处置结果页呈现暴露等级与四步交互止损清单（核销异常 API Key / 手机端踢出其他设备 / 检查交易与市场挂单 / 改密与更新救援码）。
-6. **纯 Win32 轻量主动托盘哨兵与右键沙箱预检**：所有主动开关默认严格关闭，按需在设置页开启；严格零驱动、零游戏注入、零打开游戏/`steam.exe` 进程内存且绝不后台自动删文件。覆盖 Steam 核心防篡改/Run/IFEO 咽喉监控、工坊与 Mod 增量落盘 `BelowNormal` 隔离微扫（向手动扫描自动让行）、无抢焦点 `GuardAlertWindow` 红色反诈预警卡、`--tray` / `--inspect` 单实例 IPC 路由、资源管理器右键「用 SteamSentinel 沙箱预检」（`HKCU`）及安装/卸载干净清理。全量自检门禁基线更新至 **4343** 项（其中 3 个依赖 `SeSecurityPrivilege`/管理员令牌的既有 Broker 套件在非提权终端下固定需提权运行，完整 L2/L3 门禁在管理员终端或 CI Runner 下执行）。详见 [CHANGELOG](CHANGELOG.md)。
+6. **纯 Win32 轻量主动托盘哨兵与右键沙箱预检**：所有主动开关默认严格关闭，按需在设置页开启；严格零驱动、零游戏注入、零打开游戏/`steam.exe` 进程内存且绝不后台自动删文件。覆盖 Steam 核心防篡改/Run/IFEO 咽喉监控、工坊与 Mod 增量落盘 `BelowNormal` 隔离微扫（向手动扫描自动让行）、无抢焦点 `GuardAlertWindow` 红色反诈预警卡、`--tray` / `--inspect` 单实例 IPC 路由、资源管理器右键「用 SteamSentinel 沙箱预检」（`HKCU`）及安装/卸载干净清理。
+7. **0.5.1 扫描精准降噪、安全备份重建与 Schema v3 规则扩展**：规则载荷升级至 Schema v3（新增 `VerifiedSteamBinaryHashes` 与 `KnownLocalCaHints`，外层信封封顶 v2 保持与 `0.5.0` 客户端兼容）；增强 Steam 多渠道与已校验副 `.installed` 清单检索，为 `.crypt`/`.md5` 伴随旧组件与旧版 CEF 遗留文件提供默认不勾选、64 MiB 流式可回滚移除；新增辅助/有效签名备份 PE、第三方杀毒下仅防火墙关闭与空工坊目录降噪及物理 `Root` 未知自签根 CA 只读提示，并扩展零隐私排障元数据与待确认横幅三分支。全量自检门禁基线更新至 **4479** 项（其中 3 个依赖 `SeSecurityPrivilege`/管理员令牌的既有 Broker 套件在非提权终端下固定需提权运行，完整 L2/L3 门禁在管理员终端或 CI Runner 下执行）。详见 [CHANGELOG](CHANGELOG.md)。
 
 界面固定按高置信与安全边界判定哪些项可直接勾选清理，其余高风险但不能一键自动删除的线索留在主表（无勾选框）供人工核对或进一步检查，原始规则、分数与证据保留在导出报告及“详细信息”（默认折叠、按需点击展开）。详见 [CHANGELOG](CHANGELOG.md)。
 
