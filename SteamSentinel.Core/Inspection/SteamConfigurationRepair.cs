@@ -27,6 +27,12 @@ public static class SteamConfigurationRepair
     public const string PackageRestore = "SteamPackageRestore";
     /// <summary>官方分包原位恢复支持的最大单文件字节上限（64 MiB）。</summary>
     public const int MaximumPackageRestoreBytes = 64 * 1024 * 1024;
+    /// <summary>带有官方已校验 .crypt/.md5 伴随文件的 Steam 根目录可重建二进制文件。</summary>
+    public const string CryptCompanionBinary = "SteamCryptCompanionBinary";
+    /// <summary>不在当前激活清单中且未入录任何已校验 .installed 清单的旧版 CEF 目录可移除二进制文件。</summary>
+    public const string LegacyCefBinary = "SteamLegacyCefBinary";
+    /// <summary>安全移除并备份可重建/旧版二进制文件的最大单文件字节上限（64 MiB）。</summary>
+    public const int MaximumRemovableBinaryBytes = 64 * 1024 * 1024;
     public const string DebugArgument = "-cef-enable-debugging";
     public const string DebugPortArgument = "--remote-debugging-port";
 
@@ -34,9 +40,11 @@ public static class SteamConfigurationRepair
     {
         UiFile => MaximumUiFileBytes,
         PackageRestore => MaximumPackageRestoreBytes,
+        CryptCompanionBinary or LegacyCefBinary => MaximumRemovableBinaryBytes,
         _ => MaximumBytes
     };
-    public static bool IsRemovedOnRepair(string? kind) => kind is Marker or UiFile;
+    public static bool IsRemovedOnRepair(string? kind) =>
+        kind is Marker or UiFile or CryptCompanionBinary or LegacyCefBinary;
 
     /// <summary>校验 IFEO Debugger 注册表值是否为有效非空字符串（排除空字符与超长异常值）。</summary>
     public static bool IsValidIfeoDebuggerValue(string? value) =>

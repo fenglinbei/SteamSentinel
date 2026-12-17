@@ -63,7 +63,8 @@ internal sealed partial class BrokerEngine
         }
         if (snapshot.Kind == SteamConfigurationRepair.Shortcut &&
             (snapshot.OriginalValue is not null || snapshot.RepairedValue is not null || snapshot.RegistryValueKind is not null) ||
-            (snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore && snapshot.SteamExecutable is not null) ||
+            (snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore or SteamConfigurationRepair.CryptCompanionBinary or SteamConfigurationRepair.LegacyCefBinary && snapshot.SteamExecutable is not null) ||
+            (snapshot.Kind is SteamConfigurationRepair.CryptCompanionBinary or SteamConfigurationRepair.LegacyCefBinary && (action.RelatedFilePath is not null || action.RelatedFileSha256 is not null)) ||
             SteamConfigurationRepair.IsRemovedOnRepair(snapshot.Kind) && action.RepairedSha256 is not null)
             throw ConfigDenied("SteamConfig.InvalidTarget");
     }
@@ -147,7 +148,7 @@ internal sealed partial class BrokerEngine
             PreparePayloadDirectory(itemRoot);
             string destination = Path.Combine(itemRoot, SafeName(Path.GetFileName(action.Target)) + ".original");
             if (SteamConfigurationRepair.IsRemovedOnRepair(action.ConfigurationKind))
-                await QuarantineSteamMarkerAsync(action, _steamLayout, destination, Persist, ProtectPayloadFile, token);
+                await QuarantineSteamMarkerAsync(action, _steamLayout, destination, Persist, ProtectPayloadFile, token, _verifySteamPackageExecutable);
             else if (action.ConfigurationKind == SteamConfigurationRepair.PackageRestore)
                 await RepairSteamPackageRestoreFileAsync(action, _steamLayout, destination, Persist, ProtectPayloadFile, token, _verifySteamPackageExecutable);
             else
@@ -361,7 +362,8 @@ internal sealed partial class BrokerEngine
         };
 
     internal static async Task<QuarantineRecord> QuarantineSteamMarkerAsync(RemediationAction action, SteamLayout layout,
-        string destination, Func<QuarantineRecord, CancellationToken, Task> persist, Action<string> protect, CancellationToken token)
+        string destination, Func<QuarantineRecord, CancellationToken, Task> persist, Action<string> protect, CancellationToken token,
+        Func<string, SafeFileHandle?, SignatureResult>? verifyBinarySignature = null)
     {
         ValidateSteamConfigurationAction(action, layout);
         if (!SteamConfigurationRepair.IsRemovedOnRepair(action.ConfigurationKind)) throw ConfigDenied("SteamConfig.InvalidTarget");
@@ -369,6 +371,7 @@ internal sealed partial class BrokerEngine
         await using SecureFileLease source = SecureFileLease.OpenWithSecurity(action.Target);
         RequireConfigurationIdentity(source, action.Target, action.ExpectedFileIdentity!);
         if (source.Length > SteamConfigurationRepair.MaximumBytesFor(action.ConfigurationKind) || !(await source.ComputeSha256Async(token)).Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase)) throw ConfigDenied();
+        VerifyRemovableBinaryEligibility(source.FinalPath, source.Handle, action.ConfigurationKind!, layout, verifyBinarySignature);
         BrokerFileMetadata metadata = BrokerFileMetadata.CaptureLocked(source.Handle);
         QuarantineRecord record = CreateConfigurationFileRecord(action, source, parent, metadata, destination);
         await persist(record, token);
@@ -383,6 +386,40 @@ internal sealed partial class BrokerEngine
         record.MutationConfirmed = true;
         await persist(record, CancellationToken.None);
         return record;
+    }
+
+    /// <summary>
+    /// 对 CryptCompanionBinary 与 LegacyCefBinary 执行独立 fail-closed 复核：
+    /// 先在锁定句柄上核验 Authenticode 签名，严禁移除任何有效签名文件；再独立加载目录清单验证官方伴随或废弃 CEF 资格。
+    /// </summary>
+    internal static void VerifyRemovableBinaryEligibility(
+        string targetPath,
+        SafeFileHandle? targetHandle,
+        string configurationKind,
+        SteamLayout layout,
+        Func<string, SafeFileHandle?, SignatureResult>? verifyBinarySignature = null)
+    {
+        if (configurationKind is not (SteamConfigurationRepair.CryptCompanionBinary or SteamConfigurationRepair.LegacyCefBinary))
+            return;
+
+        SignatureResult signature = verifyBinarySignature is not null
+            ? verifyBinarySignature(targetPath, targetHandle)
+            : AuthenticodeVerifier.VerifyOffline(targetPath, targetHandle);
+        if (signature.Status == SignatureStatus.Valid)
+            throw ConfigDenied("SteamConfig.InvalidTarget");
+
+        if (!SteamConfigurationRepairTarget.TryResolveConfigurationSteamRoot(
+                targetPath, configurationKind, layout, out string steamRoot))
+            throw ConfigDenied("SteamConfig.InvalidTarget");
+
+        if (!SteamPackageCatalog.TryLoadForSteamRoot(steamRoot, out SteamPackageCatalog? catalog))
+            throw ConfigDenied("SteamConfig.InvalidTarget");
+
+        bool verified = configurationKind == SteamConfigurationRepair.CryptCompanionBinary
+            ? SteamPackageCatalog.IsVerifiedCryptCompanionBinary(steamRoot, targetPath, catalog)
+            : SteamPackageCatalog.IsLegacyCefUnlistedBinary(steamRoot, targetPath, catalog);
+        if (!verified)
+            throw ConfigDenied("SteamConfig.InvalidTarget");
     }
 
     private static void RequireConfigurationIdentity(SecureFileLease source, string target, string identity)
@@ -553,7 +590,8 @@ internal sealed partial class BrokerEngine
         }
         if (snapshot.Kind is not (SteamConfigurationRepair.Run or SteamConfigurationRepair.Ifeo) &&
             (snapshot.OriginalValue is not null || snapshot.RepairedValue is not null || snapshot.RegistryValueKind is not null) ||
-            snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.Marker or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore or SteamConfigurationRepair.Ifeo && snapshot.SteamExecutable is not null ||
+            snapshot.Kind is SteamConfigurationRepair.Cfg or SteamConfigurationRepair.Marker or SteamConfigurationRepair.UiFile or SteamConfigurationRepair.PackageRestore or SteamConfigurationRepair.CryptCompanionBinary or SteamConfigurationRepair.LegacyCefBinary or SteamConfigurationRepair.Ifeo && snapshot.SteamExecutable is not null ||
+            snapshot.Kind is SteamConfigurationRepair.CryptCompanionBinary or SteamConfigurationRepair.LegacyCefBinary && (record.RelatedFilePath is not null || record.RelatedFileSha256 is not null) ||
             snapshot.Kind == SteamConfigurationRepair.Ifeo && snapshot.RepairedValue is not null ||
             SteamConfigurationRepair.IsRemovedOnRepair(snapshot.Kind) && record.RepairedSha256 is not null)
             throw ConfigDenied("SteamConfig.InvalidTarget");
@@ -574,10 +612,16 @@ internal sealed partial class BrokerEngine
         int maximumBytes = SteamConfigurationRepair.MaximumBytesFor(record.ConfigurationKind);
         if (backup.Length > maximumBytes || FileScopeSafety.ReadLinkCount(backup.Handle) != 1) throw ConfigDenied("SteamConfig.BackupFailed");
         BrokerFileMetadata.EnsureOnlyDefaultStream(backup.Handle);
+        if (SteamConfigurationRepair.IsRemovedOnRepair(record.ConfigurationKind))
+        {
+            // 移除型备份文件最高可达 64 MiB，流式复核备份 SHA-256 即可避免在回滚前分配大块堆内存。
+            string backupHash = await backup.ComputeSha256Async(token);
+            if (!backupHash.Equals(record.Sha256, StringComparison.OrdinalIgnoreCase)) throw ConfigDenied("SteamConfig.BackupFailed");
+            return ([], []);
+        }
         byte[] original = backup.Length == 0 ? [] : await backup.ReadBytesAsync(maximumBytes, token);
         if (!SteamConfigurationRepair.Hash(original).Equals(record.Sha256, StringComparison.OrdinalIgnoreCase)) throw ConfigDenied("SteamConfig.BackupFailed");
-        if (SteamConfigurationRepair.IsRemovedOnRepair(record.ConfigurationKind) ||
-            record.ConfigurationKind == SteamConfigurationRepair.PackageRestore)
+        if (record.ConfigurationKind == SteamConfigurationRepair.PackageRestore)
             return (original, []);
         if (!SteamConfigurationRepairTarget.TryRepair(record.ConfigurationKind!, original, layout, out byte[] repaired, out string? executable) ||
             !SteamConfigurationRepair.Hash(repaired).Equals(record.RepairedSha256, StringComparison.OrdinalIgnoreCase) ||
