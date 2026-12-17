@@ -212,7 +212,17 @@ internal static partial class Program
                     out SingleInstanceIpc? adminIpc,
                     () => new SingleInstanceIpc(mutexName, pipeName));
 
-                await twoForwarded.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                bool allForwarded = false;
+                try
+                {
+                    await twoForwarded.Task.WaitAsync(TimeSpan.FromSeconds(3));
+                    allForwarded = true;
+                }
+                catch (TimeoutException)
+                {
+                    allForwarded = false;
+                }
+
                 SingleInstanceCommand[] snapshot;
                 lock (received)
                 {
@@ -220,6 +230,7 @@ internal static partial class Program
                 }
 
                 Check("V050 StartupProgram 检测到已有主实例时转发 Show/Inspect 并退出，且放行独立管理员窗口",
+                    allForwarded &&
                     !secondNormalContinues && secondIpc is null &&
                     !secondInspectContinues && inspectIpc is null &&
                     !secondTrayContinues && trayIpc is null &&

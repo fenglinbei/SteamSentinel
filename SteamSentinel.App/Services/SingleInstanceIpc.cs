@@ -1,11 +1,13 @@
 using System.Buffers;
 using System.IO.Pipes;
+using System.Runtime.InteropServices;
 using System.Security.AccessControl;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using Microsoft.Win32.SafeHandles;
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Utilities;
@@ -39,6 +41,10 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
     /// <summary>默认单实例转发与读取超时（2 秒）。</summary>
     public static readonly TimeSpan DefaultTimeout = TimeSpan.FromSeconds(2);
 
+    private const uint ProcessQueryLimitedInformation = 0x1000;
+    private const uint TokenQuery = 0x0008;
+    private const int TokenUserClass = 1;
+
     private static readonly UTF8Encoding StrictUtf8NoBom = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private static readonly JsonSerializerOptions WireJsonOptions = new()
@@ -53,6 +59,7 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
     };
 
     private readonly object _sync = new();
+    private readonly Func<SafePipeHandle, bool> _clientIdentityVerifier;
     private Mutex? _mutex;
     private bool _ownsMutex;
     private CancellationTokenSource? _serverCts;
@@ -63,10 +70,23 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
     /// <param name="mutexName">可选自定义命名互斥体名称（默认绑定当前用户 SID 哈希）。</param>
     /// <param name="pipeName">可选自定义命名管道名称（默认绑定当前用户 SID 哈希）。</param>
     public SingleInstanceIpc(string? mutexName = null, string? pipeName = null)
+        : this(mutexName, pipeName, clientIdentityVerifier: null)
+    {
+    }
+
+    /// <summary>构造支持注入客户端身份核验委托的单实例 IPC 协调器。</summary>
+    /// <param name="mutexName">可选自定义命名互斥体名称（默认绑定当前用户 SID 哈希）。</param>
+    /// <param name="pipeName">可选自定义命名管道名称（默认绑定当前用户 SID 哈希）。</param>
+    /// <param name="clientIdentityVerifier">可选客户端管道对端身份核验委托；为空时默认执行内核同 Session 与 TokenUser SID 校验。</param>
+    internal SingleInstanceIpc(
+        string? mutexName,
+        string? pipeName,
+        Func<SafePipeHandle, bool>? clientIdentityVerifier)
     {
         string userHash = ComputeCurrentUserSidHash();
         MutexName = string.IsNullOrWhiteSpace(mutexName) ? $"Local\\SteamSentinel.Instance.{userHash}" : mutexName.Trim();
         PipeName = string.IsNullOrWhiteSpace(pipeName) ? $"SteamSentinel.Ipc.{userHash}" : pipeName.Trim();
+        _clientIdentityVerifier = clientIdentityVerifier ?? (h => VerifyPeerIdentity(h, isServerPeer: false));
     }
 
     /// <summary>当前实例使用的命名互斥体名称。</summary>
@@ -148,10 +168,19 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
         TryForwardToRunningInstanceAsync(command, PipeName, timeout, cancellationToken);
 
     /// <summary>向指定命名管道转发控制命令；发送并获服务端确认读取后返回 true，超时或失败返回 false。</summary>
-    public static async Task<bool> TryForwardToRunningInstanceAsync(
+    public static Task<bool> TryForwardToRunningInstanceAsync(
         SingleInstanceCommand command,
         string? pipeName = null,
         TimeSpan? timeout = null,
+        CancellationToken cancellationToken = default) =>
+        TryForwardToRunningInstanceAsync(command, pipeName, timeout, verifyServerIdentity: null, cancellationToken);
+
+    /// <summary>向指定命名管道转发控制命令，并支持注入服务端身份核验委托。</summary>
+    internal static async Task<bool> TryForwardToRunningInstanceAsync(
+        SingleInstanceCommand command,
+        string? pipeName,
+        TimeSpan? timeout,
+        Func<SafePipeHandle, bool>? verifyServerIdentity,
         CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(command);
@@ -176,16 +205,23 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
                 ".",
                 targetPipe,
                 PipeDirection.InOut,
-                PipeOptions.Asynchronous | PipeOptions.CurrentUserOnly);
+                PipeOptions.Asynchronous);
 
             await client.ConnectAsync(timeoutCts.Token).ConfigureAwait(false);
+
+            Func<SafePipeHandle, bool> verifier = verifyServerIdentity ?? (h => VerifyPeerIdentity(h, isServerPeer: true));
+            if (!verifier(client.SafePipeHandle))
+            {
+                return false;
+            }
+
             await client.WriteAsync(framedPayload, timeoutCts.Token).ConfigureAwait(false);
             await client.FlushAsync(timeoutCts.Token).ConfigureAwait(false);
 
-            // 等待服务端读完并回写确认或关闭管道，避免客户端过早销毁句柄导致消息丢失。
+            // 等待服务端读完并回写确认字节 0x06；若服务端校验失败直接断开则返回 false。
             byte[] ackBuffer = new byte[1];
-            _ = await client.ReadAsync(ackBuffer, timeoutCts.Token).ConfigureAwait(false);
-            return true;
+            int ackRead = await client.ReadAsync(ackBuffer, timeoutCts.Token).ConfigureAwait(false);
+            return ackRead == 1 && ackBuffer[0] == 0x06;
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
@@ -204,10 +240,28 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
         using WindowsIdentity current = WindowsIdentity.GetCurrent();
         SecurityIdentifier userSid = current.User
             ?? throw new InvalidOperationException("无法获取当前登录用户的安全标识符（SID）。");
-        security.SetOwner(userSid);
+
+        // 在 Elevated 管理员令牌下内核 TokenOwner 为 BUILTIN\Administrators，设定 userSid 为所有者会导致 PipeOptions.CurrentUserOnly 触发 UnauthorizedAccessException；
+        // 故改用内核默认所有者 + 受保护单 SID 白名单 DACL + 双方内核级同 Session/同 TokenUser SID 核验。
         security.SetAccessRuleProtection(isProtected: true, preserveInheritance: false);
         security.AddAccessRule(new PipeAccessRule(userSid, PipeAccessRights.FullControl, AccessControlType.Allow));
         return security;
+    }
+
+    /// <summary>校验管道对端进程 PID、会话 ID 与用户 SID 是否均有效且与当前实例匹配。</summary>
+    internal static bool IsPeerIdentityAllowed(
+        uint peerPid,
+        uint currentSessionId,
+        string expectedUserSid,
+        uint? peerSessionId,
+        string? peerUserSid)
+    {
+        return peerPid != 0 &&
+               !string.IsNullOrWhiteSpace(expectedUserSid) &&
+               peerSessionId.HasValue &&
+               peerSessionId.Value == currentSessionId &&
+               !string.IsNullOrWhiteSpace(peerUserSid) &&
+               peerUserSid.Equals(expectedUserSid, StringComparison.OrdinalIgnoreCase);
     }
 
     internal static byte[] SerializeWireCommand(SingleInstanceCommand command)
@@ -343,7 +397,7 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
                 NamedPipeServerStream accepted = server;
                 server = null;
 
-                _ = Task.Run(() => HandleClientAsync(accepted, onCommand, cancellationToken), CancellationToken.None);
+                _ = Task.Run(() => HandleClientAsync(accepted, onCommand, _clientIdentityVerifier, cancellationToken), CancellationToken.None);
             }
             catch (OperationCanceledException)
             {
@@ -365,12 +419,29 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
     private static async Task HandleClientAsync(
         NamedPipeServerStream pipe,
         Func<SingleInstanceCommand, Task> onCommand,
+        Func<SafePipeHandle, bool> clientIdentityVerifier,
         CancellationToken serverToken)
     {
         try
         {
             using (pipe)
             {
+                if (!clientIdentityVerifier(pipe.SafePipeHandle))
+                {
+                    try
+                    {
+                        if (pipe.IsConnected)
+                        {
+                            pipe.Disconnect();
+                        }
+                    }
+                    catch
+                    {
+                    }
+
+                    return;
+                }
+
                 using CancellationTokenSource readCts = CancellationTokenSource.CreateLinkedTokenSource(serverToken);
                 readCts.CancelAfter(DefaultTimeout);
 
@@ -508,6 +579,121 @@ internal sealed class SingleInstanceIpc : IDisposable, IAsyncDisposable
         byte[] digest = SHA256.HashData(Encoding.UTF8.GetBytes(rawIdentity));
         return Convert.ToHexString(digest)[..16].ToLowerInvariant();
     }
+
+    /// <summary>通过内核 API 核验命名管道对端进程是否同处当前登录用户 SID 与同一 Windows 会话。</summary>
+    private static bool VerifyPeerIdentity(SafePipeHandle pipeHandle, bool isServerPeer)
+    {
+        if (pipeHandle is null || pipeHandle.IsInvalid || pipeHandle.IsClosed)
+        {
+            return false;
+        }
+
+        uint peerPid;
+        bool gotPeerPid = isServerPeer
+            ? GetNamedPipeServerProcessId(pipeHandle, out peerPid)
+            : GetNamedPipeClientProcessId(pipeHandle, out peerPid);
+        if (!gotPeerPid || peerPid == 0)
+        {
+            return false;
+        }
+
+        if (!ProcessIdToSessionId((uint)Environment.ProcessId, out uint currentSessionId))
+        {
+            return false;
+        }
+
+        uint? peerSessionId = ProcessIdToSessionId(peerPid, out uint resolvedPeerSessionId)
+            ? resolvedPeerSessionId
+            : null;
+        if (!peerSessionId.HasValue)
+        {
+            return false;
+        }
+
+        using WindowsIdentity currentIdentity = WindowsIdentity.GetCurrent();
+        string? expectedUserSid = currentIdentity.User?.Value;
+        if (string.IsNullOrWhiteSpace(expectedUserSid))
+        {
+            return false;
+        }
+
+        using SafeProcessHandle process = OpenProcess(ProcessQueryLimitedInformation, false, peerPid);
+        if (process.IsInvalid)
+        {
+            return false;
+        }
+
+        string? peerUserSid = TryReadProcessUserSid(process);
+        return IsPeerIdentityAllowed(peerPid, currentSessionId, expectedUserSid, peerSessionId, peerUserSid);
+    }
+
+    /// <summary>从进程令牌读取 TokenUser 用户 SID。</summary>
+    private static string? TryReadProcessUserSid(SafeProcessHandle process)
+    {
+        bool opened = OpenProcessToken(process, TokenQuery, out SafeAccessTokenHandle token);
+        using (token)
+        {
+            if (!opened || token.IsInvalid)
+            {
+                return null;
+            }
+
+            _ = GetTokenInformation(token, TokenUserClass, IntPtr.Zero, 0, out uint needed);
+            if (needed == 0 || needed > 4096)
+            {
+                return null;
+            }
+
+            IntPtr buffer = Marshal.AllocHGlobal((int)needed);
+            try
+            {
+                if (!GetTokenInformation(token, TokenUserClass, buffer, needed, out _))
+                {
+                    return null;
+                }
+
+                IntPtr sidPtr = Marshal.ReadIntPtr(buffer);
+                return sidPtr == IntPtr.Zero ? null : new SecurityIdentifier(sidPtr).Value;
+            }
+            catch
+            {
+                return null;
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+        }
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeServerProcessId(SafePipeHandle Pipe, out uint ServerProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool GetNamedPipeClientProcessId(SafePipeHandle Pipe, out uint ClientProcessId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern bool ProcessIdToSessionId(uint dwProcessId, out uint pSessionId);
+
+    [DllImport("kernel32.dll", SetLastError = true)]
+    private static extern SafeProcessHandle OpenProcess(
+        uint dwDesiredAccess,
+        [MarshalAs(UnmanagedType.Bool)] bool bInheritHandle,
+        uint dwProcessId);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool OpenProcessToken(
+        SafeProcessHandle ProcessHandle,
+        uint DesiredAccess,
+        out SafeAccessTokenHandle TokenHandle);
+
+    [DllImport("advapi32.dll", SetLastError = true)]
+    private static extern bool GetTokenInformation(
+        SafeAccessTokenHandle TokenHandle,
+        int TokenInformationClass,
+        IntPtr TokenInformation,
+        uint TokenInformationLength,
+        out uint ReturnLength);
 
     public void Dispose()
     {
