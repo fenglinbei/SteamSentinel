@@ -1,13 +1,18 @@
 using SteamSentinel.Core.Reporting;
+using System.Buffers.Binary;
 using System.ComponentModel;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection.Metadata;
+using System.Reflection.PortableExecutable;
 using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Xml;
 using System.Xml.Linq;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
@@ -426,7 +431,8 @@ public sealed partial class SystemScanner
         string keyPath,
         string valueName,
         string value,
-        string? trustedProductDirectoryOverride)
+        string? trustedProductDirectoryOverride,
+        Func<string, SafeFileHandle?, SignatureResult>? signatureVerifier = null)
     {
         if (!hiveName.Equals("HKCU", StringComparison.OrdinalIgnoreCase) ||
             !keyPath.Equals(@"Software\Microsoft\Windows\CurrentVersion\Run", StringComparison.OrdinalIgnoreCase) ||
@@ -440,10 +446,11 @@ public sealed partial class SystemScanner
             return false;
         }
 
-        return IsTrustedLocalTrayExecutable(fullExecutablePath, trustedProductDirectoryOverride);
+        return IsTrustedLocalTrayExecutable(fullExecutablePath, trustedProductDirectoryOverride, signatureVerifier);
     }
 
-    private static bool TryParseLegitimateTrayCommand(string? command, out string fullExecutablePath)
+    /// <summary>校验并解析合法 SteamSentinelTray 命令行中的本地可执行文件完整路径。</summary>
+    public static bool TryParseLegitimateTrayCommand(string? command, out string fullExecutablePath)
     {
         fullExecutablePath = string.Empty;
         if (string.IsNullOrWhiteSpace(command) || command.Length > 2048)
@@ -508,7 +515,10 @@ public sealed partial class SystemScanner
         }
     }
 
-    private static bool IsTrustedLocalTrayExecutable(string fullExecutablePath, string? trustedProductDirectoryOverride)
+    private static bool IsTrustedLocalTrayExecutable(
+        string fullExecutablePath,
+        string? trustedProductDirectoryOverride,
+        Func<string, SafeFileHandle?, SignatureResult>? signatureVerifier = null)
     {
         try
         {
@@ -553,15 +563,19 @@ public sealed partial class SystemScanner
                 return true;
             }
 
-            SignatureResult sig = AuthenticodeVerifier.VerifyOffline(fullExecutablePath, stream.SafeFileHandle);
-            bool validProductSignature = sig.Status == SignatureStatus.Valid ||
-                (sig.IsUntrustedRootOnly &&
-                 string.Equals(sig.SignerThumbprint, Rules.RulePackageManager.SigningKeyId, StringComparison.OrdinalIgnoreCase));
+            // 严禁仅凭自声明 ProductName 放行任意 Valid 第三方签名：必须同步绑定项目发布者证书指纹，
+            // 并直接从已锁定的文件句柄流解析 PE 版本资源中的 ProductName，杜绝按路径重开导致的 TOCTOU。
+            SignatureResult sig = (signatureVerifier ?? AuthenticodeVerifier.VerifyOffline)(fullExecutablePath, stream.SafeFileHandle);
+            bool trustedPublisher = !string.IsNullOrWhiteSpace(sig.SignerThumbprint) &&
+                string.Equals(sig.SignerThumbprint.Trim(), Rules.RulePackageManager.SigningKeyId, StringComparison.OrdinalIgnoreCase);
+            bool validProductSignature = trustedPublisher &&
+                (sig.Status == SignatureStatus.Valid ||
+                 (sig.Status == SignatureStatus.Untrusted && sig.IsUntrustedRootOnly));
             if (validProductSignature)
             {
-                FileVersionInfo versionInfo = FileVersionInfo.GetVersionInfo(fullExecutablePath);
-                if (!string.IsNullOrWhiteSpace(versionInfo.ProductName) &&
-                    versionInfo.ProductName.StartsWith("SteamSentinel", StringComparison.OrdinalIgnoreCase))
+                string? productName = TryReadPeProductName(stream);
+                if (!string.IsNullOrWhiteSpace(productName) &&
+                    productName.StartsWith("SteamSentinel", StringComparison.OrdinalIgnoreCase))
                 {
                     return true;
                 }
@@ -574,6 +588,281 @@ public sealed partial class SystemScanner
             return false;
         }
     }
+
+    /// <summary>
+    /// 直接从已加锁打开的文件流解析 PE 原生 RT_VERSION 资源中的 ProductName，
+    /// 避免 FileVersionInfo 按路径重开引发的未绑定句柄读取风险。
+    /// </summary>
+    internal static string? TryReadPeProductName(Stream stream)
+    {
+        if (!stream.CanSeek || !stream.CanRead)
+        {
+            return null;
+        }
+
+        long originalPosition = stream.Position;
+        try
+        {
+            if (stream.Length is < 64 or > 64L * 1024 * 1024)
+            {
+                return null;
+            }
+
+            stream.Position = 0;
+            using PEReader pe = new(stream, PEStreamOptions.LeaveOpen);
+            if (pe.PEHeaders.PEHeader is not { } peHeader)
+            {
+                return null;
+            }
+
+            DirectoryEntry rsrcDirectory = peHeader.ResourceTableDirectory;
+            if (rsrcDirectory.RelativeVirtualAddress <= 0 || rsrcDirectory.Size < 16)
+            {
+                return null;
+            }
+
+            PEMemoryBlock rsrcBlock = pe.GetSectionData(rsrcDirectory.RelativeVirtualAddress);
+            if (rsrcBlock.Length < 16)
+            {
+                return null;
+            }
+
+            // 第一层：查找资源类型 ID = 16 (RT_VERSION)
+            if (!TryFindResourceEntry(rsrcBlock, dirOffset: 0, targetId: 16, requireSubdirectory: true, out int nameDirOffset))
+            {
+                return null;
+            }
+
+            // 第二层：查找版本资源名称/ID 节点（优先 ID = 1，否则取首个子目录节点）
+            if (!TryFindResourceEntry(rsrcBlock, nameDirOffset, targetId: 1, requireSubdirectory: true, out int langDirOffset) &&
+                !TryFindResourceEntry(rsrcBlock, nameDirOffset, targetId: null, requireSubdirectory: true, out langDirOffset))
+            {
+                return null;
+            }
+
+            // 第三层：查找首个语言数据项偏移
+            if (!TryFindResourceEntry(rsrcBlock, langDirOffset, targetId: null, requireSubdirectory: false, out int dataEntryOffset))
+            {
+                return null;
+            }
+
+            if (dataEntryOffset < 0 || dataEntryOffset + 16 > rsrcBlock.Length)
+            {
+                return null;
+            }
+
+            BlobReader dataEntryReader = rsrcBlock.GetReader(dataEntryOffset, 16);
+            uint dataRva = dataEntryReader.ReadUInt32();
+            uint dataSize = dataEntryReader.ReadUInt32();
+            if (dataRva == 0 || dataRva > int.MaxValue || dataSize is < 6 or > 256 * 1024)
+            {
+                return null;
+            }
+
+            PEMemoryBlock dataBlock = pe.GetSectionData((int)dataRva);
+            if (dataBlock.Length < (int)dataSize)
+            {
+                return null;
+            }
+
+            byte[] versionBytes = dataBlock.GetReader(0, (int)dataSize).ReadBytes((int)dataSize);
+            return ExtractProductNameFromVersionResource(versionBytes);
+        }
+        catch (Exception ex) when (ex is BadImageFormatException or IOException or ArgumentException or InvalidOperationException or OverflowException)
+        {
+            return null;
+        }
+        finally
+        {
+            try
+            {
+                if (stream.CanSeek)
+                {
+                    stream.Position = originalPosition;
+                }
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private static bool TryFindResourceEntry(
+        PEMemoryBlock rsrcBlock,
+        int dirOffset,
+        uint? targetId,
+        bool requireSubdirectory,
+        out int targetOffset)
+    {
+        targetOffset = 0;
+        if (dirOffset < 0 || dirOffset + 16 > rsrcBlock.Length)
+        {
+            return false;
+        }
+
+        BlobReader headerReader = rsrcBlock.GetReader(dirOffset, 16);
+        _ = headerReader.ReadUInt32();
+        _ = headerReader.ReadUInt32();
+        _ = headerReader.ReadUInt32();
+        ushort namedCount = headerReader.ReadUInt16();
+        ushort idCount = headerReader.ReadUInt16();
+        int totalEntries = Math.Min(namedCount + idCount, 256);
+
+        int entriesOffset = dirOffset + 16;
+        if (entriesOffset + totalEntries * 8 > rsrcBlock.Length)
+        {
+            totalEntries = Math.Max(0, (rsrcBlock.Length - entriesOffset) / 8);
+        }
+
+        if (totalEntries <= 0)
+        {
+            return false;
+        }
+
+        BlobReader entryReader = rsrcBlock.GetReader(entriesOffset, totalEntries * 8);
+        for (int i = 0; i < totalEntries; i++)
+        {
+            uint nameOrId = entryReader.ReadUInt32();
+            uint offsetToData = entryReader.ReadUInt32();
+            bool isSubdirectory = (offsetToData & 0x80000000u) != 0;
+            if (isSubdirectory != requireSubdirectory)
+            {
+                continue;
+            }
+
+            if (targetId is uint expectedId && ((nameOrId & 0x80000000u) != 0 || nameOrId != expectedId))
+            {
+                continue;
+            }
+
+            targetOffset = (int)(offsetToData & 0x7FFFFFFFu);
+            return targetOffset >= 0 && targetOffset < rsrcBlock.Length;
+        }
+
+        return false;
+    }
+
+    private static string? ExtractProductNameFromVersionResource(ReadOnlySpan<byte> data)
+    {
+        if (!TryReadVersionNode(data, 0, data.Length, out int rootEnd, out string rootKey, out _, out _, out int rootChildrenOffset) ||
+            !string.Equals(rootKey, "VS_VERSION_INFO", StringComparison.Ordinal))
+        {
+            return null;
+        }
+
+        int pos = rootChildrenOffset;
+        while (pos < rootEnd)
+        {
+            if (!TryReadVersionNode(data, pos, rootEnd, out int childEnd, out string childKey, out _, out _, out int stringFileChildrenOffset))
+            {
+                break;
+            }
+
+            if (string.Equals(childKey, "StringFileInfo", StringComparison.Ordinal))
+            {
+                int tablePos = stringFileChildrenOffset;
+                while (tablePos < childEnd)
+                {
+                    if (!TryReadVersionNode(data, tablePos, childEnd, out int tableEnd, out _, out _, out _, out int stringEntryOffset))
+                    {
+                        break;
+                    }
+
+                    int entryPos = stringEntryOffset;
+                    while (entryPos < tableEnd)
+                    {
+                        if (!TryReadVersionNode(data, entryPos, tableEnd, out int entryEnd, out string entryKey, out int valueOffset, out int valueByteLength, out _))
+                        {
+                            break;
+                        }
+
+                        if (string.Equals(entryKey, "ProductName", StringComparison.Ordinal) && valueByteLength >= 2)
+                        {
+                            string value = Encoding.Unicode.GetString(data.Slice(valueOffset, valueByteLength)).TrimEnd('\0');
+                            if (!string.IsNullOrWhiteSpace(value))
+                            {
+                                return value;
+                            }
+                        }
+
+                        entryPos = AlignVersionOffset(entryEnd);
+                    }
+
+                    tablePos = AlignVersionOffset(tableEnd);
+                }
+            }
+
+            pos = AlignVersionOffset(childEnd);
+        }
+
+        return null;
+    }
+
+    private static bool TryReadVersionNode(
+        ReadOnlySpan<byte> data,
+        int offset,
+        int limit,
+        out int nodeEnd,
+        out string key,
+        out int valueOffset,
+        out int valueByteLength,
+        out int childrenOffset)
+    {
+        nodeEnd = 0;
+        key = string.Empty;
+        valueOffset = 0;
+        valueByteLength = 0;
+        childrenOffset = 0;
+
+        int aligned = AlignVersionOffset(offset);
+        if (aligned < 0 || aligned + 6 > limit)
+        {
+            return false;
+        }
+
+        ushort totalLength = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(aligned, 2));
+        ushort rawValueLength = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(aligned + 2, 2));
+        ushort valueType = BinaryPrimitives.ReadUInt16LittleEndian(data.Slice(aligned + 4, 2));
+        if (totalLength < 6 || aligned + totalLength > limit)
+        {
+            return false;
+        }
+
+        nodeEnd = aligned + totalLength;
+        int keyStart = aligned + 6;
+        int cursor = keyStart;
+        int keyEnd = -1;
+        while (cursor + 2 <= nodeEnd)
+        {
+            if (data[cursor] == 0 && data[cursor + 1] == 0)
+            {
+                keyEnd = cursor;
+                break;
+            }
+
+            cursor += 2;
+        }
+
+        if (keyEnd < 0)
+        {
+            return false;
+        }
+
+        key = Encoding.Unicode.GetString(data.Slice(keyStart, keyEnd - keyStart));
+        int afterKey = AlignVersionOffset(keyEnd + 2);
+        if (afterKey > nodeEnd)
+        {
+            return false;
+        }
+
+        valueOffset = afterKey;
+        int rawBytes = valueType == 1 ? rawValueLength * 2 : rawValueLength;
+        valueByteLength = Math.Clamp(rawBytes, 0, nodeEnd - valueOffset);
+        childrenOffset = Math.Min(nodeEnd, AlignVersionOffset(valueOffset + valueByteLength));
+        return true;
+    }
+
+    private static int AlignVersionOffset(int offset) => (offset + 3) & ~3;
 
     private async Task ScanTaskFilesAsync(ScanReport report, CancellationToken cancellationToken)
     {

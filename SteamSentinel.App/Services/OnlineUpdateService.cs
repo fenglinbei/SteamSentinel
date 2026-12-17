@@ -2,6 +2,7 @@ using System.Buffers;
 using System.Globalization;
 using System.Net;
 using System.Net.Http;
+using System.Runtime.ExceptionServices;
 using System.Security;
 using System.Security.Cryptography;
 using Microsoft.Win32.SafeHandles;
@@ -593,21 +594,22 @@ internal sealed class OnlineUpdateService : IDisposable
                 TryDeleteFile(tempFilePath);
                 throw;
             }
-            catch (InvalidDataException)
-            {
-                TryDeleteFile(tempFilePath);
-                throw;
-            }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
                 TryDeleteFile(tempFilePath);
                 throw;
             }
-            catch (Exception ex) when (ex is HttpRequestException or IOException or OperationCanceledException)
+            catch (Exception ex) when (ex is HttpRequestException or IOException or InvalidDataException or OperationCanceledException)
             {
+                // 单镜像 0 字节、截断或临时传输异常时清理临时文件并允许回退至清单后续镜像
                 TryDeleteFile(tempFilePath);
                 lastFailure = ex;
             }
+        }
+
+        if (lastFailure is InvalidDataException invalidData)
+        {
+            ExceptionDispatchInfo.Capture(invalidData).Throw();
         }
 
         throw new HttpRequestException(

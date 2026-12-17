@@ -493,11 +493,13 @@ public partial class MainWindow
     private static bool StartDefaultInstallerProcess(ProcessStartInfo startInfo)
     {
         using Process? process = Process.Start(startInfo);
-        return true;
+        return process is not null;
     }
 
     private static void DefaultShutdownAfterInstallerLaunch()
     {
+        // 先标记显式退出，防止开启托盘常驻时 OnClosing 将关闭流程误转为 Hide()
+        (Application.Current as App)?.RequestExplicitExit();
         Application.Current?.Shutdown();
     }
 

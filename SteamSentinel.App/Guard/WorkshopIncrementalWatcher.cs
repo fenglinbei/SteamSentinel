@@ -40,6 +40,12 @@ internal sealed record WorkshopIncrementalWatcherOptions
     /// <summary>主界面正在执行用户主动扫描时的让行判断回调（返回 true 时延后派发后台 Worker）。</summary>
     public Func<bool>? ShouldYield { get; init; }
 
+    /// <summary>FileSystemWatcher 异常断开或缓冲区溢出后退避重建的初始延迟（默认 1 秒）。</summary>
+    public TimeSpan WatcherRebuildInitialDelay { get; init; } = TimeSpan.FromSeconds(1);
+
+    /// <summary>FileSystemWatcher 异常退避重建的最大延迟（默认 30 秒）。</summary>
+    public TimeSpan WatcherRebuildMaxDelay { get; init; } = TimeSpan.FromSeconds(30);
+
     /// <summary>串行低优先级目标扫描委托，接收待预检的 Mod/工坊条目目录路径并返回扫描报告。</summary>
     public required Func<string, CancellationToken, Task<ScanReport>> ScanTargetAsync { get; init; }
 }
@@ -69,7 +75,7 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
 
     private readonly object _lifecycleSync = new();
     private readonly object _queueSync = new();
-    private readonly List<FileSystemWatcher> _watchers = [];
+    private readonly Dictionary<string, WatchedDirectoryState> _watchers = new(StringComparer.OrdinalIgnoreCase);
     private readonly ConcurrentDictionary<string, PendingTargetStability> _pendingTargets = new(StringComparer.OrdinalIgnoreCase);
     private readonly Queue<string> _scanQueue = new();
     private readonly HashSet<string> _queuedTargetSet = new(StringComparer.OrdinalIgnoreCase);
@@ -78,6 +84,7 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
 
     private CancellationTokenSource? _runCts;
     private Task? _consumerTask;
+    private int _snapshotCaptureCount;
     private bool _running;
     private bool _disposed;
 
@@ -148,6 +155,21 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             }
         }
     }
+
+    /// <summary>当前实际挂载的 FileSystemWatcher 数量（用于诊断与测试）。</summary>
+    internal int ActiveWatcherCount
+    {
+        get
+        {
+            lock (_lifecycleSync)
+            {
+                return _watchers.Values.Count(state => state.Watcher is not null);
+            }
+        }
+    }
+
+    /// <summary>累计执行的目录快照采样次数（用于测试确认回调线程零阻塞采样）。</summary>
+    internal int SnapshotCaptureCount => Volatile.Read(ref _snapshotCaptureCount);
 
     /// <summary>进入无限期暂停，暂停期间跳过增量预检触发与告警派发。</summary>
     public void Pause() => _pauseState.Pause();
@@ -235,7 +257,7 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
     {
         CancellationTokenSource? cts;
         Task? consumerTask;
-        List<FileSystemWatcher> watchers;
+        List<WatchedDirectoryState> watchers;
         List<PendingTargetStability> pending;
 
         lock (_lifecycleSync)
@@ -251,7 +273,7 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             consumerTask = _consumerTask;
             _consumerTask = null;
 
-            watchers = [.. _watchers];
+            watchers = [.. _watchers.Values];
             _watchers.Clear();
 
             pending = [.. _pendingTargets.Values];
@@ -271,9 +293,9 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             item.Dispose();
         }
 
-        foreach (FileSystemWatcher watcher in watchers)
+        foreach (WatchedDirectoryState watcher in watchers)
         {
-            try { watcher.Dispose(); } catch { }
+            watcher.Dispose();
         }
 
         if (consumerTask is not null)
@@ -282,6 +304,40 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
         }
 
         cts?.Dispose();
+    }
+
+    /// <summary>触发指定监控目录的异常退避重建流程（内部测试挂钩）。</summary>
+    internal void SimulateWatcherErrorForTesting(string directory)
+    {
+        WatchedDirectoryState? state;
+        lock (_lifecycleSync)
+        {
+            string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
+            if (!_watchers.TryGetValue(fullRoot, out state) || _runCts is null || _disposed)
+            {
+                return;
+            }
+        }
+
+        HandleWatcherError(state, new IOException("Simulated watcher failure"));
+    }
+
+    /// <summary>直接以事件回调语义触发目标路径调度（用于测试校验回调线程零阻塞采样）。</summary>
+    internal void ProcessWatchEventForTesting(string rootDirectory, bool isWorkshopContentRoot, string changedPath)
+    {
+        CancellationToken token;
+        lock (_lifecycleSync)
+        {
+            if (!_running || _runCts is null || _disposed)
+            {
+                return;
+            }
+
+            token = _runCts.Token;
+        }
+
+        string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDirectory));
+        OnWatchEvent(fullRoot, isWorkshopContentRoot, changedPath, token);
     }
 
     private void AttachWatcherLocked(string rootDirectory, bool isWorkshopContentRoot, CancellationToken token)
@@ -294,7 +350,26 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
         }
 
         string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootDirectory));
-        FileSystemWatcher watcher = new(fullRoot)
+        if (_watchers.ContainsKey(fullRoot))
+        {
+            return;
+        }
+
+        WatchedDirectoryState state = new(fullRoot, isWorkshopContentRoot, token);
+        _watchers[fullRoot] = state;
+        state.Watcher = CreateAndBindWatcher(state);
+    }
+
+    private FileSystemWatcher? CreateAndBindWatcher(WatchedDirectoryState state)
+    {
+        if (!ContentDiscovery.IsLocalSafePath(state.Directory) ||
+            Validation.ContainsReparsePoint(state.Directory) ||
+            !Directory.Exists(state.Directory))
+        {
+            return null;
+        }
+
+        FileSystemWatcher watcher = new(state.Directory)
         {
             Filter = "*",
             IncludeSubdirectories = true,
@@ -302,12 +377,103 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             NotifyFilter = NotifyFilters.FileName | NotifyFilters.DirectoryName | NotifyFilters.LastWrite | NotifyFilters.Size | NotifyFilters.CreationTime
         };
 
-        watcher.Created += (_, e) => OnWatchEvent(fullRoot, isWorkshopContentRoot, e.FullPath, token);
-        watcher.Changed += (_, e) => OnWatchEvent(fullRoot, isWorkshopContentRoot, e.FullPath, token);
-        watcher.Renamed += (_, e) => OnWatchEvent(fullRoot, isWorkshopContentRoot, e.FullPath, token);
+        watcher.Created += (_, e) => OnWatchEvent(state.Directory, state.IsWorkshopContentRoot, e.FullPath, state.Token);
+        watcher.Changed += (_, e) => OnWatchEvent(state.Directory, state.IsWorkshopContentRoot, e.FullPath, state.Token);
+        watcher.Renamed += (_, e) => OnWatchEvent(state.Directory, state.IsWorkshopContentRoot, e.FullPath, state.Token);
+        watcher.Error += (_, e) => HandleWatcherError(state, e.GetException());
         watcher.EnableRaisingEvents = true;
 
-        _watchers.Add(watcher);
+        return watcher;
+    }
+
+    private void HandleWatcherError(WatchedDirectoryState state, Exception? error)
+    {
+        _ = error;
+        CancellationToken token = state.Token;
+        if (_disposed || token.IsCancellationRequested)
+        {
+            return;
+        }
+
+        lock (state.Sync)
+        {
+            if (state.Rebuilding || token.IsCancellationRequested || _disposed)
+            {
+                return;
+            }
+
+            state.Rebuilding = true;
+            try
+            {
+                state.Watcher?.Dispose();
+            }
+            catch
+            {
+            }
+
+            state.Watcher = null;
+        }
+
+        _ = Task.Run(async () =>
+        {
+            TimeSpan delay = _options.WatcherRebuildInitialDelay > TimeSpan.Zero
+                ? _options.WatcherRebuildInitialDelay
+                : TimeSpan.FromSeconds(1);
+            TimeSpan maxDelay = _options.WatcherRebuildMaxDelay >= delay
+                ? _options.WatcherRebuildMaxDelay
+                : delay;
+
+            while (!token.IsCancellationRequested && !_disposed)
+            {
+                try
+                {
+                    await Task.Delay(delay, token).ConfigureAwait(false);
+                }
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
+                {
+                    break;
+                }
+
+                bool stillRunning;
+                lock (_lifecycleSync)
+                {
+                    stillRunning = _running &&
+                                   !_disposed &&
+                                   _watchers.TryGetValue(state.Directory, out WatchedDirectoryState? activeState) &&
+                                   ReferenceEquals(activeState, state);
+                }
+
+                if (!stillRunning)
+                {
+                    break;
+                }
+
+                try
+                {
+                    FileSystemWatcher? rebuilt = CreateAndBindWatcher(state);
+                    if (rebuilt is not null)
+                    {
+                        lock (state.Sync)
+                        {
+                            if (!token.IsCancellationRequested && !_disposed)
+                            {
+                                state.Watcher = rebuilt;
+                                state.Rebuilding = false;
+                                break;
+                            }
+
+                            rebuilt.Dispose();
+                        }
+                    }
+                }
+                catch
+                {
+                }
+
+                long nextTicks = Math.Min(maxDelay.Ticks, delay.Ticks * 2);
+                delay = TimeSpan.FromTicks(nextTicks);
+            }
+        }, CancellationToken.None);
     }
 
     private void OnWatchEvent(string rootDirectory, bool isWorkshopContentRoot, string changedPath, CancellationToken token)
@@ -342,58 +508,73 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             return;
         }
 
-        PendingTargetStability stability = _pendingTargets.GetOrAdd(
-            targetPath,
-            path => new PendingTargetStability(path, token));
-        stability.ResetAndSchedule(
-            _options.QuietStabilityPeriod,
-            () => HandleStabilityTimerAsync(stability, token));
+        // 事件回调线程仅重置状态标记并刷新定时器，禁止在此执行目录递归扫描以免阻塞 32 KiB 监听缓冲区
+        for (int attempt = 0; attempt < 4; attempt++)
+        {
+            if (_disposed || token.IsCancellationRequested || IsPaused)
+            {
+                return;
+            }
+
+            PendingTargetStability stability = _pendingTargets.GetOrAdd(
+                targetPath,
+                path => new PendingTargetStability(path, token));
+            if (stability.ResetAndSchedule(
+                    _options.QuietStabilityPeriod,
+                    scheduledGeneration => HandleStabilityTimerAsync(stability, scheduledGeneration, token)))
+            {
+                break;
+            }
+
+            _pendingTargets.TryRemove(new KeyValuePair<string, PendingTargetStability>(targetPath, stability));
+        }
     }
 
-    private async Task HandleStabilityTimerAsync(PendingTargetStability stability, CancellationToken token)
+    private async Task HandleStabilityTimerAsync(PendingTargetStability stability, long scheduledGeneration, CancellationToken token)
     {
-        if (_disposed || token.IsCancellationRequested)
+        if (_disposed || token.IsCancellationRequested || !stability.IsCurrentGeneration(scheduledGeneration))
         {
-            _pendingTargets.TryRemove(stability.TargetPath, out _);
-            stability.Dispose();
+            if (_disposed || token.IsCancellationRequested)
+            {
+                if (stability.TryCompleteAndDispose(scheduledGeneration))
+                {
+                    _pendingTargets.TryRemove(new KeyValuePair<string, PendingTargetStability>(stability.TargetPath, stability));
+                }
+            }
+
             return;
         }
 
-        if (IsPaused)
-        {
-            _pendingTargets.TryRemove(stability.TargetPath, out _);
-            stability.Dispose();
-            return;
-        }
-
-        if (!ContentDiscovery.IsLocalSafePath(stability.TargetPath) ||
+        if (IsPaused ||
+            !ContentDiscovery.IsLocalSafePath(stability.TargetPath) ||
             Validation.ContainsReparsePoint(stability.TargetPath) ||
             (!Directory.Exists(stability.TargetPath) && !File.Exists(stability.TargetPath)))
         {
-            _pendingTargets.TryRemove(stability.TargetPath, out _);
-            stability.Dispose();
+            if (stability.TryCompleteAndDispose(scheduledGeneration))
+            {
+                _pendingTargets.TryRemove(new KeyValuePair<string, PendingTargetStability>(stability.TargetPath, stability));
+            }
+
             return;
         }
 
         TargetSizeSnapshot current = CaptureTargetSnapshot(stability.TargetPath);
-        if (current.HasLockedFile || current.FileCount == 0 || stability.HasChangedSinceLastCheck(current))
+        Interlocked.Increment(ref _snapshotCaptureCount);
+
+        StabilityAdvanceOutcome outcome = stability.TryAdvanceAfterSample(
+            scheduledGeneration,
+            current,
+            _options.QuietStabilityPeriod,
+            () => HandleStabilityTimerAsync(stability, scheduledGeneration, token),
+            out bool shouldEnqueue);
+
+        if (outcome == StabilityAdvanceOutcome.Completed)
         {
-            if (stability.IncrementCheckCount() <= MaximumStabilityReschedules)
+            _pendingTargets.TryRemove(new KeyValuePair<string, PendingTargetStability>(stability.TargetPath, stability));
+            if (shouldEnqueue && !IsPaused && !_disposed && !token.IsCancellationRequested)
             {
-                stability.UpdateSnapshot(current);
-                stability.ScheduleNextCheck(
-                    _options.QuietStabilityPeriod,
-                    () => HandleStabilityTimerAsync(stability, token));
-                return;
+                EnqueueTargetDeduplicated(stability.TargetPath);
             }
-        }
-
-        _pendingTargets.TryRemove(stability.TargetPath, out _);
-        stability.Dispose();
-
-        if (current.FileCount > 0 && !IsPaused && !token.IsCancellationRequested)
-        {
-            EnqueueTargetDeduplicated(stability.TargetPath);
         }
 
         await Task.CompletedTask.ConfigureAwait(false);
@@ -419,9 +600,15 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             added = true;
         }
 
-        if (added)
+        if (added && !_disposed)
         {
-            _queueSignal.Release();
+            try
+            {
+                _queueSignal.Release();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
         }
 
         return added;
@@ -431,13 +618,13 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
 
     private async Task RunConsumerLoopAsync(CancellationToken cancellationToken)
     {
-        while (!cancellationToken.IsCancellationRequested)
+        while (!cancellationToken.IsCancellationRequested && !_disposed)
         {
             try
             {
                 await _queueSignal.WaitAsync(cancellationToken).ConfigureAwait(false);
             }
-            catch (OperationCanceledException)
+            catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
             {
                 break;
             }
@@ -878,56 +1065,174 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
 
     private readonly record struct TargetSizeSnapshot(long TotalBytes, int FileCount, long MaxWriteTicks, bool HasLockedFile);
 
+    private enum StabilityAdvanceOutcome
+    {
+        Superseded = 0,
+        Rescheduled = 1,
+        Completed = 2
+    }
+
+    private sealed class WatchedDirectoryState(
+        string directory,
+        bool isWorkshopContentRoot,
+        CancellationToken token) : IDisposable
+    {
+        public string Directory { get; } = directory;
+        public bool IsWorkshopContentRoot { get; } = isWorkshopContentRoot;
+        public CancellationToken Token { get; } = token;
+        public object Sync { get; } = new();
+        public FileSystemWatcher? Watcher { get; set; }
+        public bool Rebuilding { get; set; }
+
+        public void Dispose()
+        {
+            lock (Sync)
+            {
+                try { Watcher?.Dispose(); } catch { }
+                Watcher = null;
+            }
+        }
+    }
+
     private sealed class PendingTargetStability(string targetPath, CancellationToken runToken) : IDisposable
     {
         private readonly object _sync = new();
         private CancellationTokenSource? _timerCts;
         private TargetSizeSnapshot _lastSnapshot;
         private bool _hasSnapshot;
+        private long _generation;
         private int _checkCount;
         private bool _disposed;
 
         public string TargetPath { get; } = targetPath;
 
-        public void ResetAndSchedule(TimeSpan delay, Func<Task> callback)
+        public bool IsCurrentGeneration(long generation)
         {
             lock (_sync)
             {
-                _checkCount = 0;
-                _lastSnapshot = CaptureTargetSnapshot(TargetPath);
-                _hasSnapshot = true;
+                return !_disposed && generation == _generation;
             }
-
-            ScheduleNextCheck(delay, callback);
         }
 
-        public void ScheduleNextCheck(TimeSpan delay, Func<Task> callback)
+        public bool ResetAndSchedule(TimeSpan delay, Func<long, Task> callback)
         {
-            CancellationTokenSource cts;
+            long generation;
+            CancellationToken timerToken;
             lock (_sync)
             {
                 if (_disposed || runToken.IsCancellationRequested)
                 {
-                    return;
+                    return false;
                 }
 
-                _timerCts?.Cancel();
-                _timerCts?.Dispose();
-                cts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
-                _timerCts = cts;
+                _checkCount = 0;
+                _lastSnapshot = default;
+                _hasSnapshot = false;
+                if (!TryPrepareNextTimerLocked(out timerToken))
+                {
+                    return false;
+                }
+
+                generation = ++_generation;
             }
 
+            StartTimerTask(delay, timerToken, () => callback(generation));
+            return true;
+        }
+
+        public StabilityAdvanceOutcome TryAdvanceAfterSample(
+            long expectedGeneration,
+            TargetSizeSnapshot current,
+            TimeSpan delay,
+            Func<Task> rescheduleCallback,
+            out bool shouldEnqueue)
+        {
+            CancellationToken timerToken;
+
+            lock (_sync)
+            {
+                if (_disposed || runToken.IsCancellationRequested || expectedGeneration != _generation)
+                {
+                    shouldEnqueue = false;
+                    return StabilityAdvanceOutcome.Superseded;
+                }
+
+                bool needsReschedule = current.HasLockedFile ||
+                                       current.FileCount == 0 ||
+                                       HasChangedSinceLastCheckLocked(current);
+                if (needsReschedule && ++_checkCount <= MaximumStabilityReschedules)
+                {
+                    _lastSnapshot = current;
+                    _hasSnapshot = true;
+                    if (!TryPrepareNextTimerLocked(out timerToken))
+                    {
+                        shouldEnqueue = false;
+                        DisposeLocked();
+                        return StabilityAdvanceOutcome.Completed;
+                    }
+                }
+                else
+                {
+                    shouldEnqueue = current.FileCount > 0;
+                    DisposeLocked();
+                    return StabilityAdvanceOutcome.Completed;
+                }
+            }
+
+            StartTimerTask(delay, timerToken, rescheduleCallback);
+            shouldEnqueue = false;
+            return StabilityAdvanceOutcome.Rescheduled;
+        }
+
+        public bool TryCompleteAndDispose(long expectedGeneration)
+        {
+            lock (_sync)
+            {
+                if (_disposed || expectedGeneration != _generation)
+                {
+                    return false;
+                }
+
+                DisposeLocked();
+                return true;
+            }
+        }
+
+        private bool TryPrepareNextTimerLocked(out CancellationToken timerToken)
+        {
+            _timerCts?.Cancel();
+            _timerCts?.Dispose();
+            try
+            {
+                CancellationTokenSource cts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+                timerToken = cts.Token;
+                _timerCts = cts;
+                return true;
+            }
+            catch (ObjectDisposedException)
+            {
+                _timerCts = null;
+                timerToken = default;
+                return false;
+            }
+        }
+
+        private static void StartTimerTask(
+            TimeSpan delay,
+            CancellationToken timerToken,
+            Func<Task> callback)
+        {
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
-                    if (!cts.Token.IsCancellationRequested)
+                    await Task.Delay(delay, timerToken).ConfigureAwait(false);
+                    if (!timerToken.IsCancellationRequested)
                     {
                         await callback().ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException)
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
                 {
                 }
                 catch
@@ -936,51 +1241,36 @@ internal sealed partial class WorkshopIncrementalWatcher : IDisposable, IAsyncDi
             }, CancellationToken.None);
         }
 
-        public bool HasChangedSinceLastCheck(TargetSizeSnapshot current)
+        private bool HasChangedSinceLastCheckLocked(TargetSizeSnapshot current)
         {
-            lock (_sync)
+            if (!_hasSnapshot)
             {
-                if (!_hasSnapshot)
-                {
-                    return true;
-                }
-
-                return current.TotalBytes != _lastSnapshot.TotalBytes ||
-                       current.FileCount != _lastSnapshot.FileCount ||
-                       current.MaxWriteTicks != _lastSnapshot.MaxWriteTicks;
+                return true;
             }
+
+            return current.TotalBytes != _lastSnapshot.TotalBytes ||
+                   current.FileCount != _lastSnapshot.FileCount ||
+                   current.MaxWriteTicks != _lastSnapshot.MaxWriteTicks;
         }
 
-        public void UpdateSnapshot(TargetSizeSnapshot snapshot)
+        private void DisposeLocked()
         {
-            lock (_sync)
+            if (_disposed)
             {
-                _lastSnapshot = snapshot;
-                _hasSnapshot = true;
+                return;
             }
-        }
 
-        public int IncrementCheckCount()
-        {
-            lock (_sync)
-            {
-                return ++_checkCount;
-            }
+            _disposed = true;
+            try { _timerCts?.Cancel(); } catch { }
+            _timerCts?.Dispose();
+            _timerCts = null;
         }
 
         public void Dispose()
         {
             lock (_sync)
             {
-                if (_disposed)
-                {
-                    return;
-                }
-
-                _disposed = true;
-                try { _timerCts?.Cancel(); } catch { }
-                _timerCts?.Dispose();
-                _timerCts = null;
+                DisposeLocked();
             }
         }
     }

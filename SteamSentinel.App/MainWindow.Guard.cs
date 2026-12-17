@@ -766,7 +766,11 @@ public partial class MainWindow
             await StartScanAsync(
                 ScanMode.Custom,
                 [safePath],
-                contentRunner: (_, _, ct) => _customInspectRunnerForTesting(safePath, CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken).Token));
+                contentRunner: async (_, _, ct) =>
+                {
+                    using CancellationTokenSource linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, cancellationToken);
+                    return await _customInspectRunnerForTesting(safePath, linkedCts.Token);
+                });
         }
         else
         {

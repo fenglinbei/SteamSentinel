@@ -22,7 +22,8 @@ internal sealed record ChokepointRegistryTarget(
     RegistryHive Hive,
     RegistryView View,
     string KeyPath,
-    string HiveLabel);
+    string HiveLabel,
+    string? LogicalKeyPathForTesting = null);
 
 /// <summary>Steam 关键卡口主动哨兵配置选项。</summary>
 internal sealed record SteamChokepointWatcherOptions
@@ -412,8 +413,16 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
                 cancellationToken.ThrowIfCancellationRequested();
                 foreach ((string valueName, string valueData) in ReadRegistryStringValues(target))
                 {
-                    if (SystemScanner.IsLegitimateTrayAutoStartEntry(target.HiveLabel, target.KeyPath, valueName, valueData))
+                    string exemptionKeyPath = target.LogicalKeyPathForTesting ?? target.KeyPath;
+                    if (SystemScanner.IsLegitimateTrayAutoStartEntry(target.HiveLabel, exemptionKeyPath, valueName, valueData))
                     {
+                        // 即使命中托盘豁免条件，仍须核验目标二进制是否命中已知恶意哈希，严防伪装或被替换样本绕过哨兵
+                        if (SystemScanner.TryParseLegitimateTrayCommand(valueData, out string trayExePath) &&
+                            TryFindMalwareExecutableHash(trayExePath) is { } trayMalwareHash)
+                        {
+                            EvaluateRunEntryAndAlert(target, valueName, valueData, trayMalwareHash);
+                        }
+
                         continue;
                     }
 
@@ -673,19 +682,22 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
                 return;
             }
 
-            // 已知的 Millennium 合法依赖在存在 millennium 目录时允许，但仍以未签名代理告警区分（仅无 millennium 且无签名时高危告警）
-            if (knownRule is null &&
-                fileName.Equals("wsock32.dll", StringComparison.OrdinalIgnoreCase) &&
-                Directory.Exists(Path.Combine(fullSteamRoot, "millennium")) &&
-                signature.Status is SignatureStatus.Valid or SignatureStatus.Unsigned)
-            {
-                return;
-            }
-
             if (knownRule is null && length > 0 && length <= SteamAlertEmbeddedEvidence.MaximumBytes && stream.CanSeek)
             {
                 stream.Position = 0;
                 embeddedProof = SteamAlertEmbeddedEvidence.Inspect(stream, _rules, cancellationToken);
+            }
+
+            // 已知的 Millennium 合法依赖仅在无已知恶意哈希、无内嵌核心证据且 millennium 非重解析点时按合法组件放行
+            string millenniumDir = Path.Combine(fullSteamRoot, "millennium");
+            if (knownRule is null &&
+                embeddedProof is null &&
+                fileName.Equals("wsock32.dll", StringComparison.OrdinalIgnoreCase) &&
+                Directory.Exists(millenniumDir) &&
+                !Validation.ContainsReparsePoint(millenniumDir) &&
+                signature.Status is SignatureStatus.Valid or SignatureStatus.Unsigned)
+            {
+                return;
             }
         }
         else
@@ -947,36 +959,48 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
         }
     }
 
-    private void EvaluateRunEntryAndAlert(ChokepointRegistryTarget target, string valueName, string valueData)
+    private string? TryFindMalwareExecutableHash(string? executablePath)
+    {
+        if (string.IsNullOrWhiteSpace(executablePath) ||
+            !ContentDiscovery.IsLocalSafePath(executablePath) ||
+            Validation.ContainsReparsePoint(executablePath) ||
+            !File.Exists(executablePath))
+        {
+            return null;
+        }
+
+        try
+        {
+            using FileStream stream = GuardSafeFile.OpenReadOnly(executablePath);
+            if (stream.Length is > 0 and <= 64L * 1024 * 1024)
+            {
+                string hash = Hashing.Sha256StreamAsync(stream, CancellationToken.None, maximumBytes: 64L * 1024 * 1024)
+                    .GetAwaiter()
+                    .GetResult();
+                if (FindMalwareRule(hash) is not null)
+                {
+                    return hash;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
+    private void EvaluateRunEntryAndAlert(
+        ChokepointRegistryTarget target,
+        string valueName,
+        string valueData,
+        string? precomputedMalwareExeHash = null)
     {
         bool knownRunName = _rules.KnownRunValueNames.Contains(valueName, StringComparer.OrdinalIgnoreCase);
         bool knownIndicator = ContainsKnownIndicator(valueData);
 
-        string? matchedMalwareExeHash = null;
-        string? exeCandidate = ExtractFirstExecutableCandidate(valueData);
-        if (exeCandidate is not null &&
-            ContentDiscovery.IsLocalSafePath(exeCandidate) &&
-            !Validation.ContainsReparsePoint(exeCandidate) &&
-            File.Exists(exeCandidate))
-        {
-            try
-            {
-                using FileStream stream = GuardSafeFile.OpenReadOnly(exeCandidate);
-                if (stream.Length is > 0 and <= 64L * 1024 * 1024)
-                {
-                    string hash = Hashing.Sha256StreamAsync(stream, CancellationToken.None, maximumBytes: 64L * 1024 * 1024)
-                        .GetAwaiter()
-                        .GetResult();
-                    if (FindMalwareRule(hash) is not null)
-                    {
-                        matchedMalwareExeHash = hash;
-                    }
-                }
-            }
-            catch
-            {
-            }
-        }
+        string? matchedMalwareExeHash = precomputedMalwareExeHash ??
+            TryFindMalwareExecutableHash(ExtractFirstExecutableCandidate(valueData));
 
         if (!knownRunName && !knownIndicator && matchedMalwareExeHash is null)
         {
@@ -1228,18 +1252,43 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
             runToken = _runCts.Token;
         }
 
-        PendingFileChange pending = _pendingDebounces.GetOrAdd(
-            normalizedFull,
-            path => new PendingFileChange(steamRoot, path, runToken));
-        pending.Schedule(_options.DebounceDelay, async () =>
+        for (int attempt = 0; attempt < 4; attempt++)
         {
-            _pendingDebounces.TryRemove(normalizedFull, out _);
-            pending.Dispose();
-            if (!runToken.IsCancellationRequested && !_disposed && !IsPaused)
+            if (_disposed || runToken.IsCancellationRequested || IsPaused)
             {
-                await InspectFileOnceAsync(steamRoot, normalizedFull, runToken).ConfigureAwait(false);
+                return;
             }
-        });
+
+            PendingFileChange pending = _pendingDebounces.GetOrAdd(
+                normalizedFull,
+                path => new PendingFileChange(steamRoot, path, runToken));
+            if (pending.TrySchedule(_options.DebounceDelay, scheduledGen =>
+                ExecuteDebouncedInspectionAsync(pending, scheduledGen, steamRoot, normalizedFull, runToken)))
+            {
+                break;
+            }
+
+            _pendingDebounces.TryRemove(new KeyValuePair<string, PendingFileChange>(normalizedFull, pending));
+        }
+    }
+
+    private async Task ExecuteDebouncedInspectionAsync(
+        PendingFileChange pending,
+        long scheduledGeneration,
+        string steamRoot,
+        string normalizedFull,
+        CancellationToken runToken)
+    {
+        if (!pending.TryCompleteAndDispose(scheduledGeneration))
+        {
+            return;
+        }
+
+        _pendingDebounces.TryRemove(new KeyValuePair<string, PendingFileChange>(normalizedFull, pending));
+        if (!runToken.IsCancellationRequested && !_disposed && !IsPaused)
+        {
+            await InspectFileOnceAsync(steamRoot, normalizedFull, runToken).ConfigureAwait(false);
+        }
     }
 
     private void TryAttachDynamicSubdirectory(string steamRoot, string createdDirectory)
@@ -1780,44 +1829,77 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
     {
         private readonly object _sync = new();
         private CancellationTokenSource? _timerCts;
+        private long _generation;
         private bool _disposed;
 
         public string SteamRoot { get; } = steamRoot;
         public string FullPath { get; } = fullPath;
 
-        public void Schedule(TimeSpan delay, Func<Task> callback)
+        public bool TrySchedule(TimeSpan delay, Func<long, Task> callback)
         {
             CancellationTokenSource cts;
+            CancellationToken timerToken;
+            long generation;
             lock (_sync)
             {
                 if (_disposed || runToken.IsCancellationRequested)
                 {
-                    return;
+                    return false;
                 }
 
                 _timerCts?.Cancel();
                 _timerCts?.Dispose();
-                cts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+                try
+                {
+                    cts = CancellationTokenSource.CreateLinkedTokenSource(runToken);
+                    timerToken = cts.Token;
+                }
+                catch (ObjectDisposedException)
+                {
+                    _timerCts = null;
+                    return false;
+                }
+
                 _timerCts = cts;
+                generation = ++_generation;
             }
 
             _ = Task.Run(async () =>
             {
                 try
                 {
-                    await Task.Delay(delay, cts.Token).ConfigureAwait(false);
-                    if (!cts.Token.IsCancellationRequested)
+                    await Task.Delay(delay, timerToken).ConfigureAwait(false);
+                    if (!timerToken.IsCancellationRequested)
                     {
-                        await callback().ConfigureAwait(false);
+                        await callback(generation).ConfigureAwait(false);
                     }
                 }
-                catch (OperationCanceledException)
+                catch (Exception ex) when (ex is OperationCanceledException or ObjectDisposedException)
                 {
                 }
                 catch
                 {
                 }
             }, CancellationToken.None);
+
+            return true;
+        }
+
+        public bool TryCompleteAndDispose(long expectedGeneration)
+        {
+            lock (_sync)
+            {
+                if (_disposed || expectedGeneration != _generation)
+                {
+                    return false;
+                }
+
+                _disposed = true;
+                try { _timerCts?.Cancel(); } catch { }
+                _timerCts?.Dispose();
+                _timerCts = null;
+                return true;
+            }
         }
 
         public void Dispose()

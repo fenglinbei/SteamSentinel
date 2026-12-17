@@ -429,6 +429,41 @@ internal static partial class Program
             Math.Abs(reportedProgress[^1] - 1.0) < 0.0001 &&
             Directory.GetFiles(installerDirOk, "*.tmp").Length == 0);
 
+        // 5a-2. 首位镜像返回 0 字节空响应时应清理临时文件并自动回退至后续可用镜像。
+        string installerDirZeroByteFallback = Path.Combine(workDir, "installer-zero-byte-fallback");
+        Phase3MockHttpHandler zeroByteMirrorHandler = new(req =>
+        {
+            if (req.RequestUri!.AbsoluteUri == installerMirror1)
+            {
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new ByteArrayContent([])
+                };
+            }
+
+            if (req.RequestUri.AbsoluteUri == installerMirror2)
+            {
+                ByteArrayContent content = new(installerBytes);
+                content.Headers.ContentLength = installerBytes.Length;
+                return new HttpResponseMessage(HttpStatusCode.OK) { Content = content };
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        using OnlineUpdateService zeroByteFallbackSvc = new(zeroByteMirrorHandler, rulesDir1, watermark, rulePub, () => fixedNow);
+        VerifiedInstallerDownload zeroFallbackDl = await zeroByteFallbackSvc.DownloadVerifiedInstallerAsync(
+            autoResult.Manifest!,
+            installerDirZeroByteFallback,
+            progress: null,
+            (_, _) => new SignatureResult(SignatureStatus.Valid, "Test valid signer") { SignerSubject = "CN=SteamSentinel Test" },
+            CancellationToken.None);
+
+        Check("V050 DownloadVerifiedInstallerAsync 首位镜像返回 0 字节时自动回退至后续镜像",
+            File.Exists(zeroFallbackDl.FilePath) &&
+            zeroFallbackDl.SourceUrl == installerMirror2 &&
+            zeroFallbackDl.Sha256 == installerSha &&
+            Directory.GetFiles(installerDirZeroByteFallback, "*.tmp").Length == 0);
+
         // 5b. SHA-256 篡改时物理删除临时文件且拒绝返回。
         string installerDirBadHash = Path.Combine(workDir, "installer-bad-hash");
         byte[] tamperedInstallerBytes = Encoding.UTF8.GetBytes("TAMPERED-INSTALLER-BINARY");

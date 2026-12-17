@@ -371,6 +371,82 @@ internal static partial class Program
 
         Check("V050 SystemScanner 拒绝非受信任临时目录未校验副本，放行带完整 SHA256SUMS 清单的本地产品包",
             untrustedDirRejected && portableManifestAccepted);
+
+        // 验证签名分支：即使 ProductName="SteamSentinel" 且签名为 Valid，非受信任指纹也严禁豁免
+        string signedUntrustedDir = Path.Combine(workDir, "signed-untrusted");
+        Directory.CreateDirectory(signedUntrustedDir);
+        string signedProductExe = Path.Combine(signedUntrustedDir, "SteamSentinel.exe");
+        if (hasBuiltLauncher)
+        {
+            File.Copy(appExePath, signedProductExe, overwrite: true);
+        }
+        else
+        {
+            File.Copy(ResolveSignedDotnetHostPath(), signedProductExe, overwrite: true);
+        }
+
+        string? readProductName;
+        using (FileStream fs = RelatedArtifactReader.Open(signedProductExe))
+        {
+            readProductName = SystemScanner.TryReadPeProductName(fs);
+        }
+
+        string signedCmd = $"\"{signedProductExe}\" --tray";
+        bool untrustedValidRejected = !SystemScanner.IsLegitimateTrayAutoStartEntry(
+            "HKCU",
+            runKeyPath,
+            "SteamSentinelTray",
+            signedCmd,
+            trustedProductDirectoryOverride: null,
+            signatureVerifier: (_, _) => new SignatureResult(SignatureStatus.Valid, "Third-party valid cert")
+            {
+                SignerThumbprint = new string('B', 40),
+                SignerSubject = "CN=ThirdParty Vendor"
+            });
+
+        bool missingThumbprintValidRejected = !SystemScanner.IsLegitimateTrayAutoStartEntry(
+            "HKCU",
+            runKeyPath,
+            "SteamSentinelTray",
+            signedCmd,
+            trustedProductDirectoryOverride: null,
+            signatureVerifier: (_, _) => new SignatureResult(SignatureStatus.Valid, "Valid without thumbprint"));
+
+        bool trustedThumbprintMatched = SystemScanner.IsLegitimateTrayAutoStartEntry(
+            "HKCU",
+            runKeyPath,
+            "SteamSentinelTray",
+            signedCmd,
+            trustedProductDirectoryOverride: null,
+            signatureVerifier: (_, _) => new SignatureResult(SignatureStatus.Valid, "Trusted SteamSentinel publisher")
+            {
+                SignerThumbprint = RulePackageManager.SigningKeyId,
+                SignerSubject = "CN=SteamSentinel"
+            });
+
+        string wrongProductDir = Path.Combine(workDir, "wrong-product-signed");
+        Directory.CreateDirectory(wrongProductDir);
+        string wrongProductExe = Path.Combine(wrongProductDir, "SteamSentinel.exe");
+        File.Copy(ResolveSignedDotnetHostPath(), wrongProductExe, overwrite: true);
+        bool wrongProductRejected = !SystemScanner.IsLegitimateTrayAutoStartEntry(
+            "HKCU",
+            runKeyPath,
+            "SteamSentinelTray",
+            $"\"{wrongProductExe}\" --tray",
+            trustedProductDirectoryOverride: null,
+            signatureVerifier: (_, _) => new SignatureResult(SignatureStatus.Valid, "Trusted thumbprint but wrong ProductName")
+            {
+                SignerThumbprint = RulePackageManager.SigningKeyId
+            });
+
+        Check("V050 SystemScanner 严拒非受信任指纹的 Valid 模拟签名并校验句柄绑定的 ProductName",
+            untrustedValidRejected &&
+            missingThumbprintValidRejected &&
+            wrongProductRejected &&
+            (!hasBuiltLauncher ||
+             (!string.IsNullOrWhiteSpace(readProductName) &&
+              readProductName.StartsWith("SteamSentinel", StringComparison.OrdinalIgnoreCase) &&
+              trustedThumbprintMatched)));
     }
 
     private static async Task TestSingleInstanceIpcAsync(string workDir, string junctionLink)
@@ -602,11 +678,42 @@ internal static partial class Program
             return new SignatureResult(SignatureStatus.Unsigned, "Unsigned test binary");
         }
 
+        byte[] embeddedCore = EmbeddedCoreFixture();
+        string embeddedCoreHash = Hashing.Sha256Bytes(embeddedCore);
+        byte[] embeddedWsockBytes = EmbeddedHostFixture(embeddedCore);
+
+        string portableMalwareDir = Path.Combine(workDir, "portable-malware-tray");
+        Directory.CreateDirectory(portableMalwareDir);
+        string portableMalwareExe = Path.Combine(portableMalwareDir, "SteamSentinel.exe");
+        byte[] portableMalwareBytes = "MZ_PORTABLE_KNOWN_MALWARE_TRAY_P4"u8.ToArray();
+        await File.WriteAllBytesAsync(portableMalwareExe, portableMalwareBytes);
+        await WriteMinimalPortableManifestAsync(portableMalwareDir);
+        string portableMalwareSha = Hashing.Sha256Bytes(portableMalwareBytes);
+
+        RuleSet watcherRules = new()
+        {
+            KnownHashes =
+            [
+                .. baseRules.KnownHashes,
+                new HashRule { Id = "STEAMALERT-CORE", Sha256 = embeddedCoreHash, Malware = true, Severity = FindingSeverity.Critical },
+                new HashRule { Id = "STEAMALERT-PORTABLE-TRAY-TEST", Sha256 = portableMalwareSha, Malware = true, Severity = FindingSeverity.Critical }
+            ],
+            KnownDomains = [.. baseRules.KnownDomains],
+            KnownProcessNames = [.. baseRules.KnownProcessNames],
+            KnownRunValueNames = [.. baseRules.KnownRunValueNames],
+            KnownTaskNames = [.. baseRules.KnownTaskNames],
+            KnownPathTemplates = [.. baseRules.KnownPathTemplates],
+            SuspiciousStrings = [.. baseRules.SuspiciousStrings],
+            SteamInjectionNames = [.. baseRules.SteamInjectionNames],
+            DangerousExtensions = [.. baseRules.DangerousExtensions],
+            ArchiveExtensions = [.. baseRules.ArchiveExtensions]
+        };
+
         ConcurrentQueue<GuardAlertEvent> alerts = new();
         SteamChokepointWatcherOptions options = new()
         {
             SteamRoots = [steamRoot],
-            Rules = baseRules,
+            Rules = watcherRules,
             DebounceDelay = TimeSpan.FromMilliseconds(200),
             RegistryPollInterval = TimeSpan.FromMinutes(10),
             AlertCooldown = TimeSpan.FromMinutes(5),
@@ -719,6 +826,113 @@ internal static partial class Program
                 regAlerts.Any(a => a.Finding?.RuleId == "STEAM-IFEO-DEBUGGER-HIJACK" && a.Severity == FindingSeverity.Critical) &&
                 regAlerts.Any(a => a.Finding?.RuleId == "PERSISTENCE-RUN-KNOWN") &&
                 regCooldownDedup);
+
+            // 6b. 即使 SteamSentinelTray 命中便携清单豁免，若目标 EXE 命中已知恶意哈希仍必须告警
+            string isolatedExemptionRunKey = $@"{testRegistryPrefix}\Chokepoint\ExemptionRun";
+            List<GuardAlertEvent> trayExemptionAlerts = [];
+            using (SteamChokepointWatcher trayCheckWatcher = new(new SteamChokepointWatcherOptions
+            {
+                SteamRoots = [],
+                Rules = watcherRules,
+                RegistryPollInterval = TimeSpan.FromMinutes(10),
+                AlertCooldown = TimeSpan.FromMinutes(5),
+                UtcNowProvider = () => fakeNow,
+                RunRegistryTargets =
+                [
+                    new ChokepointRegistryTarget(
+                        RegistryHive.CurrentUser,
+                        RegistryView.Default,
+                        isolatedExemptionRunKey,
+                        "HKCU",
+                        LogicalKeyPathForTesting: @"Software\Microsoft\Windows\CurrentVersion\Run")
+                ],
+                IfeoRegistryTargets = []
+            }))
+            {
+                trayCheckWatcher.AlertRaised += (_, evt) => trayExemptionAlerts.Add(evt);
+
+                if (File.Exists(appExePath))
+                {
+                    using RegistryKey hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Default);
+                    using RegistryKey runKey = hkcu.CreateSubKey(isolatedExemptionRunKey, writable: true);
+                    runKey.SetValue("SteamSentinelTray", $"\"{appExePath}\" --tray", RegistryValueKind.String);
+                }
+
+                await trayCheckWatcher.PollRegistryOnceAsync();
+                bool cleanTraySkipped = trayExemptionAlerts.Count == 0;
+
+                using (RegistryKey hkcu = RegistryKey.OpenBaseKey(RegistryHive.CurrentUser, RegistryView.Default))
+                using (RegistryKey runKey = hkcu.CreateSubKey(isolatedExemptionRunKey, writable: true))
+                {
+                    runKey.SetValue("SteamSentinelTray", $"\"{portableMalwareExe}\" --tray", RegistryValueKind.String);
+                }
+
+                await trayCheckWatcher.PollRegistryOnceAsync();
+                bool portableExempted = SystemScanner.IsLegitimateTrayAutoStartEntry(
+                    "HKCU",
+                    @"Software\Microsoft\Windows\CurrentVersion\Run",
+                    "SteamSentinelTray",
+                    $"\"{portableMalwareExe}\" --tray");
+
+                Check("V050 SteamChokepointWatcher 命中便携托盘豁免路径但包含已知恶意哈希时绝不跳过告警",
+                    cleanTraySkipped &&
+                    portableExempted &&
+                    trayExemptionAlerts.Count == 1 &&
+                    trayExemptionAlerts[0].Severity == FindingSeverity.Critical &&
+                    trayExemptionAlerts[0].Finding is { RuleId: "PERSISTENCE-RUN-KNOWN", IsKnownMalware: true } &&
+                    string.Equals(trayExemptionAlerts[0].Finding?.Sha256, portableMalwareSha, StringComparison.OrdinalIgnoreCase));
+            }
+
+            // 6c. Millennium wsock32.dll 豁免不得屏蔽内嵌假红信载荷与重解析点 millennium 目录
+            string millenniumDir = Path.Combine(steamRoot, "millennium");
+            string wsockPath = Path.Combine(steamRoot, "wsock32.dll");
+            Directory.CreateDirectory(millenniumDir);
+
+            int countBeforeBenignWsock = alerts.Count;
+            await File.WriteAllBytesAsync(wsockPath, "MZ_BENIGN_MILLENNIUM_WSOCK32"u8.ToArray());
+            await Task.Delay(450);
+            bool benignMillenniumExempted = alerts.Count == countBeforeBenignWsock;
+
+            await File.WriteAllBytesAsync(wsockPath, embeddedWsockBytes);
+            await WaitUntilAsync(() => alerts.Count > countBeforeBenignWsock, TimeSpan.FromSeconds(5));
+            GuardAlertEvent[] embeddedWsockAlerts = alerts.Skip(countBeforeBenignWsock).ToArray();
+            bool embeddedWsockDetected = embeddedWsockAlerts.Any(a =>
+                a.TargetPath.Equals(wsockPath, StringComparison.OrdinalIgnoreCase) &&
+                a.Severity == FindingSeverity.Critical &&
+                a.Finding?.RuleId == SteamAlertEmbeddedEvidence.RuleId);
+
+            File.Delete(wsockPath);
+            Directory.Delete(millenniumDir, recursive: false);
+            string junctionMillenniumTarget = Path.Combine(workDir, "millennium-junction-target");
+            Directory.CreateDirectory(junctionMillenniumTarget);
+            Directory.CreateDirectory(millenniumDir);
+            V020RecoverySetJunction(millenniumDir, junctionMillenniumTarget);
+            try
+            {
+                int countBeforeJunctionWsock = alerts.Count;
+                await File.WriteAllBytesAsync(wsockPath, "MZ_JUNCTION_MILLENNIUM_WSOCK32"u8.ToArray());
+                await WaitUntilAsync(() => alerts.Count > countBeforeJunctionWsock, TimeSpan.FromSeconds(5));
+                GuardAlertEvent[] junctionWsockAlerts = alerts.Skip(countBeforeJunctionWsock).ToArray();
+                bool junctionMillenniumRejected = junctionWsockAlerts.Any(a =>
+                    a.TargetPath.Equals(wsockPath, StringComparison.OrdinalIgnoreCase) &&
+                    a.Severity == FindingSeverity.High &&
+                    a.Finding?.RuleId == "STEAM-PROXY-DLL-PRESENT");
+
+                Check("V050 SteamChokepointWatcher 在 millennium 存在时仍检出内嵌载荷 wsock32.dll 且拒绝重解析点豁免",
+                    benignMillenniumExempted && embeddedWsockDetected && junctionMillenniumRejected);
+            }
+            finally
+            {
+                if (File.Exists(wsockPath))
+                {
+                    File.Delete(wsockPath);
+                }
+
+                if (Directory.Exists(millenniumDir))
+                {
+                    Directory.Delete(millenniumDir, recursive: false);
+                }
+            }
 
             // 7. 异常退避重建与 Dispose 释放确认
             watcher.SimulateWatcherErrorForTesting(steamRoot);
@@ -993,6 +1207,64 @@ internal static partial class Program
 
                 Check("V050 WorkshopIncrementalWatcher 队列支持去重且严格限制最大 64 个待扫描项",
                     accepted == 64 && duplicateRejected && queueCount == 64);
+            }
+
+            // 3d. 验证回调线程零同步采样与 Error 事件后指数退避自愈重建
+            string healRoot = Path.Combine(workDir, "heal-mods");
+            string asyncSampleMod = Path.Combine(healRoot, "AsyncSampleMod");
+            Directory.CreateDirectory(asyncSampleMod);
+            await File.WriteAllBytesAsync(Path.Combine(asyncSampleMod, "payload.dll"), "MZ_ASYNC_SAMPLE"u8.ToArray());
+
+            ConcurrentQueue<string> healScanned = new();
+            using (WorkshopIncrementalWatcher healWatcher = new(new WorkshopIncrementalWatcherOptions
+            {
+                WorkshopContentRoots = [],
+                ModRoots = [healRoot],
+                QuietStabilityPeriod = TimeSpan.FromMilliseconds(120),
+                WatcherRebuildInitialDelay = TimeSpan.FromMilliseconds(30),
+                WatcherRebuildMaxDelay = TimeSpan.FromMilliseconds(120),
+                ScanTargetAsync = (target, _) =>
+                {
+                    healScanned.Enqueue(target);
+                    return Task.FromResult(new ScanReport { Mode = ScanMode.Quick, CompletedAtUtc = DateTimeOffset.UtcNow });
+                }
+            }))
+            {
+                healWatcher.Start();
+                int initialWatchers = healWatcher.ActiveWatcherCount;
+                int beforeSyncCallback = healWatcher.SnapshotCaptureCount;
+                healWatcher.ProcessWatchEventForTesting(
+                    healRoot,
+                    isWorkshopContentRoot: false,
+                    Path.Combine(asyncSampleMod, "payload.dll"));
+                int immediatelyAfterCallback = healWatcher.SnapshotCaptureCount;
+
+                await WaitUntilAsync(
+                    () => healScanned.Any(p => p.Equals(asyncSampleMod, StringComparison.OrdinalIgnoreCase)),
+                    TimeSpan.FromSeconds(5));
+                bool asyncSampledOk =
+                    immediatelyAfterCallback == beforeSyncCallback &&
+                    healWatcher.SnapshotCaptureCount >= beforeSyncCallback + 2 &&
+                    healScanned.Any(p => p.Equals(asyncSampleMod, StringComparison.OrdinalIgnoreCase));
+
+                healWatcher.SimulateWatcherErrorForTesting(healRoot);
+                await WaitUntilAsync(
+                    () => healWatcher.IsRunning && healWatcher.ActiveWatcherCount == initialWatchers,
+                    TimeSpan.FromSeconds(3));
+                bool healedWatcherAlive = healWatcher.IsRunning && healWatcher.ActiveWatcherCount == initialWatchers;
+
+                string postHealMod = Path.Combine(healRoot, "PostErrorRebuildMod");
+                Directory.CreateDirectory(postHealMod);
+                await File.WriteAllBytesAsync(Path.Combine(postHealMod, "healed.dll"), "MZ_POST_ERROR_HEAL"u8.ToArray());
+                await WaitUntilAsync(
+                    () => healScanned.Any(p => p.Equals(postHealMod, StringComparison.OrdinalIgnoreCase)),
+                    TimeSpan.FromSeconds(5));
+
+                Check("V050 WorkshopIncrementalWatcher 回调线程零同步采样并在 Error 事件后完成退避自愈重建",
+                    initialWatchers == 1 &&
+                    asyncSampledOk &&
+                    healedWatcherAlive &&
+                    healScanned.Any(p => p.Equals(postHealMod, StringComparison.OrdinalIgnoreCase)));
             }
 
             // 4. 暂停静音后不派发扫描；Dispose 彻底释放不再响应新文件
