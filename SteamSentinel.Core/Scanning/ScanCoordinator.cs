@@ -324,14 +324,20 @@ public sealed class ScanCoordinator
 
                     if (project.ParseError is not null)
                     {
+                        // 空工坊目录（常见于取消订阅或下载未完成）无任何可执行内容，仅作信息提示；非空目录保持原中风险。
+                        bool emptyProject = IsSafelyEmptyDirectory(projectDirectory);
                         report.Findings.Add(new Finding
                         {
                             RuleId = "WORKSHOP-PROJECT-METADATA",
                             Category = FindingCategory.WallpaperEngine,
-                            Severity = FindingSeverity.Medium,
-                            Score = 35,
-                            TitleText = MessageText.Create("Backend.Core.ScanCoordinator.RunAsync.26"),
-                            DescriptionText = project.ParseErrorText,
+                            Severity = emptyProject ? FindingSeverity.Information : FindingSeverity.Medium,
+                            Score = emptyProject ? 5 : 35,
+                            TitleText = emptyProject
+                                ? MessageText.Create("V051.Detect.Workshop.EmptyMetadataTitle")
+                                : MessageText.Create("Backend.Core.ScanCoordinator.RunAsync.26"),
+                            DescriptionText = emptyProject
+                                ? MessageText.Create("V051.Detect.Workshop.EmptyMetadataDesc")
+                                : project.ParseErrorText,
                             Target = projectDirectory,
                             EvidenceText = $"Workshop ID: {project.WorkshopId}",
                             WorkshopId = project.WorkshopId,
@@ -415,6 +421,23 @@ public sealed class ScanCoordinator
             return severity != 0 ? severity : right.Score.CompareTo(left.Score);
         });
         return report;
+    }
+
+    /// <summary>
+    /// 仅当目录位于本地安全路径（非重解析点/网络路径）且确实不含任何条目时返回 true；
+    /// 枚举失败（IO/权限）时保守按非空处理，避免将无法检查的目录误降级。
+    /// </summary>
+    internal static bool IsSafelyEmptyDirectory(string directory)
+    {
+        try
+        {
+            if (!ContentDiscovery.IsLocalSafePath(directory) || !Directory.Exists(directory)) return false;
+            return !Directory.EnumerateFileSystemEntries(directory).Any();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return false;
+        }
     }
 
     private static VPetModMetadata RecordVPetMetadata(ScanReport report, string directory, CancellationToken token)

@@ -1298,7 +1298,26 @@ public sealed partial class SystemScanner
         }
 
         bool defenderDisabled = !hasThirdPartyAntivirus && !defenderUnavailable && (!antivirus || !realtime || !behavior);
-        if (defenderDisabled || disabledProfiles.Count > 0)
+        if (!defenderDisabled && hasThirdPartyAntivirus && disabledProfiles.Count > 0)
+        {
+            // 已有启用的第三方杀毒软件接管实时防护，仅 Windows 防火墙部分配置文件未开启：降级为中风险并保留一键恢复。
+            report.Findings.Add(new Finding
+            {
+                RuleId = "SECURITY-CONTROLS-DISABLED",
+                Category = FindingCategory.SecurityControl,
+                Severity = FindingSeverity.Medium,
+                Score = 45,
+                TitleText = MessageText.Create("V051.Detect.Security.FirewallOnlyTitle"),
+                DescriptionText = $"Antivirus={antivirus}; RealTime={realtime}; Behavior={behavior}; ThirdParty={string.Join(',', thirdPartyAntivirus)}; FirewallDisabled={string.Join(',', disabledProfiles)}",
+                Target = "Windows Security",
+                EvidenceText = MessageText.Create("Backend.Core.SystemScanner.ScanSecurityControlsAsync.03"),
+                HandlingDetailsText = MessageText.Create("V051.Detect.Security.FirewallOnlyDesc",
+                    string.Join(", ", thirdPartyAntivirus), string.Join(", ", disabledProfiles)),
+                CanRemediate = true,
+                SuggestedActions = [SuggestedActionKind.RestoreSecurityControls]
+            });
+        }
+        else if (defenderDisabled || disabledProfiles.Count > 0)
         {
             report.Findings.Add(new Finding
             {

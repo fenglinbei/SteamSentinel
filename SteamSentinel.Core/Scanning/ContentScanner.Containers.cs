@@ -359,12 +359,14 @@ public sealed partial class ContentScanner
             CanRemediate = rule.Malware || rule.Remediable,
             SuggestedActions = rule.Malware || rule.Remediable ? [SuggestedActionKind.QuarantineFile] : [SuggestedActionKind.ReviewOnly]
         });
+        (FindingSeverity mismatchSeverity, int mismatchScore) = type.ExtensionMismatch
+            ? ExtensionMismatchRisk(node, type) : (FindingSeverity.Medium, 40);
         if (type.ExtensionMismatch) context.Report.Findings.Add(new()
         {
             RuleId = "CONTENT-EXTENSION-MISMATCH",
             Category = type.IsArchive ? FindingCategory.Archive : FindingCategory.File,
-            Severity = type.Type == DetectedFileType.PortableExecutable ? FindingSeverity.High : FindingSeverity.Medium,
-            Score = type.Type == DetectedFileType.PortableExecutable ? 65 : 40,
+            Severity = mismatchSeverity,
+            Score = mismatchScore,
             TitleText = MessageText.Create("Backend.Core.ContentScanner.Containers.AddContainerFileFindings.03"),
             DescriptionText = MessageText.Create("Backend.Core.ContentScanner.Containers.AddContainerFileFindings.04", (Path.GetExtension(node.DisplayPath)), (type.LabelText)),
             Target = node.OriginalTarget,
@@ -388,6 +390,45 @@ public sealed partial class ContentScanner
                 WorkshopId = context.WorkshopId,
                 SuggestedActions = [SuggestedActionKind.ReviewOnly]
             });
+    }
+
+    /// <summary>
+    /// 计算扩展名与实际格式不符提示的风险等级：
+    /// 常见 PE 辅助模块扩展名降为 Low；备份扩展名仅在非嵌套本地物理文件且离线 Authenticode 有效时降为 Low；
+    /// 其余 PE 伪装（如 .jpg/.png/.txt/.mp4 或未签名备份）保持 High，非 PE 保持 Medium。
+    /// 仅影响该提示自身的等级，绝不跳过哈希、字符串、AMSI 等实质检测。
+    /// </summary>
+    private (FindingSeverity Severity, int Score) ExtensionMismatchRisk(ContainerScanNode node, FileTypeResult type)
+    {
+        if (type.Type != DetectedFileType.PortableExecutable) return (FindingSeverity.Medium, 40);
+        string ext = Path.GetExtension(node.DisplayPath);
+        if (FileTypeDetector.IsCommonAuxiliaryPeExtension(ext)) return (FindingSeverity.Low, 15);
+        if (FileTypeDetector.IsBackupPeExtension(ext) &&
+            node.ParentId is null &&
+            !node.DisplayPath.Contains("!/", StringComparison.Ordinal) &&
+            ContentDiscovery.IsLocalSafePath(node.OriginalTarget) &&
+            IsValidlySignedPhysicalFile(node.OriginalTarget))
+            return (FindingSeverity.Low, 15);
+        return (FindingSeverity.High, 65);
+    }
+
+    /// <summary>以拒绝写入/删除的只读句柄重新打开本地文件并绑定句柄做离线 Authenticode 校验；任何异常均保守视为未签名。</summary>
+    private bool IsValidlySignedPhysicalFile(string path)
+    {
+        try
+        {
+            string full = Path.GetFullPath(path);
+            using FileStream stream = RelatedArtifactReader.Open(full);
+            RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, full);
+            bool valid = PeSignatureVerifier(full, stream.SafeFileHandle) == SignatureStatus.Valid;
+            RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, full);
+            return valid;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or
+            NotSupportedException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
     }
 
     private void AddManagedSteamAlertFinding(Stream stream, ContainerContext context, ContainerScanNode node)
