@@ -84,25 +84,25 @@ internal static partial class Program
         List<VerifiedSteamBinaryRule>? binaries = null,
         List<KnownLocalCaHintRule>? hints = null,
         List<string>? revoked = null) => new()
-    {
-        SchemaVersion = schema,
-        Version = source.Version,
-        PublishedAtUtc = source.PublishedAtUtc,
-        KnownHashes = [.. source.KnownHashes],
-        KnownDomains = [.. source.KnownDomains],
-        KnownProcessNames = [.. source.KnownProcessNames],
-        KnownRunValueNames = [.. source.KnownRunValueNames],
-        KnownTaskNames = [.. source.KnownTaskNames],
-        KnownPathTemplates = [.. source.KnownPathTemplates],
-        SuspiciousStrings = [.. source.SuspiciousStrings],
-        SteamInjectionNames = [.. source.SteamInjectionNames],
-        DangerousExtensions = [.. source.DangerousExtensions],
-        ArchiveExtensions = [.. source.ArchiveExtensions],
-        RevokedRuleIds = revoked ?? [.. source.RevokedRuleIds],
-        Families = [.. source.Families],
-        VerifiedSteamBinaryHashes = binaries ?? [],
-        KnownLocalCaHints = hints ?? []
-    };
+        {
+            SchemaVersion = schema,
+            Version = source.Version,
+            PublishedAtUtc = source.PublishedAtUtc,
+            KnownHashes = [.. source.KnownHashes],
+            KnownDomains = [.. source.KnownDomains],
+            KnownProcessNames = [.. source.KnownProcessNames],
+            KnownRunValueNames = [.. source.KnownRunValueNames],
+            KnownTaskNames = [.. source.KnownTaskNames],
+            KnownPathTemplates = [.. source.KnownPathTemplates],
+            SuspiciousStrings = [.. source.SuspiciousStrings],
+            SteamInjectionNames = [.. source.SteamInjectionNames],
+            DangerousExtensions = [.. source.DangerousExtensions],
+            ArchiveExtensions = [.. source.ArchiveExtensions],
+            RevokedRuleIds = revoked ?? [.. source.RevokedRuleIds],
+            Families = [.. source.Families],
+            VerifiedSteamBinaryHashes = binaries ?? [],
+            KnownLocalCaHints = hints ?? []
+        };
 
     private static void TestV051BuiltInRules()
     {
