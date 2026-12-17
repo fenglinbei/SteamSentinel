@@ -12407,4 +12407,30 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Tray.InspectRejected" xml:space="preserve"><value>Rejected unsafe or missing sandbox inspection target: {0}</value></data>
   <data name="V050.Tray.PauseSyncedFooter" xml:space="preserve"><value>Active guard paused for 1 hour.</value></data>
   <data name="V050.Tray.ResumeSyncedFooter" xml:space="preserve"><value>Active guard resumed.</value></data>
+  <data name="V051.Detect.UnlistedBinary.UnavailableTitle" xml:space="preserve"><value>Steam directory file could not be verified offline</value></data>
+  <data name="V051.Detect.UnlistedBinary.UntrustedTitle" xml:space="preserve"><value>Steam directory file has a broken or untrusted signature</value></data>
+  <data name="V051.Detect.UnlistedBinary.CryptCompanionTitle" xml:space="preserve"><value>Unsigned legacy component in Steam directory</value></data>
+  <data name="V051.Detect.UnlistedBinary.CryptCompanionDesc" xml:space="preserve"><value>This file sits beside an official .crypt/.md5 companion manifest and matched no known malware. You can select it to back up and remove it safely; Steam will rebuild it if needed.</value></data>
+  <data name="V051.Detect.UnlistedBinary.LegacyCefTitle" xml:space="preserve"><value>Unsigned file in legacy Steam directory</value></data>
+  <data name="V051.Detect.UnlistedBinary.LegacyCefDesc" xml:space="preserve"><value>This file is inside a legacy Steam CEF directory that current Steam versions normally no longer use, and matched no known malware. You can select it to back up and clean it safely; rollback is supported.</value></data>
+  <data name="V051.Detect.SteamUi.SingleSignalTitle" xml:space="preserve"><value>Steam interface file differs from the official version (suspected anomaly)</value></data>
+  <data name="V051.Detect.Security.FirewallOnlyTitle" xml:space="preserve"><value>Windows Firewall is not fully enabled</value></data>
+  <data name="V051.Detect.Security.FirewallOnlyDesc" xml:space="preserve"><value>Third-party antivirus software ({0}) is detected; only some Windows Firewall profiles are off ({1}). Ignore this if you use a third-party firewall or turned it off intentionally.</value></data>
+  <data name="V051.Detect.Workshop.EmptyMetadataTitle" xml:space="preserve"><value>Empty leftover Wallpaper Engine Workshop folder</value></data>
+  <data name="V051.Detect.Workshop.EmptyMetadataDesc" xml:space="preserve"><value>This folder contains no files. It is usually an empty leftover after unsubscribing or removing a wallpaper and poses no security risk.</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaTitle" xml:space="preserve"><value>Self-signed root certificate from an unknown source</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaDesc" xml:space="preserve"><value>This self-signed root certificate is not in the common system or accelerator hint list. Do not delete it blindly; click "Diagnostics" if you do not recognize it.</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaEvidence" xml:space="preserve"><value>Subject={0}; SHA-1 Thumbprint={1}; Store={2}</value></data>
+  <data name="V051.Handling.UnlistedBinary.Reason" xml:space="preserve"><value>No known malware was detected, but this file could not be verified automatically as part of Steam. Older official files are usually harmless; click "Diagnostics" if unsure.</value></data>
+  <data name="V051.Handling.UnlistedBinary.UnavailableReason" xml:space="preserve"><value>No known malware was detected; offline mode lacks the local certificate chain cache needed to finish signature verification.</value></data>
+  <data name="V051.Handling.CryptCompanion.Reason" xml:space="preserve"><value>Backs up and removes the file; Steam will rebuild it from its official encrypted package if needed (reversible).</value></data>
+  <data name="V051.Handling.LegacyCef.Reason" xml:space="preserve"><value>Located in a legacy Steam directory; backs up and cleans it safely (reversible).</value></data>
+  <data name="V051.Handling.FirewallOnly.Reason" xml:space="preserve"><value>Third-party antivirus software is detected; only Windows Firewall is not fully enabled, and this can usually be ignored.</value></data>
+  <data name="V051.Handling.UnknownRootCa.Reason" xml:space="preserve"><value>Read-only notice only, with no automatic deletion; click "Diagnostics" if you do not recognize it.</value></data>
+  <data name="V051.Handling.SteamUiSingleSignal.Reason" xml:space="preserve"><value>If you have not installed Steam skins or plugins, select this item to restore the official version (auto-backup; games are unaffected).</value></data>
+  <data name="V051.Verdict.ReviewSteamFiles" xml:space="preserve"><value>No known malware · {0} Steam folder or file item(s) to review (click "Diagnostics" if unsure)</value></data>
+  <data name="V051.Verdict.ReviewMixed" xml:space="preserve"><value>No known malware · {0} setting or clue item(s) to review (click "Diagnostics" if unsure)</value></data>
+  <data name="V051.Coverage.AdminTasksHint" xml:space="preserve"><value>Standard user mode cannot inspect scheduled tasks; click "Admin window" to rescan thoroughly.</value></data>
+  <data name="V051.SteamConfig.CryptCompanionPreviewAction" xml:space="preserve"><value>Back up and remove legacy component (Steam rebuilds as needed)</value></data>
+  <data name="V051.SteamConfig.LegacyCefPreviewAction" xml:space="preserve"><value>Back up and clean legacy Steam leftover file</value></data>
 </root>

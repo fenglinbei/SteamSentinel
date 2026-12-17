@@ -12407,4 +12407,30 @@ DER SHA-256：{3}
   <data name="V050.Tray.InspectRejected" xml:space="preserve"><value>已拒绝不安全或不存在的沙箱预检目标：{0}</value></data>
   <data name="V050.Tray.PauseSyncedFooter" xml:space="preserve"><value>主动守护已暂停 1 小时。</value></data>
   <data name="V050.Tray.ResumeSyncedFooter" xml:space="preserve"><value>主动守护已恢复监听。</value></data>
+  <data name="V051.Detect.UnlistedBinary.UnavailableTitle" xml:space="preserve"><value>Steam 目录发现无法离线验签的文件</value></data>
+  <data name="V051.Detect.UnlistedBinary.UntrustedTitle" xml:space="preserve"><value>Steam 目录发现签名损坏或不受信任的文件</value></data>
+  <data name="V051.Detect.UnlistedBinary.CryptCompanionTitle" xml:space="preserve"><value>Steam 目录发现未签名的旧版组件</value></data>
+  <data name="V051.Detect.UnlistedBinary.CryptCompanionDesc" xml:space="preserve"><value>该文件旁存在官方 .crypt/.md5 清单伴随文件，未检出病毒特征；可手动勾选安全备份后移除，Steam 需要时会自动重建。</value></data>
+  <data name="V051.Detect.UnlistedBinary.LegacyCefTitle" xml:space="preserve"><value>旧版 Steam 遗留目录发现未签名文件</value></data>
+  <data name="V051.Detect.UnlistedBinary.LegacyCefDesc" xml:space="preserve"><value>该文件位于当前 Steam 通常不再使用的旧版 CEF 目录，未检出病毒特征；可手动勾选安全备份后清理，支持随时回滚。</value></data>
+  <data name="V051.Detect.SteamUi.SingleSignalTitle" xml:space="preserve"><value>Steam 界面文件与官方原版不一致（疑似异常）</value></data>
+  <data name="V051.Detect.Security.FirewallOnlyTitle" xml:space="preserve"><value>Windows 防火墙未完全开启</value></data>
+  <data name="V051.Detect.Security.FirewallOnlyDesc" xml:space="preserve"><value>已检测到第三方杀毒软件（{0}），仅 Windows 防火墙部分配置文件未开启（{1}）；自用第三方防火墙或联机关闭可忽略。</value></data>
+  <data name="V051.Detect.Workshop.EmptyMetadataTitle" xml:space="preserve"><value>Wallpaper Engine 已退订空目录残留</value></data>
+  <data name="V051.Detect.Workshop.EmptyMetadataDesc" xml:space="preserve"><value>目录内无任何文件，通常为取消订阅或移除壁纸后的空残留，无安全风险。</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaTitle" xml:space="preserve"><value>发现未知来源的自签根证书</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaDesc" xml:space="preserve"><value>该自签根证书不在常见系统/加速器提示列表中；不建议盲目删除，若不认识可点击「获取诊断码」协助确认。</value></data>
+  <data name="V051.Detect.Cert.UnknownRootCaEvidence" xml:space="preserve"><value>主题={0}；SHA-1 指纹={1}；存储位置={2}</value></data>
+  <data name="V051.Handling.UnlistedBinary.Reason" xml:space="preserve"><value>未检出已知病毒，但无法自动核验是否为 Steam 自带文件；若是官方旧版通常无害，不确定请点「获取诊断码」求助。</value></data>
+  <data name="V051.Handling.UnlistedBinary.UnavailableReason" xml:space="preserve"><value>未检出已知病毒；当前离线模式缺少本地证书链缓存，无法完成签名核验。</value></data>
+  <data name="V051.Handling.CryptCompanion.Reason" xml:space="preserve"><value>自动备份后移除，Steam 需要时会从官方加密包重建（支持随时回滚）。</value></data>
+  <data name="V051.Handling.LegacyCef.Reason" xml:space="preserve"><value>位于旧版 Steam 遗留目录，自动备份后清理（支持随时回滚）。</value></data>
+  <data name="V051.Handling.FirewallOnly.Reason" xml:space="preserve"><value>已检测到第三方杀毒软件，仅 Windows 防火墙未完全开启，通常可忽略。</value></data>
+  <data name="V051.Handling.UnknownRootCa.Reason" xml:space="preserve"><value>仅作只读提示，不提供自动删除；如不认识请点「获取诊断码」求助。</value></data>
+  <data name="V051.Handling.SteamUiSingleSignal.Reason" xml:space="preserve"><value>若未装过 Steam 皮肤/插件，建议勾选恢复官方原版（自动备份，不影响游戏）。</value></data>
+  <data name="V051.Verdict.ReviewSteamFiles" xml:space="preserve"><value>未发现已知病毒 · {0} 项 Steam 目录或待确认文件（不确定可点「获取诊断码」求助）</value></data>
+  <data name="V051.Verdict.ReviewMixed" xml:space="preserve"><value>未发现已知病毒 · {0} 项配置或线索待确认（不确定可点「获取诊断码」求助）</value></data>
+  <data name="V051.Coverage.AdminTasksHint" xml:space="preserve"><value>当前为普通权限，计划任务未能查看；如需彻底排查请点「管理员窗口」重扫。</value></data>
+  <data name="V051.SteamConfig.CryptCompanionPreviewAction" xml:space="preserve"><value>备份并移除旧版组件（Steam 将按需重建）</value></data>
+  <data name="V051.SteamConfig.LegacyCefPreviewAction" xml:space="preserve"><value>备份并清理旧版 Steam 遗留文件</value></data>
 </root>

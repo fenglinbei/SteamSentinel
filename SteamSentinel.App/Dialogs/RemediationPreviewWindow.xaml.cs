@@ -119,6 +119,8 @@ public partial class RemediationPreviewWindow : Window
             {
                 SteamSentinel.Core.Inspection.SteamConfigurationRepair.PackageRestore => "SteamConfig.PackageRestorePreviewAction",
                 SteamSentinel.Core.Inspection.SteamConfigurationRepair.UiFile => "SteamConfig.UiFileHandling",
+                SteamSentinel.Core.Inspection.SteamConfigurationRepair.CryptCompanionBinary => "V051.SteamConfig.CryptCompanionPreviewAction",
+                SteamSentinel.Core.Inspection.SteamConfigurationRepair.LegacyCefBinary => "V051.SteamConfig.LegacyCefPreviewAction",
                 _ => "SteamConfig.Handling"
             }),
             RemediationActionType.QuarantineFile or RemediationActionType.QuarantineDirectory =>
