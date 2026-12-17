@@ -4,7 +4,7 @@ using System.Text.Json.Serialization;
 
 namespace SteamSentinel.Core.Models;
 
-/// <summary>兼容字符串（"1"/"2"）与整数（1/2）格式规则架构版本号的 JSON 转换器。</summary>
+/// <summary>兼容字符串（"1"/"2"/"3"）与整数（1/2/3）格式规则架构版本号的 JSON 转换器。</summary>
 public sealed class RuleSchemaVersionStringConverter : JsonConverter<string>
 {
     public override string Read(ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options) =>
@@ -71,6 +71,30 @@ public sealed class RuleSet
     public List<string> RevokedRuleIds { get; init; } = [];
     /// <summary>声明式恶意家族拓扑定义列表（Schema v2）。</summary>
     public List<DeclarativeFamilyDefinition> Families { get; init; } = [];
+    /// <summary>经人工核验的 Steam 官方二进制哈希白名单（Schema v3），仅用于降低已知官方文件的误报，不得覆盖恶意哈希。</summary>
+    public List<VerifiedSteamBinaryRule> VerifiedSteamBinaryHashes { get; init; } = [];
+    /// <summary>已知合法本地根证书主题提示列表（Schema v3），仅用于诊断展示归因，不改变证书风险判定。</summary>
+    public List<KnownLocalCaHintRule> KnownLocalCaHints { get; init; } = [];
+}
+
+/// <summary>Steam 安装目录内经核验的官方二进制精确哈希条目（Schema v3）。</summary>
+public sealed class VerifiedSteamBinaryRule
+{
+    public string Id { get; init; } = string.Empty;
+    /// <summary>相对 Steam 根目录的路径（禁止通配符、绝对路径、.. 段及 steam.exe）。</summary>
+    public string RelativePath { get; init; } = string.Empty;
+    public string Sha256 { get; init; } = string.Empty;
+    public string Label { get; init; } = string.Empty;
+}
+
+/// <summary>已知合法本地 CA 证书主题子串提示条目（Schema v3）。</summary>
+public sealed class KnownLocalCaHintRule
+{
+    public string Id { get; init; } = string.Empty;
+    /// <summary>证书主题需包含的子串（长度 4..128，禁止过泛子串）。</summary>
+    public string SubjectContains { get; init; } = string.Empty;
+    public string DisplayName { get; init; } = string.Empty;
+    public string Category { get; init; } = string.Empty;
 }
 
 /// <summary>声明式恶意家族拓扑清单（Schema v2），用于在不升级二进制的前提下扩展家族目录、备份后缀、守护词元与角色映射。</summary>
@@ -115,7 +139,7 @@ public sealed record RuleSetMetadata(
 /// <summary>包含完整规则集及其来源元数据的只读快照。</summary>
 public sealed record ActiveRuleSnapshot(RuleSet Rules, RuleSetMetadata Metadata);
 
-/// <summary>离线签名规则包的明文载荷，支持 Schema v1 增量规则与 Schema v2 墓碑撤回及声明式家族定义。</summary>
+/// <summary>离线签名规则包的明文载荷，支持 Schema v1 增量规则、Schema v2 墓碑撤回及声明式家族定义、Schema v3 官方二进制白名单与本地 CA 提示。</summary>
 public sealed record RulePackagePayload(
     [property: JsonConverter(typeof(RuleSchemaVersionIntConverter))] int SchemaVersion,
     string Product,
@@ -132,7 +156,9 @@ public sealed record RulePackagePayload(
     List<StringRule>? SuspiciousStrings = null,
     List<string>? SteamInjectionNames = null,
     List<string>? RevokedRuleIds = null,
-    List<DeclarativeFamilyDefinition>? Families = null);
+    List<DeclarativeFamilyDefinition>? Families = null,
+    List<VerifiedSteamBinaryRule>? VerifiedSteamBinaryHashes = null,
+    List<KnownLocalCaHintRule>? KnownLocalCaHints = null);
 
 /// <summary>离线签名规则包及在线更新清单外层信封（绑定固定 KeyId 与 RSA-PSS/SHA-256 签名）。</summary>
 public sealed record RulePackageEnvelope(

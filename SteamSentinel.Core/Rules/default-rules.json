@@ -1,5 +1,5 @@
 {
-  "schemaVersion": "1",
+  "schemaVersion": "3",
   "version": "2026.12.13.1",
   "publishedAtUtc": "2026-12-03T00:00:00Z",
   "knownHashes": [
@@ -1273,5 +1273,18 @@
     ".xz",
     ".zst",
     ".tgz"
+  ],
+  "verifiedSteamBinaryHashes": [],
+  "knownLocalCaHints": [
+    { "id": "LOCALCA-WMPVP", "subjectContains": "WMPVP Local CA", "displayName": "完美世界竞技平台", "category": "GamePlatform" },
+    { "id": "LOCALCA-ETALIEN", "subjectContains": "ETALIEN Game Booster CA", "displayName": "外星仔加速器", "category": "Accelerator" },
+    { "id": "LOCALCA-WATTTOOLKIT", "subjectContains": "Watt Toolkit", "displayName": "Watt Toolkit / Steam++", "category": "Accelerator" },
+    { "id": "LOCALCA-BEYONDDIMENSION", "subjectContains": "BeyondDimension", "displayName": "Watt Toolkit / Steam++", "category": "Accelerator" },
+    { "id": "LOCALCA-NETEASEUU", "subjectContains": "NetEase UU", "displayName": "网易 UU 加速器", "category": "Accelerator" },
+    { "id": "LOCALCA-LEIGOD", "subjectContains": "Leigod", "displayName": "雷神加速器", "category": "Accelerator" },
+    { "id": "LOCALCA-FIDDLER", "subjectContains": "DO_NOT_TRUST_FiddlerRoot", "displayName": "Fiddler", "category": "Developer" },
+    { "id": "LOCALCA-CHARLES", "subjectContains": "Charles Proxy CA", "displayName": "Charles Proxy", "category": "Developer" },
+    { "id": "LOCALCA-HUORONG", "subjectContains": "Huorong", "displayName": "火绒安全", "category": "Security" },
+    { "id": "LOCALCA-LKYOFFICETOOLS", "subjectContains": "LiuKaiyuan (Odysseus.Yuan)", "displayName": "LKY_OfficeTools", "category": "Office" }
   ]
 }

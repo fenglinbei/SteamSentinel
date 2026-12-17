@@ -288,6 +288,7 @@ internal static partial class Program
         new("SteamDiscovery", false, false, 5, (_, _) => { TestSteamDiscovery(); return Task.CompletedTask; }),
         new("P2ADetectionPerformance", false, false, 10, (r, _) => TestP2ADetectionPerformanceAsync(r)),
         new("V050Phase1Rules", false, false, 15, (r, _) => TestV050Phase1RulesAsync(r)),
+        new("V051RulesSchema", false, false, 12, (r, _) => TestV051RulesSchemaAsync(r)),
         new("V050Phase2Telemetry", false, false, 15, (r, _) => TestV050Phase2TelemetryAsync(r)),
         new("V051TelemetryMetadata", false, false, 10, (r, _) => TestV051TelemetryMetadataAsync(r)),
         new("V050Phase3Services", false, false, 15, (r, _) => TestV050Phase3ServicesAsync(r)),
