@@ -248,7 +248,7 @@ public sealed class InMemoryRuleWatermarkStore : IRuleWatermarkStore
 
 /// <summary>
 /// 本地离线签名规则包管理器。仅信任内置发布者 RSA 公钥，使用 RSA-PSS/SHA-256 验签，
-/// 支持 Schema v1/v2、双层目录高版本优选、HKLM 单调防降级水位线校验、显式墓碑撤回与在线更新清单验签。
+/// 支持 Schema v1/v2/v3、双层目录高版本优选、HKLM 单调防降级水位线校验、显式墓碑撤回与在线更新清单验签。
 /// </summary>
 public static class RulePackageManager
 {
@@ -586,7 +586,7 @@ public static class RulePackageManager
 
         RuleSet builtIn = RuleLoader.LoadEmbedded();
         Version engineCurrent = ParseEngineVersion(ProductInfo.Version);
-        if (payload.SchemaVersion is not (1 or 2) ||
+        if (payload.SchemaVersion is not (1 or 2 or 3) ||
             !string.Equals(payload.Product, ProductName, StringComparison.Ordinal) ||
             !TryParseRuleVersion(payload.Version, out Version? incomingVersion) ||
             !TryParseRuleVersion(builtIn.Version, out Version? builtInVersion) ||
@@ -768,7 +768,30 @@ public static class RulePackageManager
             }
         }
 
-        string effectiveSchema = payload.SchemaVersion == 2 || builtIn.SchemaVersion == "2" ? "2" : builtIn.SchemaVersion;
+        string effectiveSchema = EffectiveSchemaVersion(builtIn.SchemaVersion, payload.SchemaVersion);
+        // Schema v1/v2 包不得携带 v3 属性（0.5.0 客户端会因 Disallow 拒收，必须保持对称 fail-closed）
+        if (payload.SchemaVersion < 3 &&
+            (payload.VerifiedSteamBinaryHashes is not null || payload.KnownLocalCaHints is not null))
+        {
+            throw new InvalidDataException("Schema v1/v2 规则包不得包含 v3 专属的官方二进制白名单或本地 CA 提示字段。");
+        }
+
+        // v1/v2 包仅保留内置条目（受 RevokedRuleIds 撤回）；v3 包按 Id 合并去重且禁止改写已有条目
+        List<VerifiedSteamBinaryRule> mergedBinaries = MergeById(
+            builtIn.VerifiedSteamBinaryHashes,
+            payload.VerifiedSteamBinaryHashes,
+            rule => rule.Id,
+            SameVerifiedSteamBinary,
+            revokedIds,
+            "官方二进制白名单");
+        List<KnownLocalCaHintRule> mergedCaHints = MergeById(
+            builtIn.KnownLocalCaHints,
+            payload.KnownLocalCaHints,
+            rule => rule.Id,
+            SameKnownLocalCaHint,
+            revokedIds,
+            "本地 CA 提示");
+
         RuleSet merged = new()
         {
             SchemaVersion = effectiveSchema,
@@ -785,11 +808,88 @@ public static class RulePackageManager
             DangerousExtensions = [.. builtIn.DangerousExtensions],
             ArchiveExtensions = [.. builtIn.ArchiveExtensions],
             RevokedRuleIds = normalizedRevoked,
-            Families = mergedFamilies
+            Families = mergedFamilies,
+            VerifiedSteamBinaryHashes = mergedBinaries,
+            KnownLocalCaHints = mergedCaHints
         };
 
         RuleLoader.Validate(merged);
         return merged;
+    }
+
+    /// <summary>合并后规则集架构版本取内置与外部规则包的最大值（"1"/"2"/"3"）。</summary>
+    internal static string EffectiveSchemaVersion(string? builtInSchema, int payloadSchema)
+    {
+        int builtInValue = builtInSchema switch { "3" => 3, "2" => 2, "1" => 1, _ => 0 };
+        if (builtInValue == 0 || payloadSchema is < 1 or > 3)
+            throw new InvalidDataException("规则架构版本不受支持。");
+        return Math.Max(builtInValue, payloadSchema).ToString(CultureInfo.InvariantCulture);
+    }
+
+    private static List<T> MergeById<T>(
+        IEnumerable<T> builtInItems,
+        IEnumerable<T>? additions,
+        Func<T, string> idSelector,
+        Func<T, T, bool> sameItem,
+        IReadOnlySet<string> revokedIds,
+        string label) where T : class
+    {
+        List<T> merged = [];
+        Dictionary<string, T> byId = new(StringComparer.OrdinalIgnoreCase);
+        foreach (T item in builtInItems)
+        {
+            if (item is null) throw new InvalidDataException($"内置{label}存在空条目。");
+            string id = idSelector(item) ?? string.Empty;
+            if (revokedIds.Contains(id)) continue;
+            if (!byId.TryAdd(id, item)) throw new InvalidDataException($"内置{label}存在重复标识：{id}");
+            merged.Add(item);
+        }
+        if (additions is null) return merged;
+
+        foreach (T incoming in additions)
+        {
+            if (incoming is null) throw new InvalidDataException($"规则包内存在空{label}条目。");
+            string id = idSelector(incoming) ?? string.Empty;
+            if (revokedIds.Contains(id))
+                throw new InvalidDataException($"规则包不能同时定义并撤回同一{label}：{id}");
+            if (byId.TryGetValue(id, out T? existing))
+            {
+                if (!sameItem(existing, incoming))
+                    throw new InvalidDataException($"规则包试图改写已有{label}：{id}");
+                continue;
+            }
+            byId.Add(id, incoming);
+            merged.Add(incoming);
+        }
+        return merged;
+    }
+
+    private static bool SameVerifiedSteamBinary(VerifiedSteamBinaryRule a, VerifiedSteamBinaryRule b) =>
+        string.Equals(a.Id, b.Id, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(NormalizeBinaryPath(a.RelativePath), NormalizeBinaryPath(b.RelativePath), StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.Sha256, b.Sha256, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.Label, b.Label, StringComparison.Ordinal);
+
+    private static bool SameKnownLocalCaHint(KnownLocalCaHintRule a, KnownLocalCaHintRule b) =>
+        string.Equals(a.Id, b.Id, StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.SubjectContains?.Trim(), b.SubjectContains?.Trim(), StringComparison.OrdinalIgnoreCase) &&
+        string.Equals(a.DisplayName, b.DisplayName, StringComparison.Ordinal) &&
+        string.Equals(a.Category, b.Category, StringComparison.Ordinal);
+
+    private static string NormalizeBinaryPath(string? path) => (path ?? string.Empty).Replace('\\', '/');
+
+    /// <summary>白名单/提示类列表按 Id 精确等价比较（仅用于同版本内容一致性校验）。</summary>
+    private static bool SameItemsById<T>(IReadOnlyList<T>? left, IReadOnlyList<T>? right, Func<T, string> idSelector, Func<T, T, bool> sameItem)
+    {
+        IReadOnlyList<T> l = left ?? [];
+        IReadOnlyList<T> r = right ?? [];
+        if (l.Count != r.Count) return false;
+        Dictionary<string, T> rightById = new(StringComparer.OrdinalIgnoreCase);
+        foreach (T item in r)
+            if (item is null || !rightById.TryAdd(idSelector(item), item)) return false;
+        foreach (T item in l)
+            if (item is null || !rightById.TryGetValue(idSelector(item), out T? other) || !sameItem(item, other)) return false;
+        return true;
     }
 
     internal static void ValidateTransition(ActiveRuleSnapshot current, string nextVersion, RuleSet next)
@@ -912,10 +1012,14 @@ public static class RulePackageManager
                ContainsAll(candidate.SteamInjectionNames, baseline.SteamInjectionNames);
     }
 
+    // 说明：超集校验只约束检测类规则；v3 白名单与 CA 提示属于放行/归因类，后续包缩减它们只会使检测更保守，
+    // 因此允许 v2 包在 v3 包之后发布；同版本内容一致性由 SameRuleSet 精确比较。
     private static bool SameRuleSet(RuleSet first, RuleSet second) =>
         IsSupersetOrEqualCore(first, second, allowRevocations: false) &&
         IsSupersetOrEqualCore(second, first, allowRevocations: false) &&
-        SetEquals(first.RevokedRuleIds ?? [], second.RevokedRuleIds ?? []);
+        SetEquals(first.RevokedRuleIds ?? [], second.RevokedRuleIds ?? []) &&
+        SameItemsById(first.VerifiedSteamBinaryHashes, second.VerifiedSteamBinaryHashes, rule => rule.Id, SameVerifiedSteamBinary) &&
+        SameItemsById(first.KnownLocalCaHints, second.KnownLocalCaHints, rule => rule.Id, SameKnownLocalCaHint);
 
     private static bool ContainsAll(IEnumerable<string> superset, IEnumerable<string> subset)
     {

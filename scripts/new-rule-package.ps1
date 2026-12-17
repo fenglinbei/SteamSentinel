@@ -6,10 +6,12 @@ param(
     [string]$SourceRoot = '',
     [string]$MinimumEngineVersion = '',
     [int]$ValidDays = 180,
-    [ValidateSet(1, 2)][int]$SchemaVersion = 2,
+    [ValidateSet(1, 2, 3)][int]$SchemaVersion = 2,
     [string]$RulesPath = '',
     [string[]]$RevokedRuleIds = @(),
-    [string]$FamiliesJsonPath = ''
+    [string]$FamiliesJsonPath = '',
+    [string]$VerifiedSteamBinariesJsonPath = '',
+    [string]$KnownLocalCaHintsJsonPath = ''
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -34,6 +36,18 @@ $propsXml = [xml](Get-Content -LiteralPath (Join-Path $SourceRoot 'Directory.Bui
 $productVersion = $propsXml.Project.PropertyGroup.VersionPrefix
 if ([string]::IsNullOrWhiteSpace($MinimumEngineVersion)) {
     $MinimumEngineVersion = $productVersion
+}
+# Schema v3 专属字段不得写入 v1/v2 包（0.5.0 客户端使用 UnmappedMemberHandling.Disallow 严格拒收）
+if ($SchemaVersion -lt 3 -and
+    (-not [string]::IsNullOrWhiteSpace($VerifiedSteamBinariesJsonPath) -or -not [string]::IsNullOrWhiteSpace($KnownLocalCaHintsJsonPath))) {
+    throw 'VerifiedSteamBinariesJsonPath and KnownLocalCaHintsJsonPath require -SchemaVersion 3.'
+}
+if ($SchemaVersion -ge 3) {
+    $parsedMinimumEngine = $null
+    if (-not [Version]::TryParse(([string]$MinimumEngineVersion -split '-')[0], [ref]$parsedMinimumEngine) -or
+        $parsedMinimumEngine -lt [Version]'0.5.1') {
+        throw "SchemaVersion 3 requires MinimumEngineVersion >= 0.5.1 (current: $MinimumEngineVersion)."
+    }
 }
 
 if (Test-Path -LiteralPath $OutputPath) {
@@ -99,10 +113,52 @@ $payload = [ordered]@{
     suspiciousStrings = @($defaultRules.suspiciousStrings)
     steamInjectionNames = @($defaultRules.steamInjectionNames)
 }
-if ($SchemaVersion -eq 2) {
+if ($SchemaVersion -ge 2) {
     $payload['revokedRuleIds'] = @($mergedRevoked.ToArray())
     $payload['families'] = @($mergedFamilies)
 }
+$binaryCount = 0
+$caHintCount = 0
+if ($SchemaVersion -ge 3) {
+    $rawBinaries = if (-not [string]::IsNullOrWhiteSpace($VerifiedSteamBinariesJsonPath)) {
+        @((Get-Content -LiteralPath $VerifiedSteamBinariesJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json))
+    } elseif ($null -ne $defaultRules.PSObject.Properties['verifiedSteamBinaryHashes'] -and $null -ne $defaultRules.verifiedSteamBinaryHashes) {
+        @($defaultRules.verifiedSteamBinaryHashes)
+    } else {
+        @()
+    }
+    $rawCaHints = if (-not [string]::IsNullOrWhiteSpace($KnownLocalCaHintsJsonPath)) {
+        @((Get-Content -LiteralPath $KnownLocalCaHintsJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json))
+    } elseif ($null -ne $defaultRules.PSObject.Properties['knownLocalCaHints'] -and $null -ne $defaultRules.knownLocalCaHints) {
+        @($defaultRules.knownLocalCaHints)
+    } else {
+        @()
+    }
+    $binaries = @($rawBinaries | Where-Object { $null -ne $_ } | ForEach-Object {
+        $sha = ([string]$_.sha256).Trim().ToUpperInvariant()
+        $relativePath = [string]$_.relativePath
+        $leaf = ($relativePath -replace '\\', '/').Split('/')[-1]
+        if ($sha -notmatch '^[A-F0-9]{64}$' -or [string]::IsNullOrWhiteSpace($relativePath) -or
+            $relativePath -match '[\*\?]' -or $leaf -ieq 'steam.exe') {
+            throw "Invalid verifiedSteamBinaryHashes entry: $($_.id)"
+        }
+        [ordered]@{ id = [string]$_.id; relativePath = $relativePath; sha256 = $sha; label = [string]$_.label }
+    })
+    $caHints = @($rawCaHints | Where-Object { $null -ne $_ } | ForEach-Object {
+        [ordered]@{
+            id = [string]$_.id
+            subjectContains = [string]$_.subjectContains
+            displayName = [string]$_.displayName
+            category = [string]$_.category
+        }
+    })
+    $payload['verifiedSteamBinaryHashes'] = [object[]]$binaries
+    $payload['knownLocalCaHints'] = [object[]]$caHints
+    $binaryCount = $binaries.Count
+    $caHintCount = $caHints.Count
+}
+# 签名信封格式未变化，外层架构版本封顶为 2 以兼容 0.5.0 客户端的信封解析
+$envelopeSchemaVersion = [Math]::Min($SchemaVersion, 2)
 
 $payloadJson = ($payload | ConvertTo-Json -Depth 12 -Compress)
 $payloadBytes = [Text.Encoding]::UTF8.GetBytes($payloadJson)
@@ -115,7 +171,7 @@ finally {
 }
 
 $envelope = [ordered]@{
-    schemaVersion = $SchemaVersion
+    schemaVersion = $envelopeSchemaVersion
     keyId = $SigningThumbprint
     payloadBase64 = [Convert]::ToBase64String($payloadBytes)
     signatureBase64 = [Convert]::ToBase64String($signature)
@@ -136,6 +192,8 @@ if (-not [string]::IsNullOrWhiteSpace($parentDir) -and -not (Test-Path -LiteralP
     domains = @($defaultRules.knownDomains).Count
     revokedRules = $mergedRevoked.Count
     families = @($mergedFamilies).Count
+    verifiedSteamBinaries = $binaryCount
+    knownLocalCaHints = $caHintCount
     sha256 = (Get-FileHash -LiteralPath $resolvedOutput -Algorithm SHA256).Hash
     keyId = $SigningThumbprint
     expiresAtUtc = $payload.expiresAtUtc

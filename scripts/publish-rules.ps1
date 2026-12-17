@@ -5,7 +5,7 @@ param(
     [string]$OutputDirectory = '',
     [string]$SourceRoot = '',
     [string]$RulesPath = '',
-    [ValidateSet(1, 2)][int]$SchemaVersion = 2,
+    [ValidateSet(1, 2, 3)][int]$SchemaVersion = 2,
     [string]$MinimumEngineVersion = '',
     [string]$LatestAppVersion = '',
     [string]$MinimumSupportedAppVersion = '',
@@ -18,6 +18,8 @@ param(
     [int]$ValidDays = 180,
     [string[]]$RevokedRuleIds = @(),
     [string]$FamiliesJsonPath = '',
+    [string]$VerifiedSteamBinariesJsonPath = '',
+    [string]$KnownLocalCaHintsJsonPath = '',
     [string]$SshTarget = 'aliyun',
     [string]$RemoteUpdatesDir = '/var/lib/steamsentinel-cloudhub/updates',
     [string]$RemoteInstallersDir = '/var/lib/steamsentinel-cloudhub/installers',
@@ -115,6 +117,37 @@ function Convert-StringRuleForPackage {
     return $obj
 }
 
+function Convert-VerifiedSteamBinaryForPackage {
+    param([Parameter(Mandatory = $true)]$Rule)
+
+    $sha = ([string]$Rule.sha256).Trim().ToUpperInvariant()
+    $relativePath = [string]$Rule.relativePath
+    if ($sha -notmatch '^[A-F0-9]{64}$') {
+        throw "verifiedSteamBinaryHashes 条目 SHA-256 格式无效：$($Rule.id)"
+    }
+    $leaf = ($relativePath -replace '\\', '/').Split('/')[-1]
+    if ([string]::IsNullOrWhiteSpace($relativePath) -or $relativePath -match '[\*\?]' -or $leaf -ieq 'steam.exe') {
+        throw "verifiedSteamBinaryHashes 条目相对路径无效或指向 steam.exe：$($Rule.id)"
+    }
+    return [ordered]@{
+        id           = [string]$Rule.id
+        relativePath = $relativePath
+        sha256       = $sha
+        label        = [string]$Rule.label
+    }
+}
+
+function Convert-KnownLocalCaHintForPackage {
+    param([Parameter(Mandatory = $true)]$Rule)
+
+    return [ordered]@{
+        id              = [string]$Rule.id
+        subjectContains = [string]$Rule.subjectContains
+        displayName     = [string]$Rule.displayName
+        category        = [string]$Rule.category
+    }
+}
+
 function New-SignedEnvelope {
     param(
         [Parameter(Mandatory = $true)]$PayloadObject,
@@ -180,6 +213,18 @@ $propsXml = [xml](Get-Content -LiteralPath (Join-Path $SourceRoot 'Directory.Bui
 $productVersion = [string]$propsXml.Project.PropertyGroup.VersionPrefix
 if ([string]::IsNullOrWhiteSpace($MinimumEngineVersion)) {
     $MinimumEngineVersion = $productVersion
+}
+# Schema v3 仅由 0.5.1 及以上客户端解析；v1/v2 严禁携带 v3 专属字段（0.5.0 使用 UnmappedMemberHandling.Disallow）
+if ($SchemaVersion -lt 3 -and
+    (-not [string]::IsNullOrWhiteSpace($VerifiedSteamBinariesJsonPath) -or -not [string]::IsNullOrWhiteSpace($KnownLocalCaHintsJsonPath))) {
+    throw 'VerifiedSteamBinariesJsonPath 与 KnownLocalCaHintsJsonPath 仅支持 SchemaVersion = 3。'
+}
+if ($SchemaVersion -ge 3) {
+    $parsedMinimumEngine = $null
+    if (-not [Version]::TryParse(($MinimumEngineVersion -split '-')[0], [ref]$parsedMinimumEngine) -or
+        $parsedMinimumEngine -lt [Version]'0.5.1') {
+        throw "SchemaVersion = 3 要求 MinimumEngineVersion 不低于 0.5.1（当前：$MinimumEngineVersion）。"
+    }
 }
 if ([string]::IsNullOrWhiteSpace($LatestAppVersion)) {
     $LatestAppVersion = $productVersion
@@ -307,10 +352,34 @@ $rulePayload = [ordered]@{
     suspiciousStrings    = [object[]]$normalizedStrings
     steamInjectionNames  = [string[]]@($defaultRules.steamInjectionNames | ForEach-Object { [string]$_ })
 }
-if ($SchemaVersion -eq 2) {
+if ($SchemaVersion -ge 2) {
     $rulePayload['revokedRuleIds'] = [string[]]@($mergedRevoked.ToArray())
     $rulePayload['families'] = [object[]]@($mergedFamilies)
 }
+if ($SchemaVersion -ge 3) {
+    $rawBinaries = if (-not [string]::IsNullOrWhiteSpace($VerifiedSteamBinariesJsonPath)) {
+        @((Get-Content -LiteralPath $VerifiedSteamBinariesJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json))
+    }
+    elseif ($null -ne $defaultRules.PSObject.Properties['verifiedSteamBinaryHashes'] -and $null -ne $defaultRules.verifiedSteamBinaryHashes) {
+        @($defaultRules.verifiedSteamBinaryHashes)
+    }
+    else {
+        @()
+    }
+    $rawCaHints = if (-not [string]::IsNullOrWhiteSpace($KnownLocalCaHintsJsonPath)) {
+        @((Get-Content -LiteralPath $KnownLocalCaHintsJsonPath -Raw -Encoding UTF8 | ConvertFrom-Json))
+    }
+    elseif ($null -ne $defaultRules.PSObject.Properties['knownLocalCaHints'] -and $null -ne $defaultRules.knownLocalCaHints) {
+        @($defaultRules.knownLocalCaHints)
+    }
+    else {
+        @()
+    }
+    $rulePayload['verifiedSteamBinaryHashes'] = [object[]]@($rawBinaries | Where-Object { $null -ne $_ } | ForEach-Object { Convert-VerifiedSteamBinaryForPackage -Rule $_ })
+    $rulePayload['knownLocalCaHints'] = [object[]]@($rawCaHints | Where-Object { $null -ne $_ } | ForEach-Object { Convert-KnownLocalCaHintForPackage -Rule $_ })
+}
+# 签名信封格式未变化，外层架构版本封顶为 2 以兼容 0.5.0 客户端的信封解析
+$envelopeSchemaVersion = [Math]::Min($SchemaVersion, 2)
 
 $createdTempStaging = $false
 $stageRoot = if (-not [string]::IsNullOrWhiteSpace($OutputDirectory)) {
@@ -334,7 +403,7 @@ $manifestPath = Join-Path $stageRoot 'manifest.sjson'
 $utf8NoBom = [Text.UTF8Encoding]::new($false)
 $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($certificate)
 try {
-    $srulesText = New-SignedEnvelope -PayloadObject $rulePayload -EnvelopeSchemaVersion $SchemaVersion -KeyId $SigningThumbprint -RsaKey $rsa
+    $srulesText = New-SignedEnvelope -PayloadObject $rulePayload -EnvelopeSchemaVersion $envelopeSchemaVersion -KeyId $SigningThumbprint -RsaKey $rsa
     [IO.File]::WriteAllText($srulesPath, $srulesText, $utf8NoBom)
     $srulesSha256 = (Get-FileHash -LiteralPath $srulesPath -Algorithm SHA256).Hash.ToUpperInvariant()
 
