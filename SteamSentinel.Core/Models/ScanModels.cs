@@ -101,6 +101,38 @@ public sealed partial class Finding
     public RelatedEvidenceTier? AssociationEvidenceTier { get; set; }
     public IReadOnlyList<SuggestedActionKind> SuggestedActions { get; init; } = [];
     public DateTimeOffset DetectedAtUtc { get; init; } = DateTimeOffset.UtcNow;
+
+    /// <summary>目标文件字节大小（零隐私排障元数据，仅非负值有效）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? FileSize { get; init; }
+
+    /// <summary>目标文件最近写入时间（UTC，零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? FileLastWriteTimeUtc { get; init; }
+
+    /// <summary>PE 版本资源中的文件版本号（零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeFileVersion { get; init; }
+
+    /// <summary>PE 版本资源中的产品名称（零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeProductName { get; init; }
+
+    /// <summary>PE 版本资源中的公司名称（零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeCompanyName { get; init; }
+
+    /// <summary>数字签名状态枚举名（零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SignatureStatusName { get; init; }
+
+    /// <summary>WinTrust 校验十六进制错误码（例如 0x800B0109，零隐私排障元数据）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WinTrustErrorHex { get; init; }
+
+    /// <summary>steam.cfg 配置项键名列表（仅含键名，绝不包含配置值）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ConfigKeyNames { get; init; }
 }
 
 public sealed class ScanMetrics
