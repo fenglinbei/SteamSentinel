@@ -319,6 +319,7 @@ internal static partial class Program
         new("V0116", true, false, 15, (r, _) => TestV0116Async(r)),
         new("RemediationModes", true, false, 10, (r, _) => TestRemediationModesAsync(r)),
         new("SteamConfigurationRepair", true, false, 10, (r, _) => TestSteamConfigurationRepairAsync(r)),
+        new("V051CatalogAndRepair", true, false, 10, (r, _) => TestV051CatalogAndRepairAsync(r)),
         new("P2BSteamRecovery", true, false, 10, (r, _) => TestP2BSteamRecoveryAsync(r)),
         new("SteamPackageEngine", false, false, 10, (r, _) => TestSteamPackageEngineAsync(r)),
         new("SteamInstallerAndProcess", false, false, 10, (r, _) => TestSteamInstallerAndProcessAsync(r)),

@@ -1,3 +1,6 @@
+using System.Buffers;
+using System.Buffers.Binary;
+using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
 using System.Globalization;
 using System.Security.Cryptography;
@@ -64,20 +67,20 @@ public sealed class SteamPackageCatalog
     /// <summary>单个 .installed 清单最大允许读取字节数（16 MiB）。</summary>
     public const int MaximumInstalledBytes = 16 * 1024 * 1024;
 
-    private const int MaximumVdfDepth = 8;
+    /// <summary>可校验伴随 .crypt/.md5 文件的最大允许字节数（64 MiB）。</summary>
+    public const int MaximumCryptCompanionBytes = 64 * 1024 * 1024;
 
-    private static readonly string[] PriorityManifestNames =
-    [
-        "steam_client_win64.manifest",
-        "steam_client_publicbeta_win64.manifest",
-        "steam_client_win32.manifest"
-    ];
+    private const int MaximumVdfDepth = 8;
+    private const int MaximumBetaBranchFileBytes = 4096;
 
     private static readonly Encoding StrictUtf8 = new UTF8Encoding(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
 
     private readonly Dictionary<string, SteamPackageEntry> _packageMap;
     private readonly Dictionary<string, SteamInstalledFileEntry> _installedEntries;
     private readonly Dictionary<string, SteamInstalledFileEntry> _installedFiles;
+    private readonly Dictionary<string, SteamInstalledFileEntry> _secondaryInstalledEntries;
+    private readonly Dictionary<string, SteamInstalledFileEntry> _secondaryInstalledFiles;
+    private readonly IReadOnlySet<string> _activeCefSubdirectories;
 
     private SteamPackageCatalog(
         string steamRoot,
@@ -88,7 +91,9 @@ public sealed class SteamPackageCatalog
         string? clientVersion,
         string? osType,
         IReadOnlyList<SteamPackageEntry> packages,
-        SteamInstalledIndex? installedIndex)
+        SteamInstalledIndex? installedIndex,
+        IReadOnlyDictionary<string, SteamInstalledFileEntry>? secondaryInstalledEntries = null,
+        IReadOnlyDictionary<string, SteamInstalledFileEntry>? secondaryInstalledFiles = null)
     {
         SteamRoot = steamRoot;
         PackageDirectory = packageDirectory;
@@ -112,6 +117,24 @@ public sealed class SteamPackageCatalog
             InstalledSha1 = installedIndex.ExpectedSha1;
             _installedEntries = new Dictionary<string, SteamInstalledFileEntry>(installedIndex.Entries, StringComparer.OrdinalIgnoreCase);
             _installedFiles = new Dictionary<string, SteamInstalledFileEntry>(installedIndex.Files, StringComparer.OrdinalIgnoreCase);
+
+            HashSet<string> activeCef = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string key in _installedEntries.Keys)
+            {
+                if (!key.StartsWith("bin/cef/", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                string rest = key["bin/cef/".Length..];
+                int slashIndex = rest.IndexOf('/');
+                if (slashIndex > 0)
+                {
+                    activeCef.Add(rest[..slashIndex]);
+                }
+            }
+
+            _activeCefSubdirectories = activeCef.ToFrozenSet(StringComparer.OrdinalIgnoreCase);
         }
         else
         {
@@ -121,7 +144,15 @@ public sealed class SteamPackageCatalog
             InstalledSha1 = installedIndex?.ExpectedSha1;
             _installedEntries = new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
             _installedFiles = new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
+            _activeCefSubdirectories = FrozenSet<string>.Empty;
         }
+
+        _secondaryInstalledEntries = secondaryInstalledEntries is not null
+            ? new Dictionary<string, SteamInstalledFileEntry>(secondaryInstalledEntries, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
+        _secondaryInstalledFiles = secondaryInstalledFiles is not null
+            ? new Dictionary<string, SteamInstalledFileEntry>(secondaryInstalledFiles, StringComparer.OrdinalIgnoreCase)
+            : new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
     }
 
     /// <summary>归一化后的本地安全 Steam 根目录路径。</summary>
@@ -169,6 +200,9 @@ public sealed class SteamPackageCatalog
     /// <summary>已通过自校验的官方文件条目字典（不含目录项）。</summary>
     public IReadOnlyDictionary<string, SteamInstalledFileEntry> InstalledFiles => _installedFiles;
 
+    /// <summary>当前主索引中所有活跃的 bin/cef/&lt;subdir&gt;/ 顶层子目录名称集合（忽略大小写）。</summary>
+    public IReadOnlySet<string> ActiveCefSubdirectories => _activeCefSubdirectories;
+
     /// <summary>尝试为指定的 Steam 根目录加载官方分包目录与已安装索引。</summary>
     public static bool TryLoadForSteamRoot(string? steamRoot, [NotNullWhen(true)] out SteamPackageCatalog? catalog)
     {
@@ -196,7 +230,7 @@ public sealed class SteamPackageCatalog
             return false;
         }
 
-        List<string> candidateManifests = EnumerateCandidateManifests(packageDir);
+        List<string> candidateManifests = EnumerateCandidateManifests(fullRoot, packageDir);
         foreach (string manifestPath in candidateManifests)
         {
             if (!ContentDiscovery.IsLocalSafePath(manifestPath) || !File.Exists(manifestPath))
@@ -218,6 +252,13 @@ public sealed class SteamPackageCatalog
                 TryParseInstalledFile(installedPath, out installedIndex);
             }
 
+            LoadSecondaryInstalledIndexes(
+                packageDir,
+                candidateManifests,
+                resolvedInstalledPath,
+                out Dictionary<string, SteamInstalledFileEntry> secondaryEntries,
+                out Dictionary<string, SteamInstalledFileEntry> secondaryFiles);
+
             catalog = new SteamPackageCatalog(
                 fullRoot,
                 packageDir,
@@ -227,7 +268,9 @@ public sealed class SteamPackageCatalog
                 clientVersion,
                 osType,
                 packages,
-                installedIndex);
+                installedIndex,
+                secondaryEntries,
+                secondaryFiles);
             return true;
         }
 
@@ -275,6 +318,276 @@ public sealed class SteamPackageCatalog
 
         return TryNormalizeRelativePath(trimmed, out string fileNorm) &&
                _installedFiles.TryGetValue(fileNorm, out entry);
+    }
+
+    /// <summary>按主索引优先、副索引兜底的顺序查询任意已校验 .installed 清单中的官方条目（仅用于身份识别与伴随校验，不可混入 PackageRestore）。</summary>
+    public bool TryGetAnyInstalledEntry(
+        string? relativePath,
+        [NotNullWhen(true)] out SteamInstalledFileEntry? entry,
+        out bool isPrimary)
+    {
+        if (TryGetInstalledEntry(relativePath, out entry))
+        {
+            isPrimary = true;
+            return true;
+        }
+
+        entry = null;
+        isPrimary = false;
+        if (string.IsNullOrWhiteSpace(relativePath))
+        {
+            return false;
+        }
+
+        string trimmed = relativePath.Trim();
+        if (trimmed.EndsWith('/') || trimmed.EndsWith('\\'))
+        {
+            string withoutTrailing = trimmed.TrimEnd('/', '\\');
+            return TryNormalizeRelativePath(withoutTrailing, out string dirNorm) &&
+                   _secondaryInstalledEntries.TryGetValue(dirNorm + "/", out entry);
+        }
+
+        return TryNormalizeRelativePath(trimmed, out string fileNorm) &&
+               _secondaryInstalledFiles.TryGetValue(fileNorm, out entry);
+    }
+
+    /// <summary>
+    /// 校验 Steam 根目录顶层非清单二进制文件是否具有受已校验 .installed（主或副）长度与 IEEE CRC32 背书的 .crypt 与 .md5 伴随文件。
+    /// </summary>
+    public static bool IsVerifiedCryptCompanionBinary(string steamRoot, string fullPath, SteamPackageCatalog catalog)
+    {
+        if (catalog is null ||
+            !catalog.HasVerifiedInstalledIndex ||
+            string.IsNullOrWhiteSpace(steamRoot) ||
+            string.IsNullOrWhiteSpace(fullPath) ||
+            !ContentDiscovery.IsLocalSafePath(steamRoot) ||
+            !ContentDiscovery.IsLocalSafePath(fullPath))
+        {
+            return false;
+        }
+
+        if (!IsTopLevelRootBinaryPath(steamRoot, fullPath, out string normalizedPath, out string fileName))
+        {
+            return false;
+        }
+
+        if (catalog.TryGetAnyInstalledEntry(fileName, out _, out _))
+        {
+            return false;
+        }
+
+        string cryptPath = normalizedPath + ".crypt";
+        string md5Path = normalizedPath + ".md5";
+        if (!ContentDiscovery.IsLocalSafePath(cryptPath) ||
+            !ContentDiscovery.IsLocalSafePath(md5Path) ||
+            !File.Exists(cryptPath) ||
+            !File.Exists(md5Path))
+        {
+            return false;
+        }
+
+        if (!catalog.TryGetAnyInstalledEntry(fileName + ".crypt", out SteamInstalledFileEntry? cryptEntry, out _) ||
+            !catalog.TryGetAnyInstalledEntry(fileName + ".md5", out SteamInstalledFileEntry? md5Entry, out _))
+        {
+            return false;
+        }
+
+        return DoesCompanionFileMatchInstalledEntry(cryptPath, cryptEntry) &&
+               DoesCompanionFileMatchInstalledEntry(md5Path, md5Entry);
+    }
+
+    /// <summary>
+    /// 校验路径是否属于已不在当前激活清单 ActiveCefSubdirectories 中的旧版 CEF 目录（如 cef.win7*）顶层未入录二进制文件。
+    /// </summary>
+    public static bool IsLegacyCefUnlistedBinary(string steamRoot, string fullPath, SteamPackageCatalog catalog)
+    {
+        if (catalog is null ||
+            !catalog.HasVerifiedInstalledIndex ||
+            catalog.ActiveCefSubdirectories.Count == 0 ||
+            string.IsNullOrWhiteSpace(steamRoot) ||
+            string.IsNullOrWhiteSpace(fullPath) ||
+            !ContentDiscovery.IsLocalSafePath(steamRoot) ||
+            !ContentDiscovery.IsLocalSafePath(fullPath))
+        {
+            return false;
+        }
+
+        if (!TryGetTopLevelCefSubdirBinaryPath(steamRoot, fullPath, out string subdir, out string normalizedRelativePath))
+        {
+            return false;
+        }
+
+        if (catalog.ActiveCefSubdirectories.Contains(subdir))
+        {
+            return false;
+        }
+
+        return !catalog.TryGetAnyInstalledEntry(normalizedRelativePath, out _, out _);
+    }
+
+    /// <summary>校验路径是否严格位于 Steam 根目录顶层且为非 steam.exe 的 .dll/.exe 文件路径。</summary>
+    internal static bool IsTopLevelRootBinaryPath(
+        string steamRoot,
+        string candidatePath,
+        out string normalizedFullPath,
+        out string fileName)
+    {
+        normalizedFullPath = string.Empty;
+        fileName = string.Empty;
+        if (string.IsNullOrWhiteSpace(steamRoot) || string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(steamRoot));
+            string fullCandidate = Path.GetFullPath(candidatePath);
+            string? parentDir = Path.GetDirectoryName(fullCandidate);
+            if (parentDir is null ||
+                !Path.TrimEndingDirectorySeparator(parentDir).Equals(fullRoot, StringComparison.OrdinalIgnoreCase) ||
+                Directory.Exists(fullCandidate))
+            {
+                return false;
+            }
+
+            string name = Path.GetFileName(fullCandidate);
+            if (string.IsNullOrEmpty(name) ||
+                name.Equals("steam.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string ext = Path.GetExtension(name);
+            if (!ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            normalizedFullPath = fullCandidate;
+            fileName = name;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    /// <summary>校验路径是否严格位于 steamRoot\bin\cef\&lt;subdir&gt;\ 顶层且扩展名为 .dll/.drv/.asi/.exe。</summary>
+    internal static bool TryGetTopLevelCefSubdirBinaryPath(
+        string steamRoot,
+        string candidatePath,
+        out string subdir,
+        out string normalizedRelativePath)
+    {
+        subdir = string.Empty;
+        normalizedRelativePath = string.Empty;
+        if (string.IsNullOrWhiteSpace(steamRoot) || string.IsNullOrWhiteSpace(candidatePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(steamRoot));
+            string fullCandidate = Path.GetFullPath(candidatePath);
+            if (Directory.Exists(fullCandidate))
+            {
+                return false;
+            }
+
+            string prefix = fullRoot + Path.DirectorySeparatorChar;
+            if (!fullCandidate.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            string relative = fullCandidate[prefix.Length..];
+            if (!TryNormalizeRelativePath(relative, out string normalized))
+            {
+                return false;
+            }
+
+            string[] segments = normalized.Split('/');
+            if (segments.Length != 4 ||
+                !segments[0].Equals("bin", StringComparison.OrdinalIgnoreCase) ||
+                !segments[1].Equals("cef", StringComparison.OrdinalIgnoreCase) ||
+                string.IsNullOrWhiteSpace(segments[2]) ||
+                string.IsNullOrWhiteSpace(segments[3]))
+            {
+                return false;
+            }
+
+            string ext = Path.GetExtension(segments[3]);
+            if (!ext.Equals(".dll", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".drv", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".asi", StringComparison.OrdinalIgnoreCase) &&
+                !ext.Equals(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            subdir = segments[2];
+            normalizedRelativePath = normalized;
+            return true;
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static bool DoesCompanionFileMatchInstalledEntry(string companionPath, SteamInstalledFileEntry expectedEntry)
+    {
+        if (expectedEntry.IsDirectory || expectedEntry.Size is < 0 or > MaximumCryptCompanionBytes)
+        {
+            return false;
+        }
+
+        try
+        {
+            using FileStream stream = RelatedArtifactReader.Open(companionPath);
+            if (stream.Length != expectedEntry.Size || stream.Length > MaximumCryptCompanionBytes)
+            {
+                return false;
+            }
+
+            uint crc = 0xFFFFFFFFu;
+            byte[] buffer = ArrayPool<byte>.Shared.Rent(64 * 1024);
+            long totalRead = 0;
+            try
+            {
+                while (true)
+                {
+                    int read = stream.Read(buffer, 0, buffer.Length);
+                    if (read == 0)
+                    {
+                        break;
+                    }
+
+                    totalRead += read;
+                    if (totalRead > expectedEntry.Size || totalRead > MaximumCryptCompanionBytes)
+                    {
+                        return false;
+                    }
+
+                    crc = SteamPackageArchive.UpdateCrc32(crc, buffer.AsSpan(0, read));
+                }
+            }
+            finally
+            {
+                ArrayPool<byte>.Shared.Return(buffer);
+            }
+
+            RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, companionPath);
+            return totalRead == expectedEntry.Size && (crc ^ 0xFFFFFFFFu) == expectedEntry.Crc32;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
     }
 
     /// <summary>
@@ -721,12 +1034,28 @@ public sealed class SteamPackageCatalog
         return true;
     }
 
-    private static List<string> EnumerateCandidateManifests(string packageDir)
+    internal static List<string> EnumerateCandidateManifests(string steamRoot, string packageDir)
     {
         List<string> ordered = [];
         HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
 
-        foreach (string preferred in PriorityManifestNames)
+        bool preferWin32 = TryPreferWin32FromSteamExecutable(steamRoot);
+        string primaryArch = preferWin32 ? "win32" : "win64";
+        string secondaryArch = preferWin32 ? "win64" : "win32";
+
+        List<string> preferredNames = [];
+        if (TryReadBetaBranchName(packageDir, out string? betaName))
+        {
+            preferredNames.Add($"steam_client_{betaName}_{primaryArch}.manifest");
+            preferredNames.Add($"steam_client_{betaName}_{secondaryArch}.manifest");
+        }
+
+        preferredNames.Add($"steam_client_{primaryArch}.manifest");
+        preferredNames.Add($"steam_client_publicbeta_{primaryArch}.manifest");
+        preferredNames.Add($"steam_client_{secondaryArch}.manifest");
+        preferredNames.Add($"steam_client_publicbeta_{secondaryArch}.manifest");
+
+        foreach (string preferred in preferredNames)
         {
             string full = Path.Combine(packageDir, preferred);
             if (File.Exists(full) && seen.Add(full))
@@ -752,6 +1081,185 @@ public sealed class SteamPackageCatalog
         }
 
         return ordered;
+    }
+
+    private static bool TryReadBetaBranchName(string packageDir, [NotNullWhen(true)] out string? betaName)
+    {
+        betaName = null;
+        string betaPath = Path.Combine(packageDir, "beta");
+        if (!File.Exists(betaPath) || !ContentDiscovery.IsLocalSafePath(betaPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using FileStream stream = RelatedArtifactReader.Open(betaPath);
+            if (stream.Length <= 0 || stream.Length > MaximumBetaBranchFileBytes)
+            {
+                return false;
+            }
+
+            byte[] rawBytes = ReadBoundedBytes(stream, MaximumBetaBranchFileBytes);
+            string text = DecodeStrictUtf8(rawBytes).Trim();
+            if (text.Length is < 1 or > 64 ||
+                text.Equals("none", StringComparison.OrdinalIgnoreCase))
+            {
+                return false;
+            }
+
+            foreach (char ch in text)
+            {
+                bool valid = ch is (>= 'A' and <= 'Z') or (>= 'a' and <= 'z') or (>= '0' and <= '9') or '_' or '-';
+                if (!valid)
+                {
+                    return false;
+                }
+            }
+
+            betaName = text;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or DecoderFallbackException or InvalidDataException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryPreferWin32FromSteamExecutable(string steamRoot)
+    {
+        if (string.IsNullOrWhiteSpace(steamRoot))
+        {
+            return false;
+        }
+
+        string steamExePath = Path.Combine(steamRoot, "steam.exe");
+        if (!File.Exists(steamExePath) || !ContentDiscovery.IsLocalSafePath(steamExePath))
+        {
+            return false;
+        }
+
+        try
+        {
+            using FileStream stream = RelatedArtifactReader.Open(steamExePath);
+            if (stream.Length < 64)
+            {
+                return false;
+            }
+
+            Span<byte> dosHeader = stackalloc byte[64];
+            if (!TryReadExact(stream, dosHeader) ||
+                dosHeader[0] != (byte)'M' ||
+                dosHeader[1] != (byte)'Z')
+            {
+                return false;
+            }
+
+            uint peOffset = BinaryPrimitives.ReadUInt32LittleEndian(dosHeader.Slice(60, 4));
+            if (peOffset < 64 || peOffset > 1024 * 1024 || (long)peOffset + 6 > stream.Length)
+            {
+                return false;
+            }
+
+            stream.Position = peOffset;
+            Span<byte> pePrefix = stackalloc byte[6];
+            if (!TryReadExact(stream, pePrefix) ||
+                BinaryPrimitives.ReadUInt32LittleEndian(pePrefix[..4]) != 0x00004550u)
+            {
+                return false;
+            }
+
+            ushort machine = BinaryPrimitives.ReadUInt16LittleEndian(pePrefix.Slice(4, 2));
+            return machine == 0x014Cu;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryReadExact(Stream stream, Span<byte> destination)
+    {
+        int offset = 0;
+        while (offset < destination.Length)
+        {
+            int read = stream.Read(destination[offset..]);
+            if (read == 0)
+            {
+                return false;
+            }
+
+            offset += read;
+        }
+
+        return true;
+    }
+
+    private static void LoadSecondaryInstalledIndexes(
+        string packageDir,
+        IReadOnlyList<string> candidateManifests,
+        string? primaryInstalledPath,
+        out Dictionary<string, SteamInstalledFileEntry> secondaryEntries,
+        out Dictionary<string, SteamInstalledFileEntry> secondaryFiles)
+    {
+        secondaryEntries = new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
+        secondaryFiles = new Dictionary<string, SteamInstalledFileEntry>(StringComparer.OrdinalIgnoreCase);
+
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        if (!string.IsNullOrWhiteSpace(primaryInstalledPath))
+        {
+            seen.Add(Path.GetFullPath(primaryInstalledPath));
+        }
+
+        List<string> orderedCandidates = [];
+        foreach (string manifest in candidateManifests)
+        {
+            string pairedInstalled = Path.GetFullPath(Path.ChangeExtension(manifest, ".installed"));
+            if (seen.Add(pairedInstalled))
+            {
+                orderedCandidates.Add(pairedInstalled);
+            }
+        }
+
+        try
+        {
+            foreach (string candidate in Directory.EnumerateFiles(packageDir, "steam_client_*.installed")
+                .OrderBy(path => path, StringComparer.OrdinalIgnoreCase))
+            {
+                string fullCandidate = Path.GetFullPath(candidate);
+                if (seen.Add(fullCandidate))
+                {
+                    orderedCandidates.Add(fullCandidate);
+                }
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 若无法枚举其余 .installed 文件，仍保留从候选清单派生出的副索引列表。
+        }
+
+        foreach (string candidateInstalled in orderedCandidates)
+        {
+            if (!File.Exists(candidateInstalled) || !ContentDiscovery.IsLocalSafePath(candidateInstalled))
+            {
+                continue;
+            }
+
+            if (!TryParseInstalledFile(candidateInstalled, out SteamInstalledIndex? secondaryIndex))
+            {
+                continue;
+            }
+
+            foreach ((string key, SteamInstalledFileEntry entry) in secondaryIndex.Entries)
+            {
+                secondaryEntries.TryAdd(key, entry);
+            }
+
+            foreach ((string key, SteamInstalledFileEntry entry) in secondaryIndex.Files)
+            {
+                secondaryFiles.TryAdd(key, entry);
+            }
+        }
     }
 
     private static bool IsExcludedMediaPackage(string packageName) =>

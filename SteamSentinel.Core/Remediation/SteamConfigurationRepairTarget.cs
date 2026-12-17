@@ -42,13 +42,53 @@ public static class SteamConfigurationRepairTarget
         string full = Path.GetFullPath(path);
         return kind switch
         {
-            SteamConfigurationRepair.Cfg => layout.SteamRoots.Any(root => full.Equals(Path.GetFullPath(Path.Combine(root, "steam.cfg")), StringComparison.OrdinalIgnoreCase)),
-            SteamConfigurationRepair.Marker => layout.SteamRoots.Any(root => full.Equals(Path.GetFullPath(Path.Combine(root, ".cef-enable-remote-debugging")), StringComparison.OrdinalIgnoreCase)),
             SteamConfigurationRepair.Shortcut => Path.GetExtension(full).Equals(".lnk", StringComparison.OrdinalIgnoreCase),
-            SteamConfigurationRepair.UiFile => IsUiFileTarget(full, layout),
-            SteamConfigurationRepair.PackageRestore => TryResolvePackageRestoreRoot(full, layout, out _, out _),
+            SteamConfigurationRepair.Cfg or
+            SteamConfigurationRepair.Marker or
+            SteamConfigurationRepair.UiFile or
+            SteamConfigurationRepair.PackageRestore or
+            SteamConfigurationRepair.CryptCompanionBinary or
+            SteamConfigurationRepair.LegacyCefBinary => TryResolveConfigurationSteamRoot(full, kind, layout, out _),
             _ => false
         };
+    }
+
+    /// <summary>校验并解析受支持 Steam 配置文件目标所属的本地安全 Steam 根目录（最长路径优先）。</summary>
+    public static bool TryResolveConfigurationSteamRoot(
+        string path,
+        string? kind,
+        SteamLayout layout,
+        out string steamRoot)
+    {
+        steamRoot = string.Empty;
+        if (string.IsNullOrWhiteSpace(kind) || !ContentDiscovery.IsLocalSafePath(path))
+            return false;
+
+        if (kind == SteamConfigurationRepair.PackageRestore)
+            return TryResolvePackageRestoreRoot(path, layout, out steamRoot, out _);
+
+        string full = Path.GetFullPath(path);
+        string? matchedRoot = null;
+        foreach (string candidateRoot in layout.SteamRoots.Where(ContentDiscovery.IsLocalSafePath))
+        {
+            string fullRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(candidateRoot));
+            bool matched = kind switch
+            {
+                SteamConfigurationRepair.Cfg => full.Equals(Path.GetFullPath(Path.Combine(fullRoot, "steam.cfg")), StringComparison.OrdinalIgnoreCase),
+                SteamConfigurationRepair.Marker => full.Equals(Path.GetFullPath(Path.Combine(fullRoot, ".cef-enable-remote-debugging")), StringComparison.OrdinalIgnoreCase),
+                SteamConfigurationRepair.UiFile => IsUiFileTargetForRoot(full, fullRoot),
+                SteamConfigurationRepair.CryptCompanionBinary => SteamPackageCatalog.IsTopLevelRootBinaryPath(fullRoot, full, out _, out _),
+                SteamConfigurationRepair.LegacyCefBinary => SteamPackageCatalog.TryGetTopLevelCefSubdirBinaryPath(fullRoot, full, out _, out _),
+                _ => false
+            };
+
+            if (matched && (matchedRoot is null || fullRoot.Length > matchedRoot.Length))
+                matchedRoot = fullRoot;
+        }
+
+        if (matchedRoot is null) return false;
+        steamRoot = matchedRoot;
+        return true;
     }
 
     /// <summary>校验目标路径是否位于已知 Steam 根目录的受支持官方还原范围内并解析归一化相对路径。</summary>
@@ -94,13 +134,12 @@ public static class SteamConfigurationRepairTarget
         return true;
     }
 
-    private static bool IsUiFileTarget(string full, SteamLayout layout)
+    private static bool IsUiFileTargetForRoot(string full, string steamRoot)
     {
         if (Path.GetExtension(full).ToLowerInvariant() is not (".js" or ".html" or ".htm" or ".css" or ".mjs" or ".cjs"))
             return false;
-        return layout.SteamRoots.Any(root =>
-            ContentDiscovery.IsWithin(full, Path.Combine(root, "steamui")) ||
-            ContentDiscovery.IsWithin(full, Path.Combine(root, "clientui")));
+        return ContentDiscovery.IsWithin(full, Path.Combine(steamRoot, "steamui")) ||
+               ContentDiscovery.IsWithin(full, Path.Combine(steamRoot, "clientui"));
     }
 
     public static bool IsRunTarget(string? hive, string? view, string? key, string? name) =>
@@ -233,16 +272,38 @@ public static class SteamConfigurationRepairTarget
         }
 
         {
+            int maximumBytes = SteamConfigurationRepair.MaximumBytesFor(finding.ConfigurationKind);
             await using FileStream input = RelatedArtifactReader.Open(finding.Target);
-            byte[] bytes = await ReadBytesAsync(input, token, SteamConfigurationRepair.MaximumBytesFor(finding.ConfigurationKind));
+            if (input.Length < 0 || input.Length > maximumBytes) throw Denied();
+            if (SteamConfigurationRepair.IsRemovedOnRepair(finding.ConfigurationKind))
+            {
+                // 对仅需移除并备份的配置/伴随/废弃二进制目标采用流式哈希，支持高达 64 MiB 且避免整块大数组分配。
+                hash = await Hashing.Sha256StreamAsync(input, token, maximumBytes: maximumBytes).ConfigureAwait(false);
+                if (!hash.Equals(finding.Sha256, StringComparison.OrdinalIgnoreCase)) throw Denied("SteamConfig.Changed");
+                RelatedArtifactReader.ValidatePath(input.SafeFileHandle, fullTarget);
+                return new()
+                {
+                    Type = RemediationActionType.RepairSteamConfiguration,
+                    Target = fullTarget,
+                    DisplayName = finding.Title,
+                    ConfigurationKind = finding.ConfigurationKind,
+                    ConfigurationSnapshot = JsonSerializer.Serialize(new SteamConfigurationSnapshot(finding.ConfigurationKind!)),
+                    ExpectedSha256 = hash,
+                    RepairedSha256 = null,
+                    ExpectedFileIdentity = FileScopeSafety.ReadIdentity(input.SafeFileHandle),
+                    ExpectedParentIdentity = FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(fullTarget)!, true),
+                    RelatedFilePath = null,
+                    RelatedFileSha256 = null,
+                    IsKnownMalware = false,
+                    ConfidenceScore = finding.Score
+                };
+            }
+
+            byte[] bytes = await ReadBytesAsync(input, token, maximumBytes);
             hash = SteamConfigurationRepair.Hash(bytes);
             if (!hash.Equals(finding.Sha256, StringComparison.OrdinalIgnoreCase)) throw Denied("SteamConfig.Changed");
-            string? repairedHash = null, target = null;
-            if (!SteamConfigurationRepair.IsRemovedOnRepair(finding.ConfigurationKind))
-            {
-                if (!TryRepair(finding.ConfigurationKind!, bytes, layout, out byte[] repaired, out target)) throw Denied();
-                repairedHash = SteamConfigurationRepair.Hash(repaired);
-            }
+            if (!TryRepair(finding.ConfigurationKind!, bytes, layout, out byte[] repaired, out string? target)) throw Denied();
+            string repairedHash = SteamConfigurationRepair.Hash(repaired);
             RelatedArtifactReader.ValidatePath(input.SafeFileHandle, fullTarget);
             return new()
             {
@@ -254,7 +315,7 @@ public static class SteamConfigurationRepairTarget
                 ExpectedSha256 = hash,
                 RepairedSha256 = repairedHash,
                 ExpectedFileIdentity = FileScopeSafety.ReadIdentity(input.SafeFileHandle),
-                ExpectedParentIdentity = FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(finding.Target)!, true),
+                ExpectedParentIdentity = FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(fullTarget)!, true),
                 RelatedFilePath = target,
                 RelatedFileSha256 = target is null ? null : await CaptureExecutableHashAsync(target, token),
                 IsKnownMalware = false,
