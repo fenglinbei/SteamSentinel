@@ -12373,4 +12373,38 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V050.Guard.Alert.FindingDescription" xml:space="preserve"><value>Detected in real time by SteamSentinel active guard without modifying files.</value></data>
   <data name="V050.Guard.Alert.WorkshopTitle" xml:space="preserve"><value>High-risk threat detected in downloaded Mod: {0}</value></data>
   <data name="V050.Guard.Alert.WorkshopDetail" xml:space="preserve"><value>Incremental sandbox scan found {0} high-risk finding(s); primary rule {1} on {2}.</value></data>
+  <data name="V050.Tray.InvalidInspectArgument" xml:space="preserve"><value>Ignored invalid or unsafe --inspect target path argument.</value></data>
+  <data name="V050.Tray.TooltipActive" xml:space="preserve"><value>SteamSentinel - Active Guard Running</value></data>
+  <data name="V050.Tray.TooltipPaused" xml:space="preserve"><value>SteamSentinel - Guard Paused</value></data>
+  <data name="V050.Tray.TooltipStandby" xml:space="preserve"><value>SteamSentinel - Guard Standby</value></data>
+  <data name="V050.Tray.Menu.OpenWindow" xml:space="preserve"><value>Open SteamSentinel</value></data>
+  <data name="V050.Tray.Menu.QuickScan" xml:space="preserve"><value>Quick scan now</value></data>
+  <data name="V050.Tray.Menu.CheckUpdates" xml:space="preserve"><value>Check rule updates</value></data>
+  <data name="V050.Tray.Menu.PauseOneHour" xml:space="preserve"><value>Pause guard for 1 hour</value></data>
+  <data name="V050.Tray.Menu.ResumeGuard" xml:space="preserve"><value>Resume active guard</value></data>
+  <data name="V050.Tray.Menu.AutoStart" xml:space="preserve"><value>Start guard on Windows sign-in</value></data>
+  <data name="V050.Tray.Menu.Exit" xml:space="preserve"><value>Exit completely</value></data>
+  <data name="V050.Tray.Alert.WindowTitle" xml:space="preserve"><value>SteamSentinel Active Guard Alert</value></data>
+  <data name="V050.Tray.Alert.HeaderBadge" xml:space="preserve"><value>SECURITY ALERT</value></data>
+  <data name="V050.Tray.Alert.AntiFraudWarning" xml:space="preserve"><value>Suspected fake red-alert tampering or high-risk Workshop component detected. Do not click any support links or scan QR codes.</value></data>
+  <data name="V050.Tray.Alert.TargetPrefix" xml:space="preserve"><value>Target: {0}</value></data>
+  <data name="V050.Tray.Alert.ReviewButton" xml:space="preserve"><value>Review &amp; fix now</value></data>
+  <data name="V050.Tray.Alert.DismissButton" xml:space="preserve"><value>Dismiss for now</value></data>
+  <data name="V050.Tray.Settings.Title" xml:space="preserve"><value>Active Guard &amp; Context Menu</value></data>
+  <data name="V050.Tray.Settings.ZeroDriverNote" xml:space="preserve"><value>User-mode only: zero kernel drivers, zero game injection, and never auto-deletes files.</value></data>
+  <data name="V050.Tray.Settings.GuardEnabled" xml:space="preserve"><value>Enable lightweight tray active guard</value></data>
+  <data name="V050.Tray.Settings.AutoStartTray" xml:space="preserve"><value>Start active guard silently in tray on sign-in</value></data>
+  <data name="V050.Tray.Settings.MinimizeToTray" xml:space="preserve"><value>Minimize to system tray when closing the main window</value></data>
+  <data name="V050.Tray.Settings.WatchSteamChokepoints" xml:space="preserve"><value>Monitor Steam core files and config tampering</value></data>
+  <data name="V050.Tray.Settings.WatchWorkshopDownloads" xml:space="preserve"><value>Inspect newly downloaded Workshop / Mod files incrementally</value></data>
+  <data name="V050.Tray.Settings.ContextMenuEnabled" xml:space="preserve"><value>Add Explorer right-click "Inspect in SteamSentinel Sandbox"</value></data>
+  <data name="V050.Tray.Settings.SaveButton" xml:space="preserve"><value>Save guard settings</value></data>
+  <data name="V050.Tray.Settings.Saved" xml:space="preserve"><value>Active guard and shell settings saved.</value></data>
+  <data name="V050.Tray.Settings.SaveFailed" xml:space="preserve"><value>Guard settings could not be saved: {0}</value></data>
+  <data name="V050.Tray.Settings.ReadError" xml:space="preserve"><value>Guard settings file could not be read; safe guard-off defaults were applied.</value></data>
+  <data name="V050.Tray.AlertLoadedFooter" xml:space="preserve"><value>Loaded active guard alert for review (no files modified automatically): {0}</value></data>
+  <data name="V050.Tray.InspectStartedFooter" xml:space="preserve"><value>Running sandbox pre-check on: {0}</value></data>
+  <data name="V050.Tray.InspectRejected" xml:space="preserve"><value>Rejected unsafe or missing sandbox inspection target: {0}</value></data>
+  <data name="V050.Tray.PauseSyncedFooter" xml:space="preserve"><value>Active guard paused for 1 hour.</value></data>
+  <data name="V050.Tray.ResumeSyncedFooter" xml:space="preserve"><value>Active guard resumed.</value></data>
 </root>

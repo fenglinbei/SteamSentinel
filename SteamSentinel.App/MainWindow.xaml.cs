@@ -147,6 +147,7 @@ public partial class MainWindow : Window
         HeaderDetailText.Text = DisplayText.Format("Ui.xaml.Constructor.03", (_coordinator.Rules.Version));
         UpdateHeaderStatusTone(HeaderStatusTone.Neutral);
         InitializeCloudAndSettingsIntegration();
+        InitializeGuardIntegration();
         Localizer.Instance.LanguageChanged += OnLanguageChanged;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -186,10 +187,12 @@ public partial class MainWindow : Window
         {
             SetBusy(false);
             ShowStartupLanguageNotice();
-            if (ShouldRunInteractiveCloudStartup())
+            bool isTrayColdStart = InitializeGuardInteractiveStartupIfNeeded();
+            if (!isTrayColdStart && ShouldRunInteractiveCloudStartup())
             {
                 _ = Dispatcher.BeginInvoke(new Func<Task>(RunInteractiveStartupCloudTasksAsync));
             }
+            _ = Dispatcher.BeginInvoke(new Func<Task>(RunPendingGuardStartupActionsAsync));
         }
     }
 
@@ -1168,6 +1171,11 @@ public partial class MainWindow : Window
         {
             _closeWhenIdle = false;
             Dispatcher.BeginInvoke(new Action(Close));
+        }
+        else if (!busy && !_windowClosed && !_suppressInteractiveGuardStartup &&
+                 !string.IsNullOrWhiteSpace(_pendingInspectTargetPath))
+        {
+            _ = Dispatcher.BeginInvoke(new Func<Task>(RunPendingGuardStartupActionsAsync));
         }
     }
 

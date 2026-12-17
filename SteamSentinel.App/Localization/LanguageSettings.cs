@@ -9,8 +9,16 @@ namespace SteamSentinel.App.Localization;
 internal enum LanguagePreference { Automatic, SimplifiedChinese, English }
 internal enum LanguageSettingsError { None, Invalid, Unreadable }
 internal sealed record LanguageSettingsRead(LanguagePreference Preference, LanguageSettingsError Error);
-internal sealed record LanguageStartupState(LanguagePreference Preference, CultureInfo Culture,
-    bool AdministratorWindowRequested, bool InheritedLanguage, bool IgnoredArguments, LanguageSettingsError SettingsError);
+internal sealed record LanguageStartupState(
+    LanguagePreference Preference,
+    CultureInfo Culture,
+    bool AdministratorWindowRequested,
+    bool InheritedLanguage,
+    bool IgnoredArguments,
+    LanguageSettingsError SettingsError,
+    bool TrayRequested = false,
+    string? InspectTargetPath = null,
+    bool InvalidInspectTarget = false);
 internal sealed record LanguageOption(LanguagePreference Value, string Label);
 
 internal static class LanguageSettings
@@ -111,15 +119,135 @@ internal static class LanguageSettings
     internal static LanguageStartupState ResolveStartup(IReadOnlyList<string> arguments, string settingsPath, CultureInfo windowsUiLanguage)
     {
         LanguageSettingsRead saved = Read(settingsPath);
-        bool administrator = arguments.Count == 1 && arguments[0] == ElevationService.WindowArgument;
+        bool administrator = false;
+        bool sawLanguageArgument = false;
         CultureInfo? inherited = null;
-        if (arguments.Count == 3 && arguments[0] == ElevationService.WindowArgument && arguments[1] == LanguageArgument)
+        bool tray = false;
+        bool sawInspectArgument = false;
+        string? inspectTargetPath = null;
+        bool invalidInspectTarget = false;
+        bool unrecognized = false;
+
+        for (int index = 0; index < arguments.Count; index++)
         {
-            inherited = arguments[2] switch { "zh-Hans" => DisplayText.Chinese, "en" => DisplayText.English, _ => null };
-            administrator = inherited is not null;
+            string arg = arguments[index];
+            if (arg == ElevationService.WindowArgument)
+            {
+                if (administrator)
+                {
+                    unrecognized = true;
+                    break;
+                }
+                administrator = true;
+            }
+            else if (arg == LanguageArgument)
+            {
+                if (sawLanguageArgument || index + 1 >= arguments.Count)
+                {
+                    unrecognized = true;
+                    break;
+                }
+                sawLanguageArgument = true;
+                inherited = arguments[++index] switch
+                {
+                    "zh-Hans" => DisplayText.Chinese,
+                    "en" => DisplayText.English,
+                    _ => null
+                };
+                if (inherited is null)
+                {
+                    unrecognized = true;
+                    break;
+                }
+            }
+            else if (arg == ShellIntegrationService.TrayArgument)
+            {
+                if (tray)
+                {
+                    unrecognized = true;
+                    break;
+                }
+                tray = true;
+            }
+            else if (arg == ShellIntegrationService.InspectArgument ||
+                     arg.StartsWith(ShellIntegrationService.InspectArgument + "=", StringComparison.Ordinal))
+            {
+                if (sawInspectArgument)
+                {
+                    unrecognized = true;
+                    break;
+                }
+                sawInspectArgument = true;
+
+                string rawTarget;
+                if (arg == ShellIntegrationService.InspectArgument)
+                {
+                    if (index + 1 >= arguments.Count)
+                    {
+                        invalidInspectTarget = true;
+                        unrecognized = true;
+                        break;
+                    }
+                    rawTarget = arguments[++index];
+                }
+                else
+                {
+                    rawTarget = arg[(ShellIntegrationService.InspectArgument.Length + 1)..];
+                }
+
+                string unwrapped = UnwrapBalancedOuterQuotes(rawTarget);
+                if (unwrapped.Contains('"', StringComparison.Ordinal) ||
+                    unwrapped.IndexOfAny(Path.GetInvalidPathChars()) >= 0 ||
+                    !SingleInstanceIpc.TryValidateInspectTargetPath(unwrapped, out string safeFullPath))
+                {
+                    invalidInspectTarget = true;
+                    unrecognized = true;
+                    break;
+                }
+
+                inspectTargetPath = safeFullPath;
+            }
+            else
+            {
+                unrecognized = true;
+                break;
+            }
         }
-        return new(saved.Preference, inherited ?? Resolve(saved.Preference, windowsUiLanguage), administrator,
-            inherited is not null, arguments.Count > 0 && !administrator, saved.Error);
+
+        // 仅允许管理员重启窗口携带 --ui-language 继承语言；--tray 与 --inspect 互斥不可同时传入。
+        if ((sawLanguageArgument && !administrator) || (tray && sawInspectArgument))
+        {
+            unrecognized = true;
+        }
+
+        if (unrecognized)
+        {
+            administrator = false;
+            inherited = null;
+            tray = false;
+            inspectTargetPath = null;
+        }
+
+        return new(
+            saved.Preference,
+            inherited ?? Resolve(saved.Preference, windowsUiLanguage),
+            administrator,
+            inherited is not null,
+            arguments.Count > 0 && unrecognized,
+            saved.Error,
+            TrayRequested: tray,
+            InspectTargetPath: inspectTargetPath,
+            InvalidInspectTarget: invalidInspectTarget);
+    }
+
+    private static string UnwrapBalancedOuterQuotes(string value)
+    {
+        string trimmed = value.Trim();
+        if (trimmed.Length >= 2 && trimmed[0] == '"' && trimmed[^1] == '"')
+        {
+            return trimmed[1..^1].Trim();
+        }
+        return trimmed;
     }
 
     internal static string ErrorText(LanguageSettingsError error) => error switch

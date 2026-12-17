@@ -12373,4 +12373,38 @@ DER SHA-256：{3}
   <data name="V050.Guard.Alert.FindingDescription" xml:space="preserve"><value>由 SteamSentinel 主动守护实时发现（仅只读核验与告警，未自动修改或删除文件）。</value></data>
   <data name="V050.Guard.Alert.WorkshopTitle" xml:space="preserve"><value>在新增或更新的工坊/Mod 中检出高危风险：{0}</value></data>
   <data name="V050.Guard.Alert.WorkshopDetail" xml:space="preserve"><value>增量沙箱预检发现 {0} 项高危或确认恶意证据；首要命中规则 {1}（目标：{2}）。</value></data>
+  <data name="V050.Tray.InvalidInspectArgument" xml:space="preserve"><value>已忽略无效或不安全的 --inspect 目标路径参数。</value></data>
+  <data name="V050.Tray.TooltipActive" xml:space="preserve"><value>SteamSentinel - 主动守护运行中</value></data>
+  <data name="V050.Tray.TooltipPaused" xml:space="preserve"><value>SteamSentinel - 主动守护已暂停</value></data>
+  <data name="V050.Tray.TooltipStandby" xml:space="preserve"><value>SteamSentinel - 主动守护未开启</value></data>
+  <data name="V050.Tray.Menu.OpenWindow" xml:space="preserve"><value>打开主窗口</value></data>
+  <data name="V050.Tray.Menu.QuickScan" xml:space="preserve"><value>立即快速体检</value></data>
+  <data name="V050.Tray.Menu.CheckUpdates" xml:space="preserve"><value>检查更新规则库</value></data>
+  <data name="V050.Tray.Menu.PauseOneHour" xml:space="preserve"><value>暂停守护 1 小时</value></data>
+  <data name="V050.Tray.Menu.ResumeGuard" xml:space="preserve"><value>恢复守护</value></data>
+  <data name="V050.Tray.Menu.AutoStart" xml:space="preserve"><value>开机自动守护</value></data>
+  <data name="V050.Tray.Menu.Exit" xml:space="preserve"><value>彻底退出</value></data>
+  <data name="V050.Tray.Alert.WindowTitle" xml:space="preserve"><value>SteamSentinel 主动守护预警</value></data>
+  <data name="V050.Tray.Alert.HeaderBadge" xml:space="preserve"><value>实时风险预警</value></data>
+  <data name="V050.Tray.Alert.AntiFraudWarning" xml:space="preserve"><value>检测到疑似假红信篡改或高危工坊组件，请勿点击任何客服链接或扫码</value></data>
+  <data name="V050.Tray.Alert.TargetPrefix" xml:space="preserve"><value>目标：{0}</value></data>
+  <data name="V050.Tray.Alert.ReviewButton" xml:space="preserve"><value>立即查看并处置</value></data>
+  <data name="V050.Tray.Alert.DismissButton" xml:space="preserve"><value>暂忽略本次</value></data>
+  <data name="V050.Tray.Settings.Title" xml:space="preserve"><value>主动守护与右键预检</value></data>
+  <data name="V050.Tray.Settings.ZeroDriverNote" xml:space="preserve"><value>仅使用标准用户态监听：零内核驱动、零游戏注入、绝不后台自动删除文件。</value></data>
+  <data name="V050.Tray.Settings.GuardEnabled" xml:space="preserve"><value>启用托盘轻量主动哨兵</value></data>
+  <data name="V050.Tray.Settings.AutoStartTray" xml:space="preserve"><value>开机自动在后台托盘启动守护</value></data>
+  <data name="V050.Tray.Settings.MinimizeToTray" xml:space="preserve"><value>关闭主窗口时最小化到托盘</value></data>
+  <data name="V050.Tray.Settings.WatchSteamChokepoints" xml:space="preserve"><value>监控 Steam 核心文件与配置异动</value></data>
+  <data name="V050.Tray.Settings.WatchWorkshopDownloads" xml:space="preserve"><value>监控创意工坊/Mod 新下载落盘</value></data>
+  <data name="V050.Tray.Settings.ContextMenuEnabled" xml:space="preserve"><value>添加资源管理器右键「用 SteamSentinel 沙箱预检」</value></data>
+  <data name="V050.Tray.Settings.SaveButton" xml:space="preserve"><value>保存守护设置</value></data>
+  <data name="V050.Tray.Settings.Saved" xml:space="preserve"><value>主动守护与右键预检设置已保存。</value></data>
+  <data name="V050.Tray.Settings.SaveFailed" xml:space="preserve"><value>守护设置保存失败：{0}</value></data>
+  <data name="V050.Tray.Settings.ReadError" xml:space="preserve"><value>守护配置文件不可读，已安全回退为默认关闭状态。</value></data>
+  <data name="V050.Tray.AlertLoadedFooter" xml:space="preserve"><value>已载入主动守护告警供复核（未自动修改或删除任何文件）：{0}</value></data>
+  <data name="V050.Tray.InspectStartedFooter" xml:space="preserve"><value>正在执行右键沙箱预检：{0}</value></data>
+  <data name="V050.Tray.InspectRejected" xml:space="preserve"><value>已拒绝不安全或不存在的沙箱预检目标：{0}</value></data>
+  <data name="V050.Tray.PauseSyncedFooter" xml:space="preserve"><value>主动守护已暂停 1 小时。</value></data>
+  <data name="V050.Tray.ResumeSyncedFooter" xml:space="preserve"><value>主动守护已恢复监听。</value></data>
 </root>

@@ -125,6 +125,14 @@ en.PayloadComponentInvalid=The installation file-maintenance component failed it
 zhHans.PayloadComponentInvalid=安装文件维护组件未通过完整性校验。
 en.PayloadLogMissing=The file-maintenance diagnostic log could not be read. Setup has stopped.
 zhHans.PayloadLogMissing=无法读取文件维护诊断日志，安装已停止。
+en.GuardTasksGroup=Active guard & shell integration (optional):
+zhHans.GuardTasksGroup=主动守护与桌面集成（可选）：
+en.AutoStartTrayTask=Start SteamSentinel tray guard automatically on sign-in
+zhHans.AutoStartTrayTask=开机自动在后台托盘启动 SteamSentinel 守护
+en.ContextMenuTask=Add "Inspect in SteamSentinel Sandbox" to Explorer context menu
+zhHans.ContextMenuTask=添加资源管理器右键「用 SteamSentinel 沙箱预检」菜单
+en.ContextMenuInspectLabel=Inspect in SteamSentinel Sandbox
+zhHans.ContextMenuInspectLabel=用 SteamSentinel 沙箱预检
 
 [Files]
 ; Replace matching payload files; the bound maintenance helper separately retires
@@ -150,6 +158,17 @@ Name: "{autodesktop}\SteamSentinel"; Filename: "{app}\SteamSentinel.exe"; Workin
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "autostarttray"; Description: "{cm:AutoStartTrayTask}"; GroupDescription: "{cm:GuardTasksGroup}"; Flags: unchecked
+Name: "contextmenu"; Description: "{cm:ContextMenuTask}"; GroupDescription: "{cm:GuardTasksGroup}"; Flags: unchecked
+
+[Registry]
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "SteamSentinelTray"; ValueData: """{app}\SteamSentinel.exe"" --tray"; Flags: uninsdeletevalue; Tasks: autostarttray
+Root: HKCU; Subkey: "Software\Classes\*\shell\SteamSentinelInspect"; ValueType: string; ValueName: ""; ValueData: "{cm:ContextMenuInspectLabel}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\SteamSentinelInspect"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\SteamSentinel.exe"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\*\shell\SteamSentinelInspect\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SteamSentinel.exe"" --inspect ""%1"""; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\SteamSentinelInspect"; ValueType: string; ValueName: ""; ValueData: "{cm:ContextMenuInspectLabel}"; Flags: uninsdeletekey; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\SteamSentinelInspect"; ValueType: string; ValueName: "Icon"; ValueData: """{app}\SteamSentinel.exe"",0"; Tasks: contextmenu
+Root: HKCU; Subkey: "Software\Classes\Directory\shell\SteamSentinelInspect\command"; ValueType: string; ValueName: ""; ValueData: """{app}\SteamSentinel.exe"" --inspect ""%1"""; Tasks: contextmenu
 
 [Code]
 var
@@ -360,6 +379,16 @@ begin
     except
       Log('Optional ArchiveWorker firewall rules were skipped: ' + GetExceptionMessage);
     end;
+  end;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usUninstall then
+  begin
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'SteamSentinelTray');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\*\shell\SteamSentinelInspect');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\Directory\shell\SteamSentinelInspect');
   end;
 end;
 

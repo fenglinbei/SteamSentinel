@@ -25,6 +25,7 @@ public sealed class LanguageSettingsView : UserControl
     private readonly Grid _cardsGrid;
     private readonly Border _languageCard;
     private readonly Border _networkCard;
+    private readonly Border _guardCard;
 
     // 语言设置控件（完整保留既有控件 Name 与交互契约）
     private readonly TextBlock _title;
@@ -53,6 +54,18 @@ public sealed class LanguageSettingsView : UserControl
     private readonly Button _importRulesButton;
     private readonly TextBlock _networkStatusText;
 
+    // 主动守护与右键预检设置控件
+    private readonly TextBlock _guardTitle;
+    private readonly TextBlock _guardZeroDriverNote;
+    private readonly CheckBox _guardEnabledCheckBox;
+    private readonly CheckBox _autoStartTrayCheckBox;
+    private readonly CheckBox _minimizeToTrayCheckBox;
+    private readonly CheckBox _watchSteamChokepointsCheckBox;
+    private readonly CheckBox _watchWorkshopDownloadsCheckBox;
+    private readonly CheckBox _contextMenuEnabledCheckBox;
+    private readonly Button _saveGuardButton;
+    private readonly TextBlock _guardStatusText;
+
     private string _networkSettingsPath = NetworkSettingsStore.DefaultPath;
     private OnlineUpdateService? _onlineUpdateService;
     private Func<ActiveRuleSnapshot> _loadActiveRules = () => RulePackageManager.LoadActive();
@@ -71,6 +84,23 @@ public sealed class LanguageSettingsView : UserControl
     private string? _previousRuleVersionBeforeUpdate;
     private (string Version, int HashCount)? _lastImportedSummary;
     private bool _checkingUpdates;
+
+    private string _guardSettingsPath = GuardSettingsStore.DefaultPath;
+    private ShellIntegrationService? _shellIntegrationService;
+    private Action<GuardSettings>? _onGuardSettingsSaved;
+    private bool _syncShellStateOnLoad;
+    private GuardSettings _loadedGuardSettings = new();
+    private GuardSettingsError _lastGuardReadError;
+    private GuardStatusKind _guardStatusKind;
+    private string? _guardStatusErrorText;
+
+    private enum GuardStatusKind
+    {
+        None,
+        ReadError,
+        Saved,
+        SaveFailed
+    }
 
     private enum NetworkStatusKind
     {
@@ -322,6 +352,86 @@ public sealed class LanguageSettingsView : UserControl
             Child = networkBody
         };
 
+        // 3. 下方全宽：主动守护与右键预检设置卡片
+        StackPanel guardBody = new();
+        _guardTitle = new TextBlock
+        {
+            Name = "GuardSettingsTitleText",
+            FontSize = 17,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A)),
+            TextWrapping = TextWrapping.Wrap
+        };
+        guardBody.Children.Add(_guardTitle);
+
+        _guardZeroDriverNote = new TextBlock
+        {
+            Name = "GuardZeroDriverNoteText",
+            Foreground = new SolidColorBrush(Color.FromRgb(0x64, 0x74, 0x8B)),
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 8)
+        };
+        guardBody.Children.Add(_guardZeroDriverNote);
+
+        _guardEnabledCheckBox = CreateGuardCheckBox("GuardEnabledCheckBox");
+        _autoStartTrayCheckBox = CreateGuardCheckBox("AutoStartTrayCheckBox");
+        _minimizeToTrayCheckBox = CreateGuardCheckBox("MinimizeToTrayCheckBox");
+        _watchSteamChokepointsCheckBox = CreateGuardCheckBox("WatchSteamChokepointsCheckBox");
+        _watchWorkshopDownloadsCheckBox = CreateGuardCheckBox("WatchWorkshopDownloadsCheckBox");
+        _contextMenuEnabledCheckBox = CreateGuardCheckBox("ContextMenuEnabledCheckBox");
+
+        foreach (CheckBox guardCheck in new[]
+        {
+            _guardEnabledCheckBox,
+            _autoStartTrayCheckBox,
+            _minimizeToTrayCheckBox,
+            _watchSteamChokepointsCheckBox,
+            _watchWorkshopDownloadsCheckBox,
+            _contextMenuEnabledCheckBox
+        })
+        {
+            guardBody.Children.Add(guardCheck);
+        }
+
+        WrapPanel guardActions = new() { Margin = new Thickness(0, 8, 0, 0) };
+        _saveGuardButton = new Button
+        {
+            Name = "SaveGuardSettingsButton",
+            Margin = new Thickness(0, 0, 6, 4)
+        };
+        if (TryFindResource("PrimaryButton") is Style guardPrimaryStyle)
+        {
+            _saveGuardButton.Style = guardPrimaryStyle;
+        }
+        _saveGuardButton.Click += (_, _) => SaveGuardSettings();
+        guardActions.Children.Add(_saveGuardButton);
+        guardBody.Children.Add(guardActions);
+
+        _guardStatusText = new TextBlock
+        {
+            Name = "GuardSettingsStatusText",
+            Visibility = Visibility.Collapsed,
+            Foreground = NeutralStatusBrush,
+            FontSize = 11.5,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0)
+        };
+        AutomationProperties.SetLiveSetting(_guardStatusText, AutomationLiveSetting.Polite);
+        guardBody.Children.Add(_guardStatusText);
+
+        _guardCard = new Border
+        {
+            Name = "GuardSettingsCard",
+            Background = Brushes.White,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(0xE2, 0xE8, 0xF0)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(10),
+            Padding = new Thickness(14),
+            VerticalAlignment = VerticalAlignment.Top,
+            Child = guardBody
+        };
+
         _cardsGrid = new Grid
         {
             Name = "SettingsCardsGrid",
@@ -329,6 +439,7 @@ public sealed class LanguageSettingsView : UserControl
         };
         _cardsGrid.Children.Add(_languageCard);
         _cardsGrid.Children.Add(_networkCard);
+        _cardsGrid.Children.Add(_guardCard);
 
         _scrollViewer = new ScrollViewer
         {
@@ -342,6 +453,7 @@ public sealed class LanguageSettingsView : UserControl
 
         _activeRulesSnapshot = _loadActiveRules();
         ReloadNetworkAndRuleState();
+        ReloadGuardSettingsState();
         ApplyResponsiveCardsLayout(double.IsNaN(ActualWidth) || ActualWidth <= 0 ? 784 : ActualWidth);
 
         WeakEventManager<Localizer, EventArgs>.AddHandler(Localizer.Instance, nameof(Localizer.LanguageChanged), OnLanguageChanged);
@@ -431,6 +543,91 @@ public sealed class LanguageSettingsView : UserControl
         _onRulesChanged = null;
         _onUpdateChecked = null;
         _onNetworkSettingsSaved = null;
+        _shellIntegrationService = null;
+        _onGuardSettingsSaved = null;
+        _syncShellStateOnLoad = false;
+    }
+
+    /// <summary>注入隔离的守护配置文件路径、外壳注册表集成服务及保存回调（供主窗口与测试使用）。</summary>
+    internal void ConfigureGuardServices(
+        string? guardSettingsPath = null,
+        ShellIntegrationService? shellIntegrationService = null,
+        Action<GuardSettings>? onGuardSettingsSaved = null,
+        bool? syncShellStateOnLoad = null)
+    {
+        if (!string.IsNullOrWhiteSpace(guardSettingsPath))
+        {
+            _guardSettingsPath = guardSettingsPath;
+        }
+
+        if (shellIntegrationService is not null)
+        {
+            _shellIntegrationService = shellIntegrationService;
+        }
+
+        if (onGuardSettingsSaved is not null)
+        {
+            _onGuardSettingsSaved = onGuardSettingsSaved;
+        }
+
+        if (syncShellStateOnLoad.HasValue)
+        {
+            _syncShellStateOnLoad = syncShellStateOnLoad.Value;
+        }
+        else if (shellIntegrationService is not null)
+        {
+            _syncShellStateOnLoad = true;
+        }
+
+        ReloadGuardSettingsState();
+    }
+
+    /// <summary>从本地配置文件及可选外置外壳状态只读刷新主动守护卡片复选框状态。</summary>
+    internal void ReloadGuardSettingsState()
+    {
+        GuardSettingsRead read = GuardSettingsStore.Read(_guardSettingsPath);
+        GuardSettings effective = read.Settings;
+        _lastGuardReadError = read.Error;
+
+        if (_lastGuardReadError != GuardSettingsError.None)
+        {
+            _guardStatusKind = GuardStatusKind.ReadError;
+        }
+        else if (_guardStatusKind == GuardStatusKind.ReadError)
+        {
+            _guardStatusKind = GuardStatusKind.None;
+        }
+
+        if (_syncShellStateOnLoad && _shellIntegrationService is not null)
+        {
+            ShellIntegrationState shellState = _shellIntegrationService.ReadState();
+            if (!File.Exists(_guardSettingsPath))
+            {
+                effective = effective with
+                {
+                    AutoStartTray = shellState.AutoStartEnabled,
+                    ContextMenuEnabled = shellState.ContextMenuEnabled
+                };
+            }
+            else
+            {
+                effective = effective with
+                {
+                    AutoStartTray = effective.AutoStartTray || shellState.AutoStartEnabled,
+                    ContextMenuEnabled = effective.ContextMenuEnabled || shellState.ContextMenuEnabled
+                };
+            }
+        }
+
+        _loadedGuardSettings = effective;
+        _guardEnabledCheckBox.IsChecked = effective.GuardEnabled;
+        _autoStartTrayCheckBox.IsChecked = effective.AutoStartTray;
+        _minimizeToTrayCheckBox.IsChecked = effective.MinimizeToTrayOnClose;
+        _watchSteamChokepointsCheckBox.IsChecked = effective.WatchSteamChokepoints;
+        _watchWorkshopDownloadsCheckBox.IsChecked = effective.WatchWorkshopDownloads;
+        _contextMenuEnabledCheckBox.IsChecked = effective.ContextMenuEnabled;
+
+        RefreshLocalizedTexts();
     }
 
     private void OnLanguageChanged(object? sender, EventArgs e) => RefreshLocalizedTexts();
@@ -510,6 +707,21 @@ public sealed class LanguageSettingsView : UserControl
         AutomationProperties.SetName(_importRulesButton, importText);
 
         RefreshNetworkStatusText();
+
+        // 主动守护与右键预检卡片
+        _guardTitle.Text = DisplayText.Get("V050.Tray.Settings.Title");
+        _guardZeroDriverNote.Text = DisplayText.Get("V050.Tray.Settings.ZeroDriverNote");
+        SetCheckBoxLabel(_guardEnabledCheckBox, DisplayText.Get("V050.Tray.Settings.GuardEnabled"));
+        SetCheckBoxLabel(_autoStartTrayCheckBox, DisplayText.Get("V050.Tray.Settings.AutoStartTray"));
+        SetCheckBoxLabel(_minimizeToTrayCheckBox, DisplayText.Get("V050.Tray.Settings.MinimizeToTray"));
+        SetCheckBoxLabel(_watchSteamChokepointsCheckBox, DisplayText.Get("V050.Tray.Settings.WatchSteamChokepoints"));
+        SetCheckBoxLabel(_watchWorkshopDownloadsCheckBox, DisplayText.Get("V050.Tray.Settings.WatchWorkshopDownloads"));
+        SetCheckBoxLabel(_contextMenuEnabledCheckBox, DisplayText.Get("V050.Tray.Settings.ContextMenuEnabled"));
+
+        string saveGuardText = DisplayText.Get("V050.Tray.Settings.SaveButton");
+        _saveGuardButton.Content = saveGuardText;
+        AutomationProperties.SetName(_saveGuardButton, saveGuardText);
+        RefreshGuardStatusText();
     }
 
     internal bool SavePreference()
@@ -522,6 +734,17 @@ public sealed class LanguageSettingsView : UserControl
             _hasSavedStatus = true;
             CultureInfo target = LanguageSettings.Resolve(preference, CultureInfo.CurrentUICulture);
             Localizer.Instance.ApplyLanguage(target);
+            if (_loadedGuardSettings.ContextMenuEnabled && _shellIntegrationService is not null)
+            {
+                try
+                {
+                    _shellIntegrationService.RefreshContextMenuLabels(target);
+                }
+                catch
+                {
+                    // 注册表标签热刷新失败不影响语言偏好保存。
+                }
+            }
             RefreshLocalizedTexts();
             _status.Foreground = NeutralStatusBrush;
             _status.Text = DisplayText.Get("Ui.Language.Saved");
@@ -800,6 +1023,96 @@ public sealed class LanguageSettingsView : UserControl
             result.CurrentAppVersion)
     };
 
+    /// <summary>校验、联动应用外壳注册表开关并原子保存主动守护配置。</summary>
+    internal bool SaveGuardSettings()
+    {
+        GuardSettings updated = _loadedGuardSettings with
+        {
+            GuardEnabled = _guardEnabledCheckBox.IsChecked == true,
+            AutoStartTray = _autoStartTrayCheckBox.IsChecked == true,
+            MinimizeToTrayOnClose = _minimizeToTrayCheckBox.IsChecked == true,
+            WatchSteamChokepoints = _watchSteamChokepointsCheckBox.IsChecked == true,
+            WatchWorkshopDownloads = _watchWorkshopDownloadsCheckBox.IsChecked == true,
+            ContextMenuEnabled = _contextMenuEnabledCheckBox.IsChecked == true
+        };
+
+        try
+        {
+            ShellIntegrationService? shellService = _shellIntegrationService;
+            if (shellService is null && Application.Current is App { IsInteractiveRuntime: true })
+            {
+                shellService = new ShellIntegrationService();
+                _shellIntegrationService = shellService;
+            }
+
+            if (shellService is not null)
+            {
+                shellService.ApplyAutoStart(updated.AutoStartTray);
+                shellService.ApplyContextMenu(updated.ContextMenuEnabled);
+            }
+
+            GuardSettingsStore.Save(updated, _guardSettingsPath);
+            _loadedGuardSettings = updated;
+            _lastGuardReadError = GuardSettingsError.None;
+            _guardStatusKind = GuardStatusKind.Saved;
+            _guardStatusErrorText = null;
+            RefreshGuardStatusText();
+            _onGuardSettingsSaved?.Invoke(updated);
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or InvalidOperationException or System.Security.SecurityException)
+        {
+            _guardStatusKind = GuardStatusKind.SaveFailed;
+            _guardStatusErrorText = MessageExceptions.Display(ex);
+            RefreshGuardStatusText();
+            return false;
+        }
+    }
+
+    private void RefreshGuardStatusText()
+    {
+        switch (_guardStatusKind)
+        {
+            case GuardStatusKind.ReadError:
+                _guardStatusText.Foreground = ErrorStatusBrush;
+                _guardStatusText.Text = DisplayText.Get("V050.Tray.Settings.ReadError");
+                _guardStatusText.Visibility = Visibility.Visible;
+                break;
+
+            case GuardStatusKind.Saved:
+                _guardStatusText.Foreground = SuccessStatusBrush;
+                _guardStatusText.Text = DisplayText.Get("V050.Tray.Settings.Saved");
+                _guardStatusText.Visibility = Visibility.Visible;
+                break;
+
+            case GuardStatusKind.SaveFailed:
+                _guardStatusText.Foreground = ErrorStatusBrush;
+                _guardStatusText.Text = DisplayText.Format("V050.Tray.Settings.SaveFailed", _guardStatusErrorText ?? string.Empty);
+                _guardStatusText.Visibility = Visibility.Visible;
+                break;
+
+            default:
+                _guardStatusText.Text = string.Empty;
+                _guardStatusText.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private static CheckBox CreateGuardCheckBox(string name) => new()
+    {
+        Name = name,
+        IsChecked = false,
+        HorizontalAlignment = HorizontalAlignment.Stretch,
+        HorizontalContentAlignment = HorizontalAlignment.Stretch,
+        Margin = new Thickness(0, 0, 0, 5)
+    };
+
+    private static void SetCheckBoxLabel(CheckBox checkBox, string label)
+    {
+        checkBox.Content = new TextBlock { Text = label, TextWrapping = TextWrapping.Wrap };
+        AutomationProperties.SetName(checkBox, label);
+    }
+
     private void ApplyResponsiveCardsLayout(double availableWidth)
     {
         bool twoColumns = availableWidth >= TwoColumnBreakpointWidth;
@@ -814,36 +1127,56 @@ public sealed class LanguageSettingsView : UserControl
             _cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(10) });
             _cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             _cardsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _cardsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             Grid.SetColumn(_languageCard, 0);
+            Grid.SetColumnSpan(_languageCard, 1);
             Grid.SetRow(_languageCard, 0);
             _languageCard.MaxWidth = leftWidth;
             _languageCard.HorizontalAlignment = HorizontalAlignment.Stretch;
             _languageCard.Margin = new Thickness(0);
 
             Grid.SetColumn(_networkCard, 2);
+            Grid.SetColumnSpan(_networkCard, 1);
             Grid.SetRow(_networkCard, 0);
             _networkCard.MaxWidth = 580;
             _networkCard.HorizontalAlignment = HorizontalAlignment.Stretch;
             _networkCard.Margin = new Thickness(0);
+
+            Grid.SetColumn(_guardCard, 0);
+            Grid.SetColumnSpan(_guardCard, 3);
+            Grid.SetRow(_guardCard, 1);
+            _guardCard.MaxWidth = 930;
+            _guardCard.HorizontalAlignment = HorizontalAlignment.Stretch;
+            _guardCard.Margin = new Thickness(0, 10, 0, 0);
         }
         else
         {
             _cardsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             _cardsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             _cardsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            _cardsGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             Grid.SetColumn(_languageCard, 0);
+            Grid.SetColumnSpan(_languageCard, 1);
             Grid.SetRow(_languageCard, 0);
             _languageCard.MaxWidth = 620;
             _languageCard.HorizontalAlignment = HorizontalAlignment.Left;
             _languageCard.Margin = new Thickness(0, 0, 0, 10);
 
             Grid.SetColumn(_networkCard, 0);
+            Grid.SetColumnSpan(_networkCard, 1);
             Grid.SetRow(_networkCard, 1);
             _networkCard.MaxWidth = 620;
             _networkCard.HorizontalAlignment = HorizontalAlignment.Left;
-            _networkCard.Margin = new Thickness(0);
+            _networkCard.Margin = new Thickness(0, 0, 0, 10);
+
+            Grid.SetColumn(_guardCard, 0);
+            Grid.SetColumnSpan(_guardCard, 1);
+            Grid.SetRow(_guardCard, 2);
+            _guardCard.MaxWidth = 620;
+            _guardCard.HorizontalAlignment = HorizontalAlignment.Left;
+            _guardCard.Margin = new Thickness(0);
         }
     }
 

@@ -22,7 +22,10 @@ public partial class MainWindow
         if (System.Windows.Application.Current is not App { LanguageStartup: { } startup }) return;
         if (startup.SettingsError != LanguageSettingsError.None)
             FooterText.Text += " " + LanguageSettings.ErrorText(startup.SettingsError);
-        if (startup.IgnoredArguments) FooterText.Text += " " + DisplayText.Get("Ui.Language.ArgumentsIgnored");
+        if (startup.InvalidInspectTarget)
+            FooterText.Text += " " + DisplayText.Get("V050.Tray.InvalidInspectArgument");
+        else if (startup.IgnoredArguments)
+            FooterText.Text += " " + DisplayText.Get("Ui.Language.ArgumentsIgnored");
     }
 
     private void OnLanguageChanged(object? sender, EventArgs e)
@@ -44,6 +47,7 @@ public partial class MainWindow
         RefreshActivityLocalizedText();
         RefreshSteamRecoveryButtonsLocalizedText();
         RefreshCloudSyncLocalizedUi();
+        RefreshGuardLocalizedUi();
 
         if (_busy)
         {

@@ -322,6 +322,7 @@ internal static partial class Program
         new("SteamFullRecoveryBroker", false, false, 15, (r, _) => TestSteamFullRecoveryBrokerAsync(r)),
         new("SteamFullRecoveryUi", true, true, 15, (r, _) => TestSteamFullRecoveryUiAsync(r)),
         new("V050Phase3IntegrationAndUi", true, false, 15, (r, _) => TestV050Phase3IntegrationAndUiAsync(r)),
+        new("V050Phase4UiAndCli", true, false, 15, (r, _) => TestV050Phase4UiAndCliAsync(r)),
         new("V050UpdaterPinning", true, false, 10, (r, _) => TestV050UpdaterPinningAsync(r)),
         new("V032BrokerScope", true, false, 10, (r, _) => TestV032BrokerScopeAsync(r)),
         new("BrokerScopeDiagnostics", true, false, 10, (r, _) => TestBrokerScopeDiagnosticsAsync(r)),
