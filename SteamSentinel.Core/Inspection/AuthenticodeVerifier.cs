@@ -139,11 +139,11 @@ public static class AuthenticodeVerifier
     internal static SignatureResult InterpretOfflineResult(int result) => result switch
     {
         0 => new(SignatureStatus.Valid, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.01"))
-            { RawWinTrustStatus = result },
+        { RawWinTrustStatus = result },
         unchecked((int)0x800B0100) => new(SignatureStatus.Unsigned, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.02"))
-            { RawWinTrustStatus = result },
+        { RawWinTrustStatus = result },
         unchecked((int)0x80096010) => new(SignatureStatus.HashMismatch, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.03"))
-            { RawWinTrustStatus = result },
+        { RawWinTrustStatus = result },
         unchecked((int)0x800B0109) =>
             new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04"))
             {
@@ -157,7 +157,7 @@ public static class AuthenticodeVerifier
             new(SignatureStatus.Unavailable, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.05"))
             { RawWinTrustStatus = result },
         _ => new(SignatureStatus.Error, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.06", (System.FormattableString.Invariant($"{result:X8}"))))
-            { RawWinTrustStatus = result }
+        { RawWinTrustStatus = result }
     };
 
     public static SignatureResult Verify(string filePath)
