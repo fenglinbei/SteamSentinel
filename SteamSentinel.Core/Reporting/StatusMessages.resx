@@ -198,6 +198,12 @@
   <data name="coverage.read_incomplete.next" xml:space="preserve">
     <value>Review the details. A full content scan may not resolve access restrictions, corruption, or unsupported formats. Export the report for further review.</value>
   </data>
+  <data name="coverage.unknown_container_range.title" xml:space="preserve">
+    <value>Unrecognized trailing or embedded byte range</value>
+  </data>
+  <data name="coverage.unknown_container_range.next" xml:space="preserve">
+    <value>Part of the file falls outside known container or signature structures. This is not a read-permission failure and does not indicate malware; a full scan cannot parse unknown formats. Review the evidence or export the report to inspect the exact file and offset.</value>
+  </data>
   <data name="Coverage.CurrentScan" xml:space="preserve">
     <value>This scan</value>
   </data>

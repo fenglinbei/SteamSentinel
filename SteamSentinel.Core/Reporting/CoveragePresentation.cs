@@ -61,7 +61,8 @@ public static class CoveragePresentation
         string displayCode = code is ReasonCodes.TrustProxyIncomplete or ReasonCodes.SystemIncomplete or ReasonCodes.QuickMedia
             or ReasonCodes.QuickContent or ReasonCodes.ReadBudget or ReasonCodes.EngineSizeLimit or ReasonCodes.ArchiveNotExpanded
             or ReasonCodes.ArchiveEncrypted or ReasonCodes.ResourceLimit or ReasonCodes.AllocationFailed or ReasonCodes.WorkshopSelection
-            or ReasonCodes.AmsiUnavailable or ReasonCodes.UnsafePath or ReasonCodes.AccessDenied ? code
+            or ReasonCodes.AmsiUnavailable or ReasonCodes.UnsafePath or ReasonCodes.AccessDenied
+            or ReasonCodes.UnknownContainerRange ? code
             : code is ReasonCodes.ComponentFailed or ReasonCodes.UserCancelled or ReasonCodes.ContentNotStarted or ReasonCodes.WorkerStartFailed
                 ? ReasonCodes.ContentNotStarted : ReasonCodes.ReadIncomplete;
         return new(StatusPresentation.Text(displayCode + ".title", culture), target, detail,

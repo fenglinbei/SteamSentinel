@@ -28,7 +28,11 @@
   - `SteamChokepointWatcher` 监控 `steam.cfg`、`.cef-enable-remote-debugging`、Steam 敏感目录顶层 PE、`steamui`/`clientui` 脚本与只读 `Run`/`IFEO` 注册表基线（对合法 `HKCU\...\Run\SteamSentinelTray` 强制核验发布者指纹、绑定句柄的 `ProductName` 与恶意哈希复核；在 `millennium` 存在时先执行 `SteamAlertEmbeddedEvidence.Inspect` 并拒绝重解析点豁免），自动静默放行官方 `.installed` 清单与可信签名组件；
   - `WorkshopIncrementalWatcher` 异步采样工坊/Mod 新下载落盘（忽略 `.tmp`/`.part`/`downloading` 与重解析点，支持 `watcher.Error` 指数退避重建与 64 项去重队列），通过 `BelowNormal` 受限 `ArchiveWorkerClient` 串行微扫并向主窗口 `_busy` 自动让行（`ShouldYield`）；
   - 新增 `--tray` 与 `--inspect "<path>"` CLI 路由及当前登录用户 SID 独占 `NamedPipeServerStream` 单实例 `SingleInstanceIpc` 转发、`ShellIntegrationService`（`HKCU` 开机自启与资源管理器右键「用 SteamSentinel 沙箱预检」）及 Inno Setup 可选任务与 `CurUninstallStepChanged` 无条件卸载清理；
-  - 全量自检门禁基线更新至 **4337** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~4 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
+- **`v0.5.0-preview.2` 覆盖提示、构建夹具清理与诊断脱敏体验优化**：
+  - `StatusModels` / `CoveragePresentation` / `StatusMessages` 为 `CONTAINER-UNKNOWN-RANGE` 新增独立原因码 `coverage.unknown_container_range`（「存在未识别的附加字节范围」），不再混用「读取受限或其他检查范围说明」造成权限误解（保持 `CanFullScan = false`）；
+  - `scripts/Test-UnifiedStartup.ps1` 与 `scripts/build-release.ps1` 在全部用例通过后自动清理 `startup-fixtures-*` 测试夹具（保留 `-KeepFixtures` 排障开关），防止模拟篡改桩文件遗留在输出目录；
+  - `TelemetrySanitizer` 与 `MainWindow.ReadRecentErrorLogs` 自动将非系统/非 Steam 自定义扫描根目录登记为 `%USERROOT_n%`、对非系统路径的非 ASCII/中文目录段执行确定性 `[USER_DIR_#n]` 匿名化（保留公开工坊、系统目录与已知恶意文件名），并在诊断单及本地日志读取阶段过滤超 30 天及跨主次版本旧错误日志；
+  - 全量自检门禁基线更新至 **4343** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~4 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
 
 ## [0.4.7] - 2026-12-13
 

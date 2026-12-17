@@ -97,6 +97,7 @@
 | `coverage.read_incomplete` | 其他读取或范围缺口 |
 | `coverage.unsafe_path` | 路径不能安全读取 |
 | `coverage.access_denied` | 权限不足 |
+| `coverage.unknown_container_range` | 文件存在位于已知容器或签名结构之外的未识别字节范围（如 PE 尾部附加数据），非读取权限失败 |
 | `remediation.plan_ready` | 目标已纳入计划 |
 | `remediation.actions_not_included` | 部分必需动作未纳入 |
 | `remediation.evidence_unavailable` | 缺证据或关联核验未完成 |

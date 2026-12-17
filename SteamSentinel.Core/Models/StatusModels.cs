@@ -32,6 +32,7 @@ public static class ReasonCodes
     public const string ArchiveEncrypted = "coverage.archive_encrypted";
     public const string AmsiUnavailable = "coverage.amsi_unavailable";
     public const string ReadIncomplete = "coverage.read_incomplete";
+    public const string UnknownContainerRange = "coverage.unknown_container_range";
     public const string UnsafePath = "coverage.unsafe_path";
     public const string AccessDenied = "coverage.access_denied";
     public const string PlanReady = "remediation.plan_ready";
@@ -81,6 +82,7 @@ public static class ReasonCodes
         "ARCHIVE-RATIO-LIMIT" or "ARCHIVE-DEPTH-LIMIT" or "ARCHIVE-ENTRY-LIMIT" or "SCAN-COUNT-LIMIT"
             or "ARCHIVE-SIZE-LIMIT" or "ARCHIVE-ATTEMPT-LIMIT" => ResourceLimit,
         "AMSI-UNAVAILABLE" => AmsiUnavailable,
+        "CONTAINER-UNKNOWN-RANGE" => UnknownContainerRange,
         _ => ReadIncomplete
     };
 

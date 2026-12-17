@@ -2,7 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory = $true)][string]$PublishRoot,
-    [Parameter(Mandatory = $true)][string]$ResultsPath
+    [Parameter(Mandatory = $true)][string]$ResultsPath,
+    [switch]$KeepFixtures
 )
 
 $ErrorActionPreference = 'Stop'
@@ -691,6 +692,9 @@ finally {
         tests = @($tests.ToArray())
     }
     Write-Text $ResultsPath ($result | ConvertTo-Json -Depth 8)
+    if (-not $KeepFixtures -and $result.failed -eq 0 -and (Test-Path -LiteralPath $fixtureRoot)) {
+        Remove-Item -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 [pscustomobject]$result
 if ($result.failed -gt 0) { throw "Unified startup verification failed; see $ResultsPath" }

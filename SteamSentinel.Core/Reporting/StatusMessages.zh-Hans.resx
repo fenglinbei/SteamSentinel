@@ -198,6 +198,12 @@
   <data name="coverage.read_incomplete.next" xml:space="preserve">
     <value>请查看具体原因。访问受限、文件损坏或格式不支持时，完整内容扫描不一定能补齐，可导出报告进一步核对。</value>
   </data>
+  <data name="coverage.unknown_container_range.title" xml:space="preserve">
+    <value>存在未识别的附加字节范围</value>
+  </data>
+  <data name="coverage.unknown_container_range.next" xml:space="preserve">
+    <value>文件包含位于已知容器或签名结构之外的字节范围（例如 PE 尾部附加数据），这并非权限受限或恶意判定；完整扫描也无法解析未知格式。如需核对具体文件与偏移，请查看证据或导出报告。</value>
+  </data>
   <data name="Coverage.CurrentScan" xml:space="preserve">
     <value>本次扫描</value>
   </data>

@@ -49,6 +49,32 @@ internal static partial class Program
         }
         CoverageEntry unknown = CoveragePresentation.Describe("UNKNOWN", "example", "AMSI 取消 字节预算 上限");
         Check("状态码 未知原文不能触发补查资格", !unknown.CanFullScan && unknown.ReasonCode == ReasonCodes.ReadIncomplete);
+        CoverageEntry unknownRangeZh = CoveragePresentation.Describe("CONTAINER-UNKNOWN-RANGE", "sample.exe", "detail", null, zh);
+        CoverageEntry unknownRangeEn = CoveragePresentation.Describe("CONTAINER-UNKNOWN-RANGE", "sample.exe", "detail", null, en);
+        Check("状态码 CONTAINER-UNKNOWN-RANGE 独立映射到未知附加字节范围且不启用全盘补查",
+            ReasonCodes.ForRule("CONTAINER-UNKNOWN-RANGE") == ReasonCodes.UnknownContainerRange &&
+            unknownRangeZh.ReasonCode == ReasonCodes.UnknownContainerRange &&
+            unknownRangeZh.Kind == "存在未识别的附加字节范围" &&
+            !unknownRangeZh.CanFullScan &&
+            unknownRangeEn.ReasonCode == ReasonCodes.UnknownContainerRange &&
+            unknownRangeEn.Kind.Contains("Unrecognized", StringComparison.Ordinal) &&
+            !unknownRangeEn.Kind.Any(c => c >= '\u4e00' && c <= '\u9fff'));
+        ScanReport mixedCoverage = new();
+        mixedCoverage.Findings.Add(new Finding
+        {
+            RuleId = "CONTAINER-UNKNOWN-RANGE",
+            ReasonCode = ReasonCodes.ForRule("CONTAINER-UNKNOWN-RANGE"),
+            Category = FindingCategory.Coverage,
+            Severity = FindingSeverity.Information,
+            Target = @"C:\fixture\sample.exe",
+            Description = "trailing range"
+        });
+        mixedCoverage.CoverageNotices.Add(new(ReasonCodes.AccessDenied, "denied", @"C:\fixture\locked.dll"));
+        IReadOnlyList<CoverageGroup> groupedMixed = CoveragePresentation.Groups(mixedCoverage, zh);
+        Check("状态码 未知附加字节范围与访问被拒绝按不同分组展示且不混为读取受限",
+            groupedMixed.Count == 2 &&
+            groupedMixed.Any(g => g.ReasonCode == ReasonCodes.UnknownContainerRange && g.Kind == "存在未识别的附加字节范围" && !g.CanFullScan) &&
+            groupedMixed.Any(g => g.ReasonCode == ReasonCodes.AccessDenied && g.Kind == "访问被拒绝"));
         Check("状态码 未知未来原因保留代码且保守显示", CoveragePresentation.Describe("QUICK-MEDIA-STRUCTURE", "example", "", "future.reason", en) is
         { ReasonCode: "future.reason", CanFullScan: false });
         Check("状态码 未知资源键回退可读文本", StatusPresentation.Text("future.reason", en) == "Unrecognized display code: future.reason");

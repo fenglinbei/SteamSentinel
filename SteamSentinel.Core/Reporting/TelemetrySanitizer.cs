@@ -487,8 +487,103 @@ public static partial class TelemetrySanitizer
     /// <summary>附加局部错误日志允许保留的最大份数。</summary>
     public const int MaximumRecentErrorLogs = 2;
 
+    /// <summary>附加局部错误日志默认仅纳入最近 30 天内记录。</summary>
+    public static readonly TimeSpan DefaultRecentErrorLogMaxAge = TimeSpan.FromDays(30);
+
     /// <summary>单次诊断上报经 Brotli 压缩后的严格体积上限（512 KiB）。</summary>
     public const int MaximumCompressedBytes = 512 * 1024;
+
+    [GeneratedRegex(@"(?im)^\s*UTC:\s*(?<ts>\S+)\s*$", RegexOptions.CultureInvariant)]
+    private static partial Regex ErrorLogUtcLineRegex();
+
+    [GeneratedRegex(@"(?im)^\s*Version:\s*(?<ver>\d+\.\d+(?:\.\d+)*)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex ErrorLogVersionLineRegex();
+
+    [GeneratedRegex(@"(?im)^\s*SteamSentinel\s+(?<ver>\d+\.\d+(?:\.\d+)*)\b", RegexOptions.CultureInvariant)]
+    private static partial Regex LegacyErrorLogHeaderVersionRegex();
+
+    [GeneratedRegex(@"^(?<maj>\d+)\.(?<min>\d+)", RegexOptions.CultureInvariant)]
+    private static partial Regex MajorMinorVersionRegex();
+
+    /// <summary>解析错误日志文本中的 UTC 时间戳。</summary>
+    internal static DateTimeOffset? TryExtractLogTimestamp(string? log)
+    {
+        if (string.IsNullOrWhiteSpace(log))
+        {
+            return null;
+        }
+
+        Match match = ErrorLogUtcLineRegex().Match(log);
+        if (match.Success &&
+            DateTimeOffset.TryParse(
+                match.Groups["ts"].Value,
+                CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
+                out DateTimeOffset parsed))
+        {
+            return parsed;
+        }
+
+        return null;
+    }
+
+    /// <summary>提取版本号字符串中的主版本与次版本号（例如 0.5.0 -> 0, 5）。</summary>
+    internal static bool TryParseMajorMinor(string? versionText, out int major, out int minor)
+    {
+        major = 0;
+        minor = 0;
+        if (string.IsNullOrWhiteSpace(versionText))
+        {
+            return false;
+        }
+
+        Match match = MajorMinorVersionRegex().Match(versionText.Trim());
+        return match.Success &&
+               int.TryParse(match.Groups["maj"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out major) &&
+               int.TryParse(match.Groups["min"].Value, NumberStyles.None, CultureInfo.InvariantCulture, out minor);
+    }
+
+    /// <summary>判断错误日志是否属于当前大版本（主次版本一致）且处于允许时间窗口内。</summary>
+    public static bool IsErrorLogRelevantForDiagnostic(
+        string? logText,
+        string? currentVersion,
+        DateTimeOffset? referenceUtc,
+        TimeSpan maxAge)
+    {
+        if (string.IsNullOrWhiteSpace(logText))
+        {
+            return false;
+        }
+
+        Match versionMatch = ErrorLogVersionLineRegex().Match(logText);
+        if (!versionMatch.Success)
+        {
+            versionMatch = LegacyErrorLogHeaderVersionRegex().Match(logText);
+        }
+
+        if (versionMatch.Success &&
+            TryParseMajorMinor(versionMatch.Groups["ver"].Value, out int logMajor, out int logMinor) &&
+            TryParseMajorMinor(currentVersion, out int curMajor, out int curMinor) &&
+            (logMajor != curMajor || logMinor != curMinor))
+        {
+            return false;
+        }
+
+        if (referenceUtc.HasValue)
+        {
+            DateTimeOffset? parsedUtc = TryExtractLogTimestamp(logText);
+            if (parsedUtc.HasValue)
+            {
+                TimeSpan effectiveAge = maxAge > TimeSpan.Zero ? maxAge : DefaultRecentErrorLogMaxAge;
+                if (parsedUtc.Value < referenceUtc.Value - effectiveAge)
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
+    }
 
     private static readonly JsonSerializerOptions PackageJsonOptions = new()
     {
@@ -932,14 +1027,13 @@ public static partial class TelemetrySanitizer
         [GeneratedRegex(@"(?i)%(?:USERPROFILE|USERROOT_\d+)%[\\/][^\r\n%<>""'|?*;`；，。！？（）【】]+?\.[A-Za-z0-9]{1,12}(?=$|[\s""'<>|;；，。！？\)）\]】!])", RegexOptions.CultureInvariant)]
         private static partial Regex EmbeddedPlaceholderFilePathRegex();
 
-        [GeneratedRegex(@"(?im)^\s*UTC:\s*(?<ts>\S+)\s*$", RegexOptions.CultureInvariant)]
-        private static partial Regex ErrorLogUtcLineRegex();
-
         private readonly TelemetrySanitizationInput _input;
         private readonly byte[] _ephemeralSalt;
         private readonly List<(string Prefix, string Placeholder)> _pathPrefixRules = [];
         private readonly HashSet<string> _knownDirectoryRoots = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _personalRoots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _mappedSteamRoots = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _personalDirAliases = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _confirmedMalwarePaths = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _sensitiveUserNames = new(StringComparer.OrdinalIgnoreCase);
         private readonly HashSet<string> _sensitiveMachineNames = new(StringComparer.OrdinalIgnoreCase);
@@ -1059,13 +1153,12 @@ public static partial class TelemetrySanitizer
             RegisterSensitiveUserName(env?.UserName);
 
             // SteamRoots 与 LibraryRoots 优先映射，避免 Steam 位于用户目录下时先被 %USERPROFILE% 掩盖。
-            HashSet<string> mappedSteamRoots = new(StringComparer.OrdinalIgnoreCase);
             if (_input.SteamLayout is { } layout)
             {
                 for (int i = 0; i < layout.SteamRoots.Count; i++)
                 {
                     string normalized = NormalizeDirectoryPath(layout.SteamRoots[i]);
-                    if (string.IsNullOrEmpty(normalized) || !mappedSteamRoots.Add(normalized))
+                    if (string.IsNullOrEmpty(normalized) || !_mappedSteamRoots.Add(normalized))
                     {
                         continue;
                     }
@@ -1080,7 +1173,7 @@ public static partial class TelemetrySanitizer
                 foreach (string libRoot in layout.LibraryRoots)
                 {
                     string normalized = NormalizeDirectoryPath(libRoot);
-                    if (string.IsNullOrEmpty(normalized) || !mappedSteamRoots.Add(normalized))
+                    if (string.IsNullOrEmpty(normalized) || !_mappedSteamRoots.Add(normalized))
                     {
                         continue;
                     }
@@ -1095,6 +1188,7 @@ public static partial class TelemetrySanitizer
                     string normalized = NormalizeDirectoryPath(workshopRoot);
                     if (!string.IsNullOrEmpty(normalized))
                     {
+                        _mappedSteamRoots.Add(normalized);
                         _knownDirectoryRoots.Add(normalized);
                     }
                 }
@@ -1160,9 +1254,9 @@ public static partial class TelemetrySanitizer
                 }
             }
 
+            int customIndex = 1;
             if (env?.ExtraUserRoots is not null)
             {
-                int customIndex = 1;
                 foreach (string root in env.ExtraUserRoots)
                 {
                     string normalized = NormalizeDirectoryPath(root);
@@ -1189,6 +1283,34 @@ public static partial class TelemetrySanitizer
                         _personalRoots.Add(normalized);
                         ExtractUsernameFromPath(normalized);
                     }
+                }
+            }
+
+            HashSet<string> knownFileTargets = CollectKnownFileTargets(report);
+            IEnumerable<string> customAndScanRoots = (report.ContentScanSettings?.CustomRoots ?? Enumerable.Empty<string>())
+                .Concat(report.Roots);
+            foreach (string rawRoot in customAndScanRoots)
+            {
+                string normalized = NormalizeDirectoryPath(rawRoot);
+                if (string.IsNullOrEmpty(normalized))
+                {
+                    continue;
+                }
+
+                bool isSingleFile = File.Exists(normalized) ||
+                    (!Directory.Exists(normalized) &&
+                     (knownFileTargets.Contains(normalized) || LooksLikeSingleFilePath(normalized)));
+                if (isSingleFile)
+                {
+                    normalized = NormalizeDirectoryPath(Path.GetDirectoryName(normalized));
+                }
+
+                if (ShouldRegisterAsCustomUserRoot(normalized, userProfile, localAppData, appData, programData))
+                {
+                    AddPrefixRule(normalized, $"%USERROOT_{customIndex++}%");
+                    _knownDirectoryRoots.Add(normalized);
+                    _personalRoots.Add(normalized);
+                    ExtractUsernameFromPath(normalized);
                 }
             }
 
@@ -2193,7 +2315,11 @@ public static partial class TelemetrySanitizer
             for (int i = 0; i < _input.RecentErrorLogs.Count; i++)
             {
                 string raw = _input.RecentErrorLogs[i];
-                if (string.IsNullOrWhiteSpace(raw))
+                if (!IsErrorLogRelevantForDiagnostic(
+                        raw,
+                        _input.ScanReport.ProductVersion,
+                        _input.ScanReport.CompletedAtUtc,
+                        DefaultRecentErrorLogMaxAge))
                 {
                     continue;
                 }
@@ -2222,22 +2348,6 @@ public static partial class TelemetrySanitizer
             return selected
                 .Select(log => SanitizeText(log))
                 .ToList();
-        }
-
-        private static DateTimeOffset? TryExtractLogTimestamp(string log)
-        {
-            Match match = ErrorLogUtcLineRegex().Match(log);
-            if (match.Success &&
-                DateTimeOffset.TryParse(
-                    match.Groups["ts"].Value,
-                    CultureInfo.InvariantCulture,
-                    DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
-                    out DateTimeOffset parsed))
-            {
-                return parsed;
-            }
-
-            return null;
         }
 
         private SteamUiEvidence? SanitizeSteamUiEvidence(SteamUiEvidence? evidence)
@@ -2327,10 +2437,22 @@ public static partial class TelemetrySanitizer
                 return ScrubFreeTextTokens(workshopCombined, scrubKnownPersonalFilenames: false);
             }
 
-            // 2. 确定是否位于桌面/下载/文档/非工坊个人目录。
+            // 2. 确定是否位于桌面/下载/文档/非工坊个人目录，并对非系统非 Steam 的非 ASCII 目录段做确定性匿名化。
             bool isPersonalDir = IsPersonalNonWorkshopPath(normalizedOuter);
             bool isRootDirectory = IsKnownDirectoryPath(normalizedOuter);
             sanitizedOuter = ReplacePathPrefixes(normalizedOuter);
+
+            if (!IsUnderSystemOrSteamPath(normalizedOuter))
+            {
+                sanitizedOuter = AnonymizeNonAsciiDirectorySegments(
+                    sanitizedOuter,
+                    hasFileLeaf: treatLeafAsFile && !isRootDirectory,
+                    out bool hadNonAsciiDirectory);
+                if (hadNonAsciiDirectory)
+                {
+                    isPersonalDir = true;
+                }
+            }
 
             if (isPersonalDir && !effectiveIsMalware && treatLeafAsFile && !isRootDirectory)
             {
@@ -2884,6 +3006,188 @@ public static partial class TelemetrySanitizer
             }
 
             return current;
+        }
+
+        private static bool IsDriveRootOnly(string normalizedPath) =>
+            normalizedPath.Length == 2 && char.IsAsciiLetter(normalizedPath[0]) && normalizedPath[1] == ':';
+
+        private static bool LooksLikeSingleFilePath(string normalizedPath)
+        {
+            string ext = Path.GetExtension(normalizedPath);
+            if (ext.Length is < 2 or > 8)
+            {
+                return false;
+            }
+
+            bool hasLetter = false;
+            for (int i = 1; i < ext.Length; i++)
+            {
+                char ch = ext[i];
+                if (!char.IsAsciiLetterOrDigit(ch))
+                {
+                    return false;
+                }
+                if (char.IsAsciiLetter(ch))
+                {
+                    hasLetter = true;
+                }
+            }
+
+            return hasLetter;
+        }
+
+        private static HashSet<string> CollectKnownFileTargets(ScanReport report)
+        {
+            HashSet<string> targets = new(StringComparer.OrdinalIgnoreCase);
+
+            void AddOuter(string? raw)
+            {
+                if (string.IsNullOrWhiteSpace(raw))
+                {
+                    return;
+                }
+
+                int split = raw.IndexOf("!/", StringComparison.Ordinal);
+                string outer = split >= 0 ? raw[..split] : raw;
+                string normalized = NormalizeDirectoryPath(outer);
+                if (!string.IsNullOrEmpty(normalized))
+                {
+                    targets.Add(normalized);
+                }
+            }
+
+            foreach (Finding f in report.Findings)
+            {
+                AddOuter(f.Target);
+                AddOuter(f.ContentPath);
+                AddOuter(f.RelatedFilePath);
+            }
+
+            if (report.Containers is { } containers)
+            {
+                foreach (ContainerScanNode node in containers.Nodes)
+                {
+                    AddOuter(node.OriginalTarget);
+                }
+            }
+
+            return targets;
+        }
+
+        private bool ShouldRegisterAsCustomUserRoot(
+            string normalized,
+            string? userProfile,
+            string? localAppData,
+            string? appData,
+            string? programData)
+        {
+            if (string.IsNullOrEmpty(normalized) ||
+                !Path.IsPathFullyQualified(normalized) ||
+                normalized.StartsWith(@"\\", StringComparison.Ordinal) ||
+                IsDriveRootOnly(normalized) ||
+                WindowsUsersPathRegex().IsMatch(normalized) ||
+                IsUnderSystemOrSteamPath(normalized))
+            {
+                return false;
+            }
+
+            if ((!string.IsNullOrEmpty(userProfile) && IsPathWithin(normalized, userProfile)) ||
+                (!string.IsNullOrEmpty(localAppData) && IsPathWithin(normalized, localAppData)) ||
+                (!string.IsNullOrEmpty(appData) && IsPathWithin(normalized, appData)) ||
+                (!string.IsNullOrEmpty(programData) && IsPathWithin(normalized, programData)))
+            {
+                return false;
+            }
+
+            return !_pathPrefixRules.Any(r =>
+                string.Equals(r.Prefix, normalized, StringComparison.OrdinalIgnoreCase) ||
+                IsPathWithin(normalized, r.Prefix));
+        }
+
+        private bool IsUnderSystemOrSteamPath(string normalizedPath)
+        {
+            if (_mappedSteamRoots.Any(r => IsPathWithin(normalizedPath, r)))
+            {
+                return true;
+            }
+
+            string[] parts = normalizedPath.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            return parts.Any(p =>
+                p.Equals("Windows", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("Program Files", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("Program Files (x86)", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("ProgramData", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("AppData", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("$Recycle.Bin", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("System Volume Information", StringComparison.OrdinalIgnoreCase) ||
+                p.Equals("steamapps", StringComparison.OrdinalIgnoreCase));
+        }
+
+        private string AnonymizeNonAsciiDirectorySegments(
+            string sanitizedOuter,
+            bool hasFileLeaf,
+            out bool hadNonAsciiDirectory)
+        {
+            hadNonAsciiDirectory = false;
+            if (string.IsNullOrEmpty(sanitizedOuter))
+            {
+                return sanitizedOuter;
+            }
+
+            bool uncPrefix = sanitizedOuter.StartsWith(@"\\", StringComparison.Ordinal);
+            bool trailingSlash = sanitizedOuter.EndsWith('\\');
+            string[] segments = sanitizedOuter.Split('\\', StringSplitOptions.RemoveEmptyEntries);
+            if (segments.Length == 0)
+            {
+                return sanitizedOuter;
+            }
+
+            int lastDirIndex = hasFileLeaf ? segments.Length - 2 : segments.Length - 1;
+            if (lastDirIndex < 0)
+            {
+                return sanitizedOuter;
+            }
+
+            bool changed = false;
+            StringBuilder keyBuilder = new();
+            for (int i = 0; i <= lastDirIndex; i++)
+            {
+                string segment = segments[i];
+                if (keyBuilder.Length > 0)
+                {
+                    keyBuilder.Append('\\');
+                }
+                keyBuilder.Append(segment);
+
+                if ((!uncPrefix && i == 0 && IsDriveRootOnly(segment)) ||
+                    (segment.StartsWith('%') && segment.EndsWith('%')) ||
+                    segment.StartsWith("[USER_DIR_#", StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                if (segment.Any(ch => ch > 0x7F))
+                {
+                    string dirKey = NormalizePathLookupKey(keyBuilder.ToString());
+                    if (!_personalDirAliases.TryGetValue(dirKey, out string? alias))
+                    {
+                        alias = $"[USER_DIR_#{_personalDirAliases.Count + 1}]";
+                        _personalDirAliases[dirKey] = alias;
+                    }
+
+                    segments[i] = alias;
+                    hadNonAsciiDirectory = true;
+                    changed = true;
+                }
+            }
+
+            if (!changed)
+            {
+                return sanitizedOuter;
+            }
+
+            string rebuilt = (uncPrefix ? @"\\" : string.Empty) + string.Join('\\', segments);
+            return trailingSlash ? rebuilt + "\\" : rebuilt;
         }
 
         private void AddPrefixRule(string path, string placeholder)

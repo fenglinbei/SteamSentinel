@@ -767,6 +767,29 @@ internal static partial class Program
 
             Check("V050 MainWindow L2 匿名雷达门控严格且静默发送无路径故障与公开工坊脉冲",
                 optOutZeroRequests && optInPulsesValid);
+
+            // 4. MainWindow.ReadRecentErrorLogs 仅纳入最近 30 天内且与当前主次版本一致的日志（不被旧版日志占满名额）
+            string filterLogsDir = Path.Combine(workDir, "FilterLogs");
+            Directory.CreateDirectory(filterLogsDir);
+            DateTimeOffset fixedNow = new(2026, 12, 17, 6, 0, 0, TimeSpan.Zero);
+            string staleV050Path = Path.Combine(filterLogsDir, "error-20261001-010000-1.log");
+            string legacyV0119Path = Path.Combine(filterLogsDir, "error-20261216-010000-2.log");
+            string recentV050Path = Path.Combine(filterLogsDir, "error-20261216-100000-3.log");
+            string recentV051Path = Path.Combine(filterLogsDir, "error-20261217-050000-4.log");
+            await File.WriteAllTextAsync(staleV050Path, "SteamSentinel local error report / 1\nUTC: 2026-10-01T00:00:00Z\nVersion: 0.5.0\nstale", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(legacyV0119Path, "SteamSentinel 0.1.19\nUTC: 2026-09-06T07:16:47Z\nlegacy", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(recentV050Path, "SteamSentinel local error report / 1\nUTC: 2026-12-16T10:00:00Z\nVersion: 0.5.0\nmatch-050", new UTF8Encoding(false));
+            await File.WriteAllTextAsync(recentV051Path, "SteamSentinel local error report / 1\nUTC: 2026-12-17T05:00:00Z\nVersion: 0.5.1\nmatch-051", new UTF8Encoding(false));
+            File.SetLastWriteTimeUtc(staleV050Path, fixedNow.AddDays(-45).UtcDateTime);
+            File.SetLastWriteTimeUtc(legacyV0119Path, fixedNow.AddHours(-1).UtcDateTime);
+            File.SetLastWriteTimeUtc(recentV050Path, fixedNow.AddHours(-2).UtcDateTime);
+            File.SetLastWriteTimeUtc(recentV051Path, fixedNow.AddMinutes(-30).UtcDateTime);
+
+            IReadOnlyList<string> filteredLogs = MainWindow.ReadRecentErrorLogs(filterLogsDir, fixedNow, "0.5.0");
+            Check("V050 MainWindow.ReadRecentErrorLogs 自动剔除超期与跨主次版本旧日志并按最新保留 2 份",
+                filteredLogs.Count == 2 &&
+                filteredLogs[0].Contains("match-051", StringComparison.Ordinal) &&
+                filteredLogs[1].Contains("match-050", StringComparison.Ordinal));
         }
         finally
         {

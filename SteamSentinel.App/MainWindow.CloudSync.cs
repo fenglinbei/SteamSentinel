@@ -744,9 +744,20 @@ public partial class MainWindow
         };
     }
 
-    private IReadOnlyList<string> ReadRecentErrorLogsForDiagnostic()
+    private IReadOnlyList<string> ReadRecentErrorLogsForDiagnostic() =>
+        ReadRecentErrorLogs(
+            _errorLogsDirectoryOverride ?? Path.Combine(AppPaths.UserStateRoot, "Logs"),
+            DateTimeOffset.UtcNow,
+            ProductInfo.Version,
+            TelemetrySanitizer.DefaultRecentErrorLogMaxAge);
+
+    /// <summary>从本机状态日志目录安全读取近期且与当前大版本一致的错误日志原文。</summary>
+    internal static IReadOnlyList<string> ReadRecentErrorLogs(
+        string directory,
+        DateTimeOffset nowUtc,
+        string currentVersion,
+        TimeSpan? maxAge = null)
     {
-        string directory = _errorLogsDirectoryOverride ?? Path.Combine(AppPaths.UserStateRoot, "Logs");
         try
         {
             if (!ContentDiscovery.IsLocalSafePath(directory) ||
@@ -755,6 +766,11 @@ public partial class MainWindow
             {
                 return [];
             }
+
+            TimeSpan effectiveMaxAge = maxAge.HasValue && maxAge.Value > TimeSpan.Zero
+                ? maxAge.Value
+                : TelemetrySanitizer.DefaultRecentErrorLogMaxAge;
+            DateTime cutoffUtc = (nowUtc - effectiveMaxAge).UtcDateTime;
 
             List<(DateTime ModifiedUtc, string Path)> files = [];
             foreach (string path in Directory.EnumerateFiles(directory, "error-*.log", SearchOption.TopDirectoryOnly))
@@ -766,7 +782,7 @@ public partial class MainWindow
                         continue;
                     }
                     FileInfo info = new(path);
-                    if (info.Length is <= 0 or > AppErrorLog.MaximumReportBytes)
+                    if (info.Length is <= 0 or > AppErrorLog.MaximumReportBytes || info.LastWriteTimeUtc < cutoffUtc)
                     {
                         continue;
                     }
@@ -779,7 +795,7 @@ public partial class MainWindow
             }
 
             List<string> logs = [];
-            foreach ((_, string path) in files.OrderByDescending(item => item.ModifiedUtc).Take(3))
+            foreach ((_, string path) in files.OrderByDescending(item => item.ModifiedUtc).Take(16))
             {
                 try
                 {
@@ -788,7 +804,17 @@ public partial class MainWindow
                     {
                         text = text[..16_384];
                     }
+
+                    if (!TelemetrySanitizer.IsErrorLogRelevantForDiagnostic(text, currentVersion, nowUtc, effectiveMaxAge))
+                    {
+                        continue;
+                    }
+
                     logs.Add(text);
+                    if (logs.Count >= TelemetrySanitizer.MaximumRecentErrorLogs)
+                    {
+                        break;
+                    }
                 }
                 catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
                 {

@@ -706,6 +706,10 @@ try {
         (Get-FileHash -LiteralPath (Join-Path $packageDir 'SHA256SUMS.txt') -Algorithm SHA256).Hash -ne $startupManifestHash) {
         throw 'Unified startup tests failed, skipped an acceptance check, or changed the signed payload manifest.'
     }
+    Get-ChildItem -LiteralPath $stageRoot -Directory -Filter 'startup-fixtures-*' -ErrorAction SilentlyContinue | ForEach-Object {
+        Assert-ChildPath $_.FullName $stageRoot
+        Remove-Item -LiteralPath $_.FullName -Recurse -Force
+    }
     $verifiedHashLines = Get-ChildItem -LiteralPath $packageDir -Recurse -File |
         Where-Object Name -ne 'SHA256SUMS.txt' |
         Sort-Object FullName |

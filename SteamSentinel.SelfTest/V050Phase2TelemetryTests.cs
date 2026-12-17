@@ -24,6 +24,7 @@ internal static partial class Program
         Directory.CreateDirectory(workDir);
 
         TelemetrySanitizeResult sanitized = TestV050TelemetrySanitization(workDir);
+        TestV050CustomRootNonAsciiAndLogFiltering();
         TestV050TelemetrySlimming();
         TestV050DiagnosticEnvelopeCrypto();
         TestV050LocalReceiverCertificateStoreRoundtrip(sanitized);
@@ -420,6 +421,160 @@ internal static partial class Program
         return result;
 
         static string PrivateSafe(string v) => v;
+    }
+
+    private static void TestV050CustomRootNonAsciiAndLogFiltering()
+    {
+        const string customRoot = @"I:\资料\假红信\测试";
+        const string benignCustomFile = $@"{customRoot}\私密目录\普通文件.exe";
+        const string malwareCustomFile = $@"{customRoot}\私密目录\Evil.exe";
+        const string unregisteredChineseFile = @"E:\私人照片\报表.pdf";
+        const string systemFile = @"C:\Windows\System32\kernel32.dll";
+        const string steamGameFile = @"D:\Games\SteamLibrary\steamapps\common\Game\a.dll";
+        const string embeddedProbeText = $@"此字节范围尚未由所支持的容器结构建立归属；不是恶意性判断。：{customRoot}\私密目录\probe.exe!/@unknown-7168-8";
+
+        ScanReport report = new()
+        {
+            ProductVersion = "0.5.0",
+            RuleSetVersion = "2026.12.13.1",
+            Mode = ScanMode.Custom,
+            Coverage = ScanCoverage.Partial,
+            StatusSchemaVersion = ScanExecution.SchemaVersion,
+            ExecutionState = ScanExecutionState.Completed,
+            CompletedAtUtc = new DateTimeOffset(2026, 12, 17, 6, 0, 0, TimeSpan.Zero),
+            ContentScanSettings = new()
+            {
+                Mode = ScanMode.Custom,
+                IncludeSystem = false,
+                IncludeSteam = false,
+                IncludeWorkshop = false,
+                CustomRoots = [customRoot]
+            },
+            Roots = [customRoot],
+            Findings =
+            [
+                new Finding
+                {
+                    RuleId = "HEUR-CUSTOM-BENIGN",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Medium,
+                    Score = 45,
+                    Target = benignCustomFile,
+                    IsKnownMalware = false
+                },
+                new Finding
+                {
+                    RuleId = "KNOWN-CUSTOM-MALWARE",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Critical,
+                    Score = 100,
+                    Target = malwareCustomFile,
+                    Sha256 = new string('c', 64),
+                    IsKnownMalware = true,
+                    CanRemediate = true
+                },
+                new Finding
+                {
+                    RuleId = "HEUR-UNREG-CHINESE",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Medium,
+                    Score = 45,
+                    Target = unregisteredChineseFile,
+                    IsKnownMalware = false
+                },
+                new Finding
+                {
+                    RuleId = "HEUR-SYSTEM-FILE",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Medium,
+                    Score = 40,
+                    Target = systemFile,
+                    IsKnownMalware = false
+                },
+                new Finding
+                {
+                    RuleId = "HEUR-STEAMAPPS-FILE",
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Medium,
+                    Score = 40,
+                    Target = steamGameFile,
+                    IsKnownMalware = false
+                },
+                new Finding
+                {
+                    RuleId = "CONTAINER-UNKNOWN-RANGE",
+                    ReasonCode = ReasonCodes.UnknownContainerRange,
+                    Category = FindingCategory.Coverage,
+                    Severity = FindingSeverity.Information,
+                    Target = $@"{customRoot}\私密目录\probe.exe",
+                    Description = embeddedProbeText
+                }
+            ]
+        };
+
+        List<string> logs =
+        [
+            "SteamSentinel 0.1.19\nUTC: 2026-09-06T07:16:47Z\nlegacy old crash",
+            "SteamSentinel local error report / 1\nUTC: 2026-12-16T01:00:00Z\nVersion: 0.4.2\nprev minor log",
+            "SteamSentinel local error report / 1\nUTC: 2026-10-01T00:00:00Z\nVersion: 0.5.0\nstale v050 log",
+            "SteamSentinel local error report / 1\nUTC: 2026-12-16T10:00:00Z\nVersion: 0.5.0\nrecent v050 log",
+            "SteamSentinel local error report / 1\nUTC: 2026-12-17T05:00:00Z\nVersion: 0.5.1\nrecent v051 log"
+        ];
+
+        TelemetrySanitizeResult result = TelemetrySanitizer.Sanitize(report, recentErrorLogs: logs);
+        string json = result.Json;
+
+        bool customNoLeak =
+            !json.Contains("资料", StringComparison.Ordinal) &&
+            !json.Contains("假红信", StringComparison.Ordinal) &&
+            !json.Contains("测试", StringComparison.Ordinal) &&
+            !json.Contains("私密目录", StringComparison.Ordinal) &&
+            !json.Contains("普通文件", StringComparison.Ordinal) &&
+            !json.Contains("私人照片", StringComparison.Ordinal) &&
+            !json.Contains("报表", StringComparison.Ordinal) &&
+            !json.Contains("probe.exe", StringComparison.OrdinalIgnoreCase);
+
+        string? benignTarget = result.Package.Scan.Findings.FirstOrDefault(f => f.RuleId == "HEUR-CUSTOM-BENIGN")?.Target;
+        string? malwareTarget = result.Package.Scan.Findings.FirstOrDefault(f => f.RuleId == "KNOWN-CUSTOM-MALWARE")?.Target;
+        string? unregTarget = result.Package.Scan.Findings.FirstOrDefault(f => f.RuleId == "HEUR-UNREG-CHINESE")?.Target;
+        string? sysTarget = result.Package.Scan.Findings.FirstOrDefault(f => f.RuleId == "HEUR-SYSTEM-FILE")?.Target;
+        string? steamTarget = result.Package.Scan.Findings.FirstOrDefault(f => f.RuleId == "HEUR-STEAMAPPS-FILE")?.Target;
+
+        bool pathCategorizationOk =
+            customNoLeak &&
+            benignTarget is not null &&
+            benignTarget.StartsWith(@"%USERROOT_1%\[USER_DIR_#1]\[USER_FILE_#", StringComparison.Ordinal) &&
+            benignTarget.EndsWith(".exe", StringComparison.Ordinal) &&
+            malwareTarget == @"%USERROOT_1%\[USER_DIR_#1]\Evil.exe" &&
+            unregTarget is not null &&
+            unregTarget.StartsWith(@"E:\[USER_DIR_#", StringComparison.Ordinal) &&
+            unregTarget.Contains("[USER_FILE_#", StringComparison.Ordinal) &&
+            unregTarget.EndsWith(".pdf", StringComparison.Ordinal) &&
+            sysTarget == systemFile &&
+            steamTarget == steamGameFile;
+
+        Check("V050 TelemetrySanitizer 非系统自定义根及中文目录匿名化并保留恶意文件名与系统/Steam路径", pathCategorizationOk);
+
+        TelemetryCoverageGroup? unknownGroup = result.Package.Scan.CoverageSummary.Groups
+            .FirstOrDefault(g => g.RuleId == "CONTAINER-UNKNOWN-RANGE");
+        bool coverageTextOk =
+            unknownGroup is not null &&
+            unknownGroup.ReasonCode == ReasonCodes.UnknownContainerRange &&
+            unknownGroup.SampleDetails.Count == 1 &&
+            unknownGroup.SampleDetails[0].Contains("!/@unknown-7168-8", StringComparison.Ordinal) &&
+            unknownGroup.SampleDetails[0].Contains(@"[USER_FILE_#", StringComparison.Ordinal);
+
+        Check("V050 TelemetrySanitizer 覆盖说明嵌入路径与 !/@unknown 偏移同步脱敏且保留原因码", coverageTextOk);
+
+        bool logFilteringOk =
+            result.Package.RecentErrorLogs.Count == 2 &&
+            result.Package.RecentErrorLogs[0].Contains("recent v051 log", StringComparison.Ordinal) &&
+            result.Package.RecentErrorLogs[1].Contains("recent v050 log", StringComparison.Ordinal) &&
+            !json.Contains("legacy old crash", StringComparison.Ordinal) &&
+            !json.Contains("prev minor log", StringComparison.Ordinal) &&
+            !json.Contains("stale v050 log", StringComparison.Ordinal);
+
+        Check("V050 TelemetrySanitizer 仅保留近期且与当前主次版本一致的错误日志", logFilteringOk);
     }
 
     private static void TestV050TelemetrySlimming()
