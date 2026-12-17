@@ -25,7 +25,7 @@ public sealed class ScanCoordinator
         CancellationToken cancellationToken = default) => Task.Run(() =>
     {
         ScanReport report = new() { Mode = ScanMode.Custom, RuleSetVersion = _rules.Version, StatusSchemaVersion = ScanExecution.SchemaVersion, ExecutionState = ScanExecutionState.Running };
-        new TrustProxyDiagnosticScanner().Collect(report, progress, cancellationToken);
+        new TrustProxyDiagnosticScanner().Collect(report, progress, cancellationToken, rules: _rules);
         report.CompletedAtUtc = DateTimeOffset.UtcNow;
         ScanExecution.Set(report, cancellationToken.IsCancellationRequested ? ScanExecutionState.Cancelled : ScanExecutionState.Completed,
             cancellationToken.IsCancellationRequested ? ReasonCodes.UserCancelled : null);

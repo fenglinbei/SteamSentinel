@@ -123,6 +123,7 @@ public sealed partial class SteamSecurityScanner
             RelatedArtifactReader.ValidatePath(input.SafeFileHandle, Path.GetFullPath(path));
             string hash = SteamConfigurationRepair.Hash(bytes);
             report.Metrics.BytesHashed += bytes.Length;
+            bool cfgPresentOnly = kind == SteamConfigurationRepair.Cfg && !paired && !repairable;
             report.Findings.Add(new()
             {
                 RuleId = shortcutReview ? SteamConfigurationRepair.ShortcutReviewRule : kind == SteamConfigurationRepair.Cfg ? paired ? "STEAM-CFG-UPDATE-SUPPRESSION-PAIR" : repairable ? "STEAM-CFG-CONTROL-SETTING" : "STEAM-CFG-PRESENT"
@@ -142,11 +143,41 @@ public sealed partial class SteamSecurityScanner
                 ConfigurationKind = kind,
                 IsKnownMalware = false,
                 CanRemediate = repairable,
-                SuggestedActions = repairable ? [SuggestedActionKind.RepairSteamConfiguration] : [SuggestedActionKind.ReviewOnly]
+                SuggestedActions = repairable ? [SuggestedActionKind.RepairSteamConfiguration] : [SuggestedActionKind.ReviewOnly],
+                // 仅导出安全键名用于排障，绝不携带任何配置值
+                ConfigKeyNames = cfgPresentOnly ? ExtractSafeConfigKeyNames(bytes) : null
             });
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.ComponentModel.Win32Exception or System.Security.SecurityException)
         { ConfigurationScanIncomplete(report, path); }
+    }
+
+    private static readonly System.Text.RegularExpressions.Regex SafeConfigKeyNameRegex = new(
+        "^[A-Za-z0-9_.-]{1,64}$",
+        System.Text.RegularExpressions.RegexOptions.CultureInvariant,
+        TimeSpan.FromMilliseconds(100));
+
+    private const int MaximumConfigKeyNames = 64;
+
+    /// <summary>从 steam.cfg 中提取去重后的安全键名（最多 64 个），只取 key 不取 value；无可用键名时返回 null。</summary>
+    internal static List<string>? ExtractSafeConfigKeyNames(byte[] bytes)
+    {
+        if (bytes is null || bytes.Length == 0) return null;
+        string text = new System.Text.UTF8Encoding(false, false).GetString(bytes);
+        if (text.Length > 0 && text[0] == '\uFEFF') text = text[1..];
+        List<string> keys = [];
+        HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+        foreach (string key in ParseConfig(text).Keys)
+        {
+            bool safe;
+            try { safe = SafeConfigKeyNameRegex.IsMatch(key); }
+            catch (System.Text.RegularExpressions.RegexMatchTimeoutException) { safe = false; }
+            if (!safe || !seen.Add(key)) continue;
+            keys.Add(key);
+            if (keys.Count >= MaximumConfigKeyNames) break;
+        }
+
+        return keys.Count == 0 ? null : keys;
     }
 
     private static async Task ScanSteamLaunchConfigurationAsync(SteamLayout layout, ScanReport report, CancellationToken token)

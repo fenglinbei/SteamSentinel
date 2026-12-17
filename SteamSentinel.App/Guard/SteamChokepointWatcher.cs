@@ -630,9 +630,11 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
             (sha256, uint crc32) = await ComputeSha256AndCrc32Async(stream, cancellationToken).ConfigureAwait(false);
             knownRule = FindMalwareRule(sha256);
 
+            // 规则包核验白名单（路径 + SHA-256，未撤回）与主/副 .installed 清单均可放行非恶意文件；steam.exe 始终走签名核验
             if (knownRule is null &&
                 !isRootSteamExe &&
-                IsOfficialInstalledMatch(catalog, normalizedRel, length, crc32))
+                (SteamSecurityScanner.IsVerifiedSteamBinaryHash(_rules, fullSteamRoot, fullPath, sha256) ||
+                 IsOfficialInstalledMatch(catalog, normalizedRel, length, crc32, includeSecondary: true)))
             {
                 return;
             }
@@ -710,6 +712,13 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
 
             sha256 = await Hashing.Sha256StreamAsync(stream, cancellationToken, maximumBytes: 256L * 1024 * 1024).ConfigureAwait(false);
             knownRule = FindMalwareRule(sha256);
+            if (knownRule is null &&
+                !isRootSteamExe &&
+                SteamSecurityScanner.IsVerifiedSteamBinaryHash(_rules, fullSteamRoot, fullPath, sha256))
+            {
+                return;
+            }
+
             if (isRootSteamExe &&
                 knownRule is null &&
                 signature.Status == SignatureStatus.Valid &&
@@ -720,6 +729,19 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
         }
 
         bool confirmedMalware = knownRule is not null || embeddedProof is not null;
+
+        // 未确诊恶意且签名未损坏时，经官方 .crypt/.md5 伴随背书的根目录旧组件或旧版 CEF 目录遗留文件静默跳过，
+        // 避免弹出红色高危侧载告警（完整扫描仍会以 Medium 列出供用户手动处理）；确诊恶意始终立即告警。
+        if (!confirmedMalware &&
+            !isRootSteamExe &&
+            catalog is not null &&
+            signature.Status is not (SignatureStatus.HashMismatch or SignatureStatus.Untrusted or SignatureStatus.Invalid) &&
+            (SteamPackageCatalog.IsVerifiedCryptCompanionBinary(fullSteamRoot, fullPath, catalog) ||
+             SteamPackageCatalog.IsLegacyCefUnlistedBinary(fullSteamRoot, fullPath, catalog)))
+        {
+            return;
+        }
+
         FindingSeverity severity = confirmedMalware ? FindingSeverity.Critical : FindingSeverity.High;
         MessageText title = confirmedMalware
             ? MessageText.Create("V050.Guard.Alert.UnlistedBinaryMalwareTitle")
@@ -1482,13 +1504,22 @@ internal sealed partial class SteamChokepointWatcher : IDisposable, IAsyncDispos
         SteamPackageCatalog? catalog,
         string normalizedRel,
         long fileLength,
-        uint crc32) =>
-        catalog is { HasVerifiedInstalledIndex: true } &&
-        catalog.TryGetInstalledEntry(normalizedRel, out SteamInstalledFileEntry? entry) &&
-        !entry.IsDirectory &&
-        entry.Size == fileLength &&
-        entry.Size <= SteamPackageArchive.MaximumExtractedFileBytes &&
-        crc32 == entry.Crc32;
+        uint crc32,
+        bool includeSecondary = false)
+    {
+        if (catalog is not { HasVerifiedInstalledIndex: true }) return false;
+        // PE 卡口允许副 .installed（历史/跨架构，已通过 SHA-1 自校验）兜底放行；UI 脚本仍只认主索引
+        SteamInstalledFileEntry? entry;
+        bool found = includeSecondary
+            ? catalog.TryGetAnyInstalledEntry(normalizedRel, out entry, out _)
+            : catalog.TryGetInstalledEntry(normalizedRel, out entry);
+        return found &&
+               entry is not null &&
+               !entry.IsDirectory &&
+               entry.Size == fileLength &&
+               entry.Size <= SteamPackageArchive.MaximumExtractedFileBytes &&
+               crc32 == entry.Crc32;
+    }
 
     private HashRule? FindMalwareRule(string sha256) =>
         _malwareHashRules.TryGetValue(sha256, out HashRule? rule) ? rule : null;

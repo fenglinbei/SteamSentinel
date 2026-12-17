@@ -67,7 +67,7 @@ public sealed partial class SystemScanner
         ScanServiceRegistry(report);
 
         progress?.Report(new ScanProgress(MessageText.Create("Backend.Core.SystemScanner.ScanAsync.10"), MessageText.Create("Backend.Core.SystemScanner.ScanAsync.11"), 3, 4, MessageText.Create("Backend.Core.SystemScanner.ScanAsync.12")));
-        new TrustProxyDiagnosticScanner().Collect(report, progress, cancellationToken);
+        new TrustProxyDiagnosticScanner().Collect(report, progress, cancellationToken, rules: _rules);
         ScanHosts(report);
         await ScanSecurityControlsAsync(report, cancellationToken);
     }
