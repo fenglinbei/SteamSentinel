@@ -182,6 +182,38 @@ public sealed class TelemetryFinding
     public RelatedEvidenceTier? AssociationEvidenceTier { get; init; }
     public IReadOnlyList<SuggestedActionKind> SuggestedActions { get; init; } = [];
     public DateTimeOffset DetectedAtUtc { get; init; }
+
+    /// <summary>目标文件字节大小（零隐私排障元数据，仅非负值保留）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public long? FileSize { get; init; }
+
+    /// <summary>目标文件最近写入时间（UTC）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public DateTimeOffset? FileLastWriteTimeUtc { get; init; }
+
+    /// <summary>经控制字符剥离、路径/身份擦除与长度裁剪后的 PE 文件版本号。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeFileVersion { get; init; }
+
+    /// <summary>经控制字符剥离、路径/身份擦除与长度裁剪后的 PE 产品名称。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeProductName { get; init; }
+
+    /// <summary>经控制字符剥离、路径/身份擦除与长度裁剪后的 PE 公司名称。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? PeCompanyName { get; init; }
+
+    /// <summary>经严格校验的数字签名状态枚举名（仅限 1..32 位 ASCII 字母）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? SignatureStatusName { get; init; }
+
+    /// <summary>经严格校验的 WinTrust 十六进制错误码（0x + 8 位十六进制）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? WinTrustErrorHex { get; init; }
+
+    /// <summary>经白名单字符集校验与去重截断后的 steam.cfg 键名列表（最多 64 个，绝不含值）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public List<string>? ConfigKeyNames { get; init; }
 }
 
 /// <summary>折叠后的良性目录覆盖与纯信息条目聚合统计。</summary>
@@ -284,6 +316,14 @@ public sealed class TelemetryCertificateObservation
     public DiagnosticReadStatus ChainStatus { get; init; }
     public List<string> ChainFlags { get; init; } = [];
     public string ChainDetail { get; init; } = string.Empty;
+
+    /// <summary>关联证书存储区位置枚举令牌（例如 LocalMachine、CurrentUser）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StoreLocation { get; init; }
+
+    /// <summary>关联证书存储区名称枚举令牌（例如 Root、CA、AuthRoot、My）。</summary>
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? StoreName { get; init; }
 }
 
 /// <summary>脱敏后的关联组件扫描摘要。</summary>
@@ -1027,6 +1067,18 @@ public static partial class TelemetrySanitizer
         [GeneratedRegex(@"(?i)%(?:USERPROFILE|USERROOT_\d+)%[\\/][^\r\n%<>""'|?*;`；，。！？（）【】]+?\.[A-Za-z0-9]{1,12}(?=$|[\s""'<>|;；，。！？\)）\]】!])", RegexOptions.CultureInvariant)]
         private static partial Regex EmbeddedPlaceholderFilePathRegex();
 
+        [GeneratedRegex(@"^[A-Za-z]{1,32}\z", RegexOptions.CultureInvariant)]
+        private static partial Regex SafeSignatureStatusNameRegex();
+
+        [GeneratedRegex(@"^0x[0-9A-Fa-f]{8}\z", RegexOptions.CultureInvariant)]
+        private static partial Regex SafeWinTrustErrorHexRegex();
+
+        [GeneratedRegex(@"^[A-Za-z0-9_.-]{1,64}\z", RegexOptions.CultureInvariant)]
+        private static partial Regex SafeConfigKeyNameRegex();
+
+        [GeneratedRegex(@"^[A-Za-z][A-Za-z0-9_]{0,31}\z", RegexOptions.CultureInvariant)]
+        private static partial Regex SafeStoreTokenRegex();
+
         private readonly TelemetrySanitizationInput _input;
         private readonly byte[] _ephemeralSalt;
         private readonly List<(string Prefix, string Placeholder)> _pathPrefixRules = [];
@@ -1456,6 +1508,8 @@ public static partial class TelemetrySanitizer
                 foreach (CertificateStoreObservation s in tp.CertificateStores)
                 {
                     RegisterExplicitSid(s.UserSid);
+                    ExtractUsernameFromPath(s.Scope);
+                    ExtractUsernameFromPath(s.StoreName);
                 }
             }
 
@@ -1464,6 +1518,9 @@ public static partial class TelemetrySanitizer
                 PreInspectPath(f.Target, f.IsKnownMalware, treatLeafAsFile: true);
                 PreInspectPath(f.ContentPath, f.IsKnownMalware, treatLeafAsFile: true);
                 PreInspectPath(f.RelatedFilePath, f.IsKnownMalware, treatLeafAsFile: true);
+                ExtractUsernameFromPath(f.PeFileVersion);
+                ExtractUsernameFromPath(f.PeProductName);
+                ExtractUsernameFromPath(f.PeCompanyName);
             }
 
             foreach (CoverageNotice notice in _input.ScanReport.CoverageNotices)
@@ -1555,7 +1612,15 @@ public static partial class TelemetrySanitizer
                     AssociationObservationIds = finding.AssociationObservationIds.Select(s => SanitizeText(s)).ToList(),
                     AssociationEvidenceTier = finding.AssociationEvidenceTier,
                     SuggestedActions = finding.SuggestedActions.ToArray(),
-                    DetectedAtUtc = finding.DetectedAtUtc
+                    DetectedAtUtc = finding.DetectedAtUtc,
+                    FileSize = finding.FileSize is >= 0 ? finding.FileSize : null,
+                    FileLastWriteTimeUtc = finding.FileLastWriteTimeUtc?.ToUniversalTime(),
+                    PeFileVersion = SanitizePeMetadataText(finding.PeFileVersion),
+                    PeProductName = SanitizePeMetadataText(finding.PeProductName),
+                    PeCompanyName = SanitizePeMetadataText(finding.PeCompanyName),
+                    SignatureStatusName = SanitizeSignatureStatusName(finding.SignatureStatusName),
+                    WinTrustErrorHex = SanitizeWinTrustErrorHex(finding.WinTrustErrorHex),
+                    ConfigKeyNames = SanitizeConfigKeyNames(finding.ConfigKeyNames)
                 });
             }
 
@@ -1781,6 +1846,15 @@ public static partial class TelemetrySanitizer
                 });
             }
 
+            Dictionary<string, CertificateStoreObservation> storesById = new(StringComparer.Ordinal);
+            foreach (CertificateStoreObservation store in report.CertificateStores)
+            {
+                if (!string.IsNullOrWhiteSpace(store.Id))
+                {
+                    storesById.TryAdd(store.Id, store);
+                }
+            }
+
             List<TelemetryCertStoreObservation> abnormalStores = [];
             foreach (CertificateStoreObservation store in report.CertificateStores)
             {
@@ -1843,6 +1917,10 @@ public static partial class TelemetrySanitizer
                 }
 
                 retainedIds.Add(cert.Id);
+                CertificateStoreObservation? matchedStore = !string.IsNullOrWhiteSpace(cert.StoreObservationId) &&
+                    storesById.TryGetValue(cert.StoreObservationId, out CertificateStoreObservation? foundStore)
+                    ? foundStore
+                    : null;
                 abnormalCertificates.Add(new TelemetryCertificateObservation
                 {
                     Id = SanitizeText(cert.Id),
@@ -1861,7 +1939,9 @@ public static partial class TelemetrySanitizer
                     EnhancedKeyUsages = cert.EnhancedKeyUsages.Select(s => SanitizeText(s)).ToList(),
                     ChainStatus = cert.ChainStatus,
                     ChainFlags = cert.ChainFlags.Select(s => SanitizeText(s)).ToList(),
-                    ChainDetail = SanitizeText(cert.ChainDetail)
+                    ChainDetail = SanitizeText(cert.ChainDetail),
+                    StoreLocation = SanitizeSafeStoreToken(matchedStore?.Scope),
+                    StoreName = SanitizeSafeStoreToken(matchedStore?.StoreName)
                 });
             }
 
@@ -2474,6 +2554,122 @@ public static partial class TelemetrySanitizer
 
         private string? SanitizeNullableText(string? value, bool isKnownMalwareContext = false) =>
             value is null ? null : SanitizeText(value, isKnownMalwareContext);
+
+        /// <summary>
+        /// 清洗 PE 版本/产品/公司文本：剥离控制字符与换行、执行用户名/计算机名与本地路径脱敏，并裁剪至最多 128 字符。
+        /// </summary>
+        private string? SanitizePeMetadataText(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value))
+            {
+                return null;
+            }
+
+            // 先剥离控制字符，并将换行/制表符折算为单个空格以避免字段粘连。
+            StringBuilder cleanedBuilder = new(Math.Min(value.Length, 4096));
+            bool previousWasSpace = false;
+            foreach (char ch in value)
+            {
+                if (ch is '\r' or '\n' or '\t' or '\u2028' or '\u2029')
+                {
+                    if (cleanedBuilder.Length > 0 && !previousWasSpace)
+                    {
+                        cleanedBuilder.Append(' ');
+                        previousWasSpace = true;
+                    }
+
+                    continue;
+                }
+
+                if (char.IsControl(ch))
+                {
+                    continue;
+                }
+
+                previousWasSpace = ch == ' ';
+                cleanedBuilder.Append(ch);
+
+                // 防止超长畸形 PE 字符串触发过高正则开销（最终输出严格裁剪至 128 字符）。
+                if (cleanedBuilder.Length >= 4096)
+                {
+                    if (char.IsHighSurrogate(cleanedBuilder[^1]))
+                    {
+                        cleanedBuilder.Length--;
+                    }
+
+                    break;
+                }
+            }
+
+            string cleaned = cleanedBuilder.ToString().Trim();
+            if (cleaned.Length == 0)
+            {
+                return null;
+            }
+
+            string sanitized = SanitizeText(cleaned, isKnownMalwareContext: false).Trim();
+            if (sanitized.Length == 0)
+            {
+                return null;
+            }
+
+            string truncated = TruncateText(sanitized, 128).Trim();
+            return truncated.Length == 0 ? null : truncated;
+        }
+
+        /// <summary>严格校验签名状态枚举名（仅允许 1..32 位 ASCII 字母，否则置空）。</summary>
+        private static string? SanitizeSignatureStatusName(string? value) =>
+            !string.IsNullOrEmpty(value) && SafeSignatureStatusNameRegex().IsMatch(value)
+                ? value
+                : null;
+
+        /// <summary>严格校验 WinTrust 十六进制错误码（仅允许 0x + 8 位十六进制，否则置空）。</summary>
+        private static string? SanitizeWinTrustErrorHex(string? value) =>
+            !string.IsNullOrEmpty(value) && SafeWinTrustErrorHexRegex().IsMatch(value)
+                ? value
+                : null;
+
+        /// <summary>过滤并去重 steam.cfg 配置键名（最多 64 个，绝不透传配置值；为空时返回 null）。</summary>
+        private static List<string>? SanitizeConfigKeyNames(IReadOnlyList<string>? keyNames)
+        {
+            if (keyNames is null || keyNames.Count == 0)
+            {
+                return null;
+            }
+
+            List<string> sanitized = [];
+            HashSet<string> seen = new(StringComparer.OrdinalIgnoreCase);
+            foreach (string? rawKey in keyNames)
+            {
+                if (string.IsNullOrEmpty(rawKey) || !SafeConfigKeyNameRegex().IsMatch(rawKey))
+                {
+                    continue;
+                }
+
+                if (seen.Add(rawKey))
+                {
+                    sanitized.Add(rawKey);
+                    if (sanitized.Count >= 64)
+                    {
+                        break;
+                    }
+                }
+            }
+
+            return sanitized.Count == 0 ? null : sanitized;
+        }
+
+        /// <summary>仅保留安全的证书存储区枚举令牌（禁止路径分隔符、SID 与控制字符）。</summary>
+        private static string? SanitizeSafeStoreToken(string? value)
+        {
+            if (string.IsNullOrWhiteSpace(value) || value.Any(char.IsControl))
+            {
+                return null;
+            }
+
+            string trimmed = value.Trim();
+            return SafeStoreTokenRegex().IsMatch(trimmed) ? trimmed : null;
+        }
 
         private string SanitizeText(string? value, bool isKnownMalwareContext = false)
         {
