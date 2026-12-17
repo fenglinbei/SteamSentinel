@@ -1,6 +1,6 @@
 # Changelog
 
-## [0.5.0] - 2026-12-13
+## [0.5.0] - 2026-12-16
 
 - **中央版本升级至 `0.5.0` 与 Schema v2 规则引擎（`RuleModels` / `RuleLoader` / `RulePackageManager` / `BrokerEngine`）**：
   - `Directory.Build.props`、4 个清单文件与 `installer/SteamSentinel.iss` 统一升级至 `0.5.0`，`scripts/build-release.ps1` `Assert-PreviewSourcePathAllowed` 白名单放行 `.xaml`、`.cer` 与 `cloud/SteamSentinel.CloudHub/`；
@@ -18,7 +18,17 @@
 - **客户端联网服务、透明引导 UI 与四步保库存止损向导（`NetworkSettingsStore` / `OnlineUpdateService` / `CloudTelemetryClient` / `MainWindow` / `LanguageSettingsView`）**：
   - 新增 `NetworkSettingsStore`（默认推荐 `AutoRulesAndNotifyApp`，`OptInAnonymousPulse` 严格默认 `false`）、`OnlineUpdateService`（离线零请求、RSA-PSS 清单与 `.srules` SHA-256 校验热更新、`DownloadVerifiedInstallerAsync` 强制 SHA-256 与离线 Authenticode 双校验）及 `CloudTelemetryClient`（脱敏明文预览、加密工单上传并本地归档至 `SentTickets\<Code>.json`、静默 Opt-in 脉冲）；
   - 新增首次启动透明联网引导弹窗 `NetworkOnboardingDialog`（自动化与测试构造下严格静默隔离）、`LanguageSettingsView` 扩展「规则库与联网隐私设置」卡片（规则版本/来源/降级警告、检查更新与导入 `.srules`）、主窗口 `AppUpdateBanner` 升级提示条与 `DiagnosticTicketDialog` 一键诊断短码弹窗，以及 `BatchResultsTab` 中紧凑可折叠的 `AccountStopLossCard` Steam 账号四步止损向导（在 `784x460` 100%/150%/200% DPI 中英双语下零裁切、零遮挡）；
-  - 全量自检门禁基线更新至 **4241** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~3 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
+- **免打开发布页自签名证书钉扎直下与静默覆盖启动（`AuthenticodeVerifier` / `OnlineUpdateService` / `MainWindow.CloudSync` / `CloudHub` Nginx / `publish-rules.ps1` / `Test-Local.ps1`）**：
+  - `AuthenticodeVerifier.VerifyOffline` 在 `WTD_STATEACTION_CLOSE` 前直接经 `WTHelperProvDataFromStateData -> WTHelperGetProvSignerFromChain -> WTHelperGetProvCertFromChain` 从绑定 `StateData` 提取叶证书 `SignerSubject` 与 `SignerThumbprint`（零路径重开 TOCTOU），仅 `0x800B0109`（`CERT_E_UNTRUSTEDROOT`）保持 `Untrusted` 并置 `IsUntrustedRootOnly = true`；
+  - `OnlineUpdateService.DownloadVerifiedInstallerAsync` 在 `manifest.sjson` RSA-PSS 验签与全文件 `SHA-256` 精确匹配后，按内置 `RulePackageManager.SigningKeyId`（`pinnedInstallerThumbprint`）钉扎放行仅缺本地信任根的自签官方安装包（单镜像 0 字节/截断自动清理并回退后续镜像），严拒 `0x800B0111`、`0x80096010`、指纹不符与无签名文件并物理删除临时文件；
+  - 主窗口确认升级后使用 `/SP- /SILENT /CLOSEAPPLICATIONS /NORESTART`（`UseShellExecute = true`）拉起已验签安装包并调用 `RequestExplicitExit()` + `Shutdown()` 优雅退场；新增阿里云 Nginx `/v1/updates/installers/` 限速直链模板（`nginx-steamsentinel-rate-limit.conf` 与 `nginx-sentinel.yoxu.me.conf`）、`publish-rules.ps1 -UploadInstaller` 与 `Test-Local.ps1 -Tier L2` 管理员权限预检（含 `-AllowNonElevated` 显式开关）。
+- **Phase 4 纯 Win32 托盘轻量主动哨兵、单实例 IPC 与右键沙箱预检（`TraySentinelHost` / `GuardAlertWindow` / `SteamChokepointWatcher` / `WorkshopIncrementalWatcher` / `SingleInstanceIpc` / `ShellIntegrationService` / `SteamSentinel.iss`）**：
+  - 严格零驱动、零游戏注入、零打开游戏/`steam.exe` 进程内存、零后台自动删文件/隔离：`GuardSettingsStore` 全部主动开关默认关闭，支持在 `LanguageSettingsView`「主动守护与右键预检」卡片随语言实时热切换并持久化；
+  - 新增纯 Win32 `Shell_NotifyIconW` 托盘宿主 `TraySentinelHost`（严禁 `UseWindowsForms`，支持 `TaskbarCreated` 重注册、嵌入图标 `DestroyIcon` 配对释放及双击唤起/托盘菜单）与右下角无抢焦点（`ShowActivated = false`）红色反诈预警卡 `GuardAlertWindow`，点击「立即查看并处置」后定位并置顶相关风险项引导人工核对确认；
+  - `SteamChokepointWatcher` 监控 `steam.cfg`、`.cef-enable-remote-debugging`、Steam 敏感目录顶层 PE、`steamui`/`clientui` 脚本与只读 `Run`/`IFEO` 注册表基线（对合法 `HKCU\...\Run\SteamSentinelTray` 强制核验发布者指纹、绑定句柄的 `ProductName` 与恶意哈希复核；在 `millennium` 存在时先执行 `SteamAlertEmbeddedEvidence.Inspect` 并拒绝重解析点豁免），自动静默放行官方 `.installed` 清单与可信签名组件；
+  - `WorkshopIncrementalWatcher` 异步采样工坊/Mod 新下载落盘（忽略 `.tmp`/`.part`/`downloading` 与重解析点，支持 `watcher.Error` 指数退避重建与 64 项去重队列），通过 `BelowNormal` 受限 `ArchiveWorkerClient` 串行微扫并向主窗口 `_busy` 自动让行（`ShouldYield`）；
+  - 新增 `--tray` 与 `--inspect "<path>"` CLI 路由及当前登录用户 SID 独占 `NamedPipeServerStream` 单实例 `SingleInstanceIpc` 转发、`ShellIntegrationService`（`HKCU` 开机自启与资源管理器右键「用 SteamSentinel 沙箱预检」）及 Inno Setup 可选任务与 `CurUninstallStepChanged` 无条件卸载清理；
+  - 全量自检门禁基线更新至 **4334** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~4 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
 
 ## [0.4.7] - 2026-12-13
 
