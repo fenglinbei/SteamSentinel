@@ -28,7 +28,7 @@
   - `SteamChokepointWatcher` 监控 `steam.cfg`、`.cef-enable-remote-debugging`、Steam 敏感目录顶层 PE、`steamui`/`clientui` 脚本与只读 `Run`/`IFEO` 注册表基线（对合法 `HKCU\...\Run\SteamSentinelTray` 强制核验发布者指纹、绑定句柄的 `ProductName` 与恶意哈希复核；在 `millennium` 存在时先执行 `SteamAlertEmbeddedEvidence.Inspect` 并拒绝重解析点豁免），自动静默放行官方 `.installed` 清单与可信签名组件；
   - `WorkshopIncrementalWatcher` 异步采样工坊/Mod 新下载落盘（忽略 `.tmp`/`.part`/`downloading` 与重解析点，支持 `watcher.Error` 指数退避重建与 64 项去重队列），通过 `BelowNormal` 受限 `ArchiveWorkerClient` 串行微扫并向主窗口 `_busy` 自动让行（`ShouldYield`）；
   - 新增 `--tray` 与 `--inspect "<path>"` CLI 路由及当前登录用户 SID 独占 `NamedPipeServerStream` 单实例 `SingleInstanceIpc` 转发、`ShellIntegrationService`（`HKCU` 开机自启与资源管理器右键「用 SteamSentinel 沙箱预检」）及 Inno Setup 可选任务与 `CurUninstallStepChanged` 无条件卸载清理；
-  - 全量自检门禁基线更新至 **4334** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~4 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
+  - 全量自检门禁基线更新至 **4337** 项（注：遵循项目方式 B 门禁边界，非提权 Medium-IL 终端下 `SteamFullRecoveryBroker`、`P2BSteamRecovery` 与 `BrokerScopeDiagnostics` 3 个依赖 `SeSecurityPrivilege`/管理员权限的既有套件呈固定 `5 fail / 1 skip`，其余全量套件与 Phase 1~4 新增测试全部 0 失败通过，完整提权 L2/L3 门禁由管理员权限或 CI Runner 执行）。
 
 ## [0.4.7] - 2026-12-13
 
