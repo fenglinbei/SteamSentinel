@@ -131,10 +131,17 @@ public static class FindingHandlingPresentation
             !string.IsNullOrWhiteSpace(finding.TargetSha256);
         if (RemediationEvidencePolicy.CanRemediate(finding) && boundContainer)
         {
-            string reasonKey = finding.SuggestedActions.Contains(SuggestedActionKind.RepairSteamConfiguration) &&
-                               finding.ConfigurationKind == SteamConfigurationRepair.PackageRestore
-                ? "FindingHandling.SteamPackageRestore.Reason"
-                : "FindingHandling.Get.02";
+            string reasonKey = finding.SuggestedActions.Contains(SuggestedActionKind.RepairSteamConfiguration)
+                ? finding.ConfigurationKind switch
+                {
+                    SteamConfigurationRepair.PackageRestore => "FindingHandling.SteamPackageRestore.Reason",
+                    SteamConfigurationRepair.CryptCompanionBinary => "V051.Handling.CryptCompanion.Reason",
+                    SteamConfigurationRepair.LegacyCefBinary => "V051.Handling.LegacyCef.Reason",
+                    _ => "FindingHandling.Get.02"
+                }
+                : finding.RuleId == "SECURITY-CONTROLS-DISABLED" && finding.Severity == FindingSeverity.Medium
+                    ? "V051.Handling.FirewallOnly.Reason"
+                    : "FindingHandling.Get.02";
             return new(FindingDisposition.Actionable, DisplayText.Get("FindingHandling.Get.01"), DisplayText.Get(reasonKey), DisplayText.Get("FindingHandling.Get.03"), true);
         }
         if (RemediationEvidencePolicy.CanRemediate(finding) && !boundContainer)
@@ -149,7 +156,8 @@ public static class FindingHandlingPresentation
             finding.Severity < FindingSeverity.Medium && finding.ReasonCode is null && !finding.IsKnownMalware;
         bool informationalObservation = !diagnostic && !finding.IsKnownMalware &&
             finding.HandlingReason == FindingHandlingReason.None &&
-            finding.Severity == FindingSeverity.Information;
+            finding.Severity == FindingSeverity.Information &&
+            finding.RuleId != "CERTIFICATE-UNKNOWN-ROOT-CA";
         if (benignInstaller || informationalObservation)
         {
             string infoReasonKey = finding.RuleId == "CONTENT-SUSPICIOUS-STRINGS"
@@ -158,9 +166,10 @@ public static class FindingHandlingPresentation
             return new(FindingDisposition.Informational, DisplayText.Get("FindingHandling.Get.18"), DisplayText.Get(infoReasonKey), DisplayText.Get("FindingHandling.Get.20"), false);
         }
         if (finding.HandlingReason == FindingHandlingReason.InsufficientEvidence || diagnostic || finding.IsKnownMalware ||
+            finding.RuleId == "CERTIFICATE-UNKNOWN-ROOT-CA" ||
             finding.Category != FindingCategory.Coverage && (finding.Severity >= FindingSeverity.Medium || finding.SuggestedActions.Contains(SuggestedActionKind.ReviewOnly)))
         {
-            if (diagnostic)
+            if (diagnostic && finding.RuleId != "CERTIFICATE-UNKNOWN-ROOT-CA")
                 return new(FindingDisposition.NeedsReview, DisplayText.Get("FindingHandling.Get.13"),
                     Reason("FindingHandling.Get.14", finding.HandlingDetailsText.Display), DisplayText.Get("FindingHandling.Get.16"), false);
             return BuildNonDiagnosticReviewHandling(finding);
@@ -192,7 +201,19 @@ public static class FindingHandlingPresentation
         }
 
         string reasonKey;
-        if (finding.RuleId == "CONTENT-SUSPICIOUS-STRINGS")
+        if (finding.RuleId == "STEAM-UNLISTED-UNSIGNED-BINARY" && !finding.IsKnownMalware)
+        {
+            bool unavailable = string.Equals(finding.SignatureStatusName, "Unavailable", StringComparison.OrdinalIgnoreCase) ||
+                               string.Equals(finding.SignatureStatusName, "Error", StringComparison.OrdinalIgnoreCase);
+            reasonKey = unavailable
+                ? "V051.Handling.UnlistedBinary.UnavailableReason"
+                : "V051.Handling.UnlistedBinary.Reason";
+        }
+        else if (finding.RuleId == "SECURITY-CONTROLS-DISABLED" && finding.Severity == FindingSeverity.Medium)
+            reasonKey = "V051.Handling.FirewallOnly.Reason";
+        else if (finding.RuleId == "CERTIFICATE-UNKNOWN-ROOT-CA")
+            reasonKey = "V051.Handling.UnknownRootCa.Reason";
+        else if (finding.RuleId == "CONTENT-SUSPICIOUS-STRINGS")
             reasonKey = "FindingHandling.SuspiciousStrings.Reason";
         else if (finding.RuleId == "STRUCT-RANDOM-PYTHON-STEALER")
             reasonKey = "FindingHandling.DirectoryStructure.Reason";

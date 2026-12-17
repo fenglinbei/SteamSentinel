@@ -729,8 +729,7 @@ public partial class MainWindow : Window
         string scanName = report.Mode == ScanMode.Quick ? DisplayText.Get("Ui.xaml.UpdateSummary.21") : DisplayText.Get("Ui.xaml.UpdateSummary.22");
         ProgressStageText.Text = report.Coverage == ScanCoverage.Skipped ? DisplayText.Get("Ui.xaml.UpdateSummary.23") :
             scanName + (report.Coverage == ScanCoverage.Complete ? DisplayText.Get("Ui.xaml.UpdateSummary.24") : DisplayText.Get("Ui.xaml.UpdateSummary.25"));
-        ProgressItemText.Text = report.Coverage == ScanCoverage.Complete
-            ? string.Empty : DisplayText.Get("FindingPriority.Incomplete");
+        ProgressItemText.Text = FormatProgressItemText(report);
         ScanProgressBar.Value = 100;
         FooterText.Text = DisplayText.Format("Ui.xaml.UpdateSummary.28", (report.Metrics.FilesVisited), (report.Metrics.WorkshopItemsVisited), (report.Metrics.ArchiveEntriesVisited), (ReportExporter.CoverageLabel(report.Coverage)));
         UpdateScanVerdictBanner(report, confirmed, suspicious, explicitContentUnchecked, handling, referenceIds);
@@ -774,13 +773,30 @@ public partial class MainWindow : Window
         }
         else if (suspicious || handling.AttentionCount > 0)
         {
-            // 已折叠进「信息与参考」的项不再计入主表待确认数量，避免纯参考态或混合态误报冗余计数。
+            // 已折叠进「信息与参考」的项不再计入主表待确认数量，并按主表待确认来源细分横幅文案。
+            Finding[] activeReviewFindings = ReferenceEquals(report, _findingHandlingReport)
+                ? PriorityFindings
+                    .Where(item => item.Finding.Severity >= FindingSeverity.Medium ||
+                        item.Handling.Disposition is FindingDisposition.NeedsReview or FindingDisposition.Unsupported or FindingDisposition.Blocked)
+                    .Select(item => item.Finding)
+                    .ToArray()
+                : report.Findings
+                    .Where(f => f.Category != FindingCategory.Coverage && !referenceIds.Contains(f.Id) &&
+                        (f.Severity >= FindingSeverity.Medium ||
+                         FindingHandlingPresentation.Get(f, _coordinator.Rules, _findingScopeLayout, CurrentRemediationMode).Disposition
+                             is FindingDisposition.NeedsReview or FindingDisposition.Unsupported or FindingDisposition.Blocked))
+                    .ToArray();
             int count = Math.Max(handling.AttentionCount, report.Findings.Count(f =>
                 f.Category != FindingCategory.Coverage && !referenceIds.Contains(f.Id) && f.Severity >= FindingSeverity.Medium));
+            string reviewKey = activeReviewFindings.Length > 0 && activeReviewFindings.All(IsProxyCertificateOrSteamConfigFinding)
+                ? "Ui.P2C.Verdict.Review"
+                : activeReviewFindings.Any(f => string.Equals(f.RuleId, "STEAM-UNLISTED-UNSIGNED-BINARY", StringComparison.Ordinal))
+                    ? "V051.Verdict.ReviewSteamFiles"
+                    : "V051.Verdict.ReviewMixed";
             ScanVerdictBanner.Background = VerdictReviewBackground;
             ScanVerdictBanner.BorderBrush = VerdictReviewBorder;
             ScanVerdictText.Foreground = VerdictReviewForeground;
-            ScanVerdictText.Text = DisplayText.Format("Ui.P2C.Verdict.Review", count);
+            ScanVerdictText.Text = DisplayText.Format(reviewKey, count);
         }
         else if (showIncompleteDiagnosticButton)
         {
@@ -803,6 +819,30 @@ public partial class MainWindow : Window
         }
         UpdateCompactHeader();
     }
+
+    /// <summary>判断待确认项是否属于代理、证书或 Steam 启动/配置类线索，避免非代理类待确认项误套代理提示。</summary>
+    private static bool IsProxyCertificateOrSteamConfigFinding(Finding finding) =>
+        finding.Category is FindingCategory.Network or FindingCategory.Certificate ||
+        (!string.IsNullOrEmpty(finding.RuleId) &&
+         (finding.RuleId.StartsWith("STEAM-CFG-", StringComparison.Ordinal) ||
+          string.Equals(finding.RuleId, "STEAM-DEBUG-MARKER", StringComparison.Ordinal) ||
+          (finding.RuleId.StartsWith("STEAM-", StringComparison.Ordinal) &&
+           finding.RuleId.EndsWith("-DEBUG-ARGUMENT", StringComparison.Ordinal))));
+
+    /// <summary>检测报告是否存在计划任务目录受限的系统覆盖缺口。</summary>
+    private static bool HasAdminTasksPartialGap(ScanReport report) =>
+        report.Findings.Any(finding =>
+            string.Equals(finding.RuleId, "SYSTEM-SCAN-PARTIAL", StringComparison.Ordinal) &&
+            !string.IsNullOrEmpty(finding.Target) &&
+            finding.Target.Contains(@"System32\Tasks", StringComparison.OrdinalIgnoreCase));
+
+    /// <summary>生成结果摘要区的次级进度提示；普通权限且计划任务受限时提醒切换管理员窗口重扫。</summary>
+    private string FormatProgressItemText(ScanReport report) =>
+        !_elevationContext.IsElevated && HasAdminTasksPartialGap(report)
+            ? DisplayText.Get("V051.Coverage.AdminTasksHint")
+            : report.Coverage == ScanCoverage.Complete
+                ? string.Empty
+                : DisplayText.Get("FindingPriority.Incomplete");
 
     private void FindingsGrid_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
@@ -1278,6 +1318,8 @@ public partial class MainWindow : Window
         ElevateButton.Content = _elevationContext.IsElevated ? DisplayText.Get("Ui.xaml.ApplyInstallationSecurityStatus.08") : DisplayText.Get("Ui.xaml.ApplyInstallationSecurityStatus.09");
         ElevateButton.ToolTip = DisplayText.Get("Ui.xaml.ApplyInstallationSecurityStatus.10");
         RefreshInstallationButton.ToolTip = DisplayText.Get("Ui.xaml.ApplyInstallationSecurityStatus.11");
+        if (ProgressItemText is not null && _lastReport is not null && !_busy && HasAdminTasksPartialGap(_lastReport))
+            ProgressItemText.Text = FormatProgressItemText(_lastReport);
         SetBusy(_busy);
     }
 

@@ -153,6 +153,8 @@ internal sealed class BrokerConfirmationWindow : Form
                     SteamConfigurationRepair.Marker => "SteamConfig.MarkerDescription",
                     SteamConfigurationRepair.UiFile => "SteamConfig.UiFileDescription",
                     SteamConfigurationRepair.PackageRestore => "SteamConfig.PackageRestoreDescription",
+                    SteamConfigurationRepair.CryptCompanionBinary => "V051.SteamConfig.CryptCompanionPreviewAction",
+                    SteamConfigurationRepair.LegacyCefBinary => "V051.SteamConfig.LegacyCefPreviewAction",
                     SteamConfigurationRepair.Ifeo => "SteamConfig.IfeoDescription",
                     SteamConfigurationRepair.Run or SteamConfigurationRepair.Shortcut => "SteamConfig.ArgumentsDescription",
                     _ => "SteamConfig.InvalidTarget"

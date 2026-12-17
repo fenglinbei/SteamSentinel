@@ -45,6 +45,7 @@ public static class FindingPriorityPresentation
         }
 
         bool hasNetworkOrCertificateAlert = HasNetworkOrCertificateAlert(report);
+        bool hasAnyProxyFinding = HasAnyProxyFinding(report);
         bool[] candidates = new bool[report.Findings.Count];
         HashSet<string> blocked = new(StringComparer.OrdinalIgnoreCase);
         HashSet<string> blockedRawTargets = new(StringComparer.OrdinalIgnoreCase);
@@ -54,7 +55,7 @@ public static class FindingPriorityPresentation
         {
             Finding finding = report.Findings[i];
             candidates[i] = !string.IsNullOrWhiteSpace(finding.Id) && idCounts[finding.Id] == 1 &&
-                (IsPlainMismatch(finding, formats) || IsExtendedReference(finding, report, hasNetworkOrCertificateAlert));
+                (IsPlainMismatch(finding, formats) || IsExtendedReference(finding, report, hasNetworkOrCertificateAlert, hasAnyProxyFinding));
             if (!candidates[i])
             {
                 if (finding.Category == FindingCategory.Coverage)
@@ -110,7 +111,10 @@ public static class FindingPriorityPresentation
             finding.Category is FindingCategory.Network or FindingCategory.Certificate &&
             (finding.IsKnownMalware || finding.CanRemediate || finding.Severity >= FindingSeverity.High));
 
-    private static bool IsExtendedReference(Finding finding, ScanReport report, bool hasNetworkOrCertificateAlert)
+    private static bool HasAnyProxyFinding(ScanReport report) =>
+        report.Findings.Any(finding => finding.RuleId == "NETWORK-PROXY-PRESENT");
+
+    private static bool IsExtendedReference(Finding finding, ScanReport report, bool hasNetworkOrCertificateAlert, bool hasAnyProxyFinding)
     {
         if (finding.Category == FindingCategory.Coverage ||
             finding.IsKnownMalware || finding.CanRemediate || finding.UserSelectedRisk ||
@@ -128,6 +132,12 @@ public static class FindingPriorityPresentation
                 finding.Severity < FindingSeverity.Medium && finding.ReasonCode is null,
             "CONTENT-SUSPICIOUS-STRINGS" =>
                 finding.Severity == FindingSeverity.Information,
+            "CONTENT-EXTENSION-MISMATCH" =>
+                finding.Severity < FindingSeverity.Medium && HasValidDescriptionMessage(finding),
+            "CERTIFICATE-UNKNOWN-ROOT-CA" =>
+                finding.Severity == FindingSeverity.Information &&
+                !hasNetworkOrCertificateAlert &&
+                !hasAnyProxyFinding,
             "NETWORK-PROXY-PRESENT" =>
                 finding.Severity == FindingSeverity.Information &&
                 !hasNetworkOrCertificateAlert &&
@@ -135,6 +145,13 @@ public static class FindingPriorityPresentation
                 !HasLinkedPacObservation(finding, report),
             _ => false
         };
+    }
+
+    private static bool HasValidDescriptionMessage(Finding finding)
+    {
+        if (finding.DescriptionMessage is not { } description) return true;
+        try { description.Validate(); return true; }
+        catch (InvalidDataException) { return false; }
     }
 
     private static bool HasLinkedPacObservation(Finding finding, ScanReport report)
