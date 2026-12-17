@@ -26,7 +26,7 @@
       that an arbitrary working tree came from a particular commit.
     -->
     <VersionPrefix>0.5.0</VersionPrefix>
-    <SteamSentinelMinimumSelfTests>4294</SteamSentinelMinimumSelfTests>
+    <SteamSentinelMinimumSelfTests>4329</SteamSentinelMinimumSelfTests>
     <Version>$(VersionPrefix)</Version>
     <AssemblyVersion>$(VersionPrefix).0</AssemblyVersion>
     <FileVersion>$(VersionPrefix).0</FileVersion>
