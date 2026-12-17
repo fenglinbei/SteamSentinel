@@ -92,11 +92,12 @@ internal sealed class OnlineUpdateService : IDisposable
     private readonly Func<string, SafeFileHandle?, SignatureResult> _installerSignatureVerifier;
     private readonly string? _currentAppVersionOverride;
     private readonly string? _tempDirectoryOverride;
+    private readonly string _pinnedInstallerThumbprint;
     private Uri? _lastServiceBaseUri;
     private bool _lastServiceAllowLoopbackHttp;
     private bool _disposed;
 
-    /// <summary>构造在线更新服务（支持注入测试消息处理器、隔离规则目录、水位线与测试签名公钥）。</summary>
+    /// <summary>构造在线更新服务（支持注入测试消息处理器、隔离规则目录、水位线、测试签名公钥与固定安装器证书指纹）。</summary>
     internal OnlineUpdateService(
         HttpMessageHandler? httpMessageHandler = null,
         string? rulesDirectory = null,
@@ -106,7 +107,8 @@ internal sealed class OnlineUpdateService : IDisposable
         Func<string, SafeFileHandle?, SignatureResult>? installerSignatureVerifier = null,
         string? currentAppVersionOverride = null,
         string? machineRulesDirectory = null,
-        string? tempDirectoryOverride = null)
+        string? tempDirectoryOverride = null,
+        string? pinnedInstallerThumbprint = null)
     {
         if (httpMessageHandler is null)
         {
@@ -134,6 +136,9 @@ internal sealed class OnlineUpdateService : IDisposable
         _installerSignatureVerifier = installerSignatureVerifier ?? ((path, handle) => AuthenticodeVerifier.VerifyOffline(path, handle));
         _currentAppVersionOverride = currentAppVersionOverride;
         _tempDirectoryOverride = tempDirectoryOverride;
+        _pinnedInstallerThumbprint = string.IsNullOrWhiteSpace(pinnedInstallerThumbprint)
+            ? RulePackageManager.SigningKeyId
+            : pinnedInstallerThumbprint.Trim();
     }
 
     /// <summary>按当前联网设置检查更新（离线模式下将直接返回跳过状态，不发起任何网络请求）。</summary>
@@ -371,7 +376,7 @@ internal sealed class OnlineUpdateService : IDisposable
 
                 verifyStream.Position = 0;
                 signatureResult = effectiveVerifier(tempFilePath, verifyStream.SafeFileHandle);
-                if (signatureResult.Status != SignatureStatus.Valid)
+                if (!IsTrustedInstallerSignature(signatureResult))
                 {
                     throw new SecurityException(
                         DisplayText.Format("V050.Update.InstallerSignatureInvalid", signatureResult.Status));
@@ -783,6 +788,23 @@ internal sealed class OnlineUpdateService : IDisposable
         }
 
         return $"SteamSentinel-Setup-{sanitized}.exe";
+    }
+
+    private bool IsTrustedInstallerSignature(SignatureResult signatureResult)
+    {
+        if (signatureResult.Status == SignatureStatus.Valid)
+        {
+            return true;
+        }
+
+        // 在全文件 SHA-256 与签名清单匹配的前提下，仅放行“仅因本地未安装根证书(0x800B0109)”且叶证书指纹精确匹配内置发布者指纹的安装包。
+        return signatureResult.Status == SignatureStatus.Untrusted &&
+               signatureResult.IsUntrustedRootOnly &&
+               !string.IsNullOrWhiteSpace(signatureResult.SignerThumbprint) &&
+               string.Equals(
+                   signatureResult.SignerThumbprint.Trim(),
+                   _pinnedInstallerThumbprint,
+                   StringComparison.OrdinalIgnoreCase);
     }
 
     private static void TryDeleteFile(string path)

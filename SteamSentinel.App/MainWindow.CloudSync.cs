@@ -40,6 +40,8 @@ public partial class MainWindow
     private static readonly Brush StopLossNoneBorder = FreezeBrush(0xA7, 0xF3, 0xD0);
     private static readonly Brush StopLossNoneForeground = FreezeBrush(0x06, 0x5F, 0x46);
 
+    internal const string SilentInstallerArguments = "/SP- /SILENT /CLOSEAPPLICATIONS /NORESTART";
+
     private string _networkSettingsPath = NetworkSettingsStore.DefaultPath;
     private OnlineUpdateService? _onlineUpdateService;
     private CloudTelemetryClient? _cloudTelemetryClient;
@@ -50,6 +52,8 @@ public partial class MainWindow
     private string _updatesDirectory = Path.Combine(AppPaths.UserStateRoot, "Updates");
     private Uri _releasePageUri = new("https://github.com/fenglinbei/SteamSentinel/releases");
     private Action<Uri>? _openExternalUrl;
+    private Func<ProcessStartInfo, bool>? _startInstallerProcessOverride;
+    private Action? _onInstallerLaunchedShutdownOverride;
     private CancellationTokenSource? _startupCloudCts;
     private Func<ActiveRuleSnapshot> _loadActiveRules = () => RulePackageManager.LoadActive();
     private ActiveRuleSnapshot? _activeRulesSnapshot;
@@ -109,7 +113,9 @@ public partial class MainWindow
         string? errorLogsDirectory = null,
         string? updatesDirectory = null,
         Action<Uri>? openExternalUrl = null,
-        bool suppressInteractiveCloudStartup = true)
+        bool suppressInteractiveCloudStartup = true,
+        Func<ProcessStartInfo, bool>? startInstallerProcess = null,
+        Action? onInstallerLaunchedShutdown = null)
     {
         if (!string.IsNullOrWhiteSpace(networkSettingsPath))
         {
@@ -157,6 +163,15 @@ public partial class MainWindow
         }
 
         _suppressInteractiveCloudStartup = suppressInteractiveCloudStartup;
+        if (startInstallerProcess is not null)
+        {
+            _startInstallerProcessOverride = startInstallerProcess;
+        }
+
+        if (onInstallerLaunchedShutdown is not null)
+        {
+            _onInstallerLaunchedShutdownOverride = onInstallerLaunchedShutdown;
+        }
 
         LanguageSettingsTabView?.ConfigureNetworkAndRuleServices(
             networkSettingsPath: _networkSettingsPath,
@@ -467,13 +482,34 @@ public partial class MainWindow
     private async void DownloadVerifiedUpdate_Click(object sender, RoutedEventArgs e) =>
         await DownloadAndLaunchVerifiedUpdateAsync();
 
+    /// <summary>构造已验签安装包的静默升级启动参数（Inno Setup 无打扰替换并在安装完成后自动收口）。</summary>
+    internal static ProcessStartInfo BuildInstallerLaunchStartInfo(string installerFilePath) =>
+        new(installerFilePath)
+        {
+            Arguments = SilentInstallerArguments,
+            UseShellExecute = true
+        };
+
+    private static bool StartDefaultInstallerProcess(ProcessStartInfo startInfo)
+    {
+        using Process? process = Process.Start(startInfo);
+        return true;
+    }
+
+    private static void DefaultShutdownAfterInstallerLaunch()
+    {
+        Application.Current?.Shutdown();
+    }
+
     /// <summary>下载远程更新安装器并强制完成 SHA-256 与离线 Authenticode 校验；校验失败时弹窗警示并保持零残留。</summary>
     internal async Task<VerifiedInstallerDownload?> DownloadAndLaunchVerifiedUpdateAsync(
         string? destinationDirectory = null,
         Func<VerifiedInstallerDownload, bool>? confirmLaunchInstaller = null,
         Action<VerifiedInstallerDownload>? launchInstaller = null,
         Action<string, string, MessageBoxImage>? notifyDialog = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<ProcessStartInfo, bool>? startInstallerProcess = null,
+        Action? onInstallerLaunchedShutdown = null)
     {
         Dispatcher.VerifyAccess();
         if (_downloadingAppUpdate)
@@ -555,7 +591,21 @@ public partial class MainWindow
                 }
                 else
                 {
-                    Process.Start(new ProcessStartInfo(downloaded.FilePath) { UseShellExecute = true });
+                    ProcessStartInfo startInfo = BuildInstallerLaunchStartInfo(downloaded.FilePath);
+                    Func<ProcessStartInfo, bool> starter =
+                        startInstallerProcess ??
+                        _startInstallerProcessOverride ??
+                        StartDefaultInstallerProcess;
+
+                    if (starter(startInfo))
+                    {
+                        // 成功拉起安装器后主动优雅退场，确保 Inno Setup 无需弹出占用等待或重启提示。
+                        Action shutdown =
+                            onInstallerLaunchedShutdown ??
+                            _onInstallerLaunchedShutdownOverride ??
+                            DefaultShutdownAfterInstallerLaunch;
+                        shutdown();
+                    }
                 }
             }
 

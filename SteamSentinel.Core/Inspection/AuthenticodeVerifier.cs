@@ -26,8 +26,14 @@ public sealed record SignatureResult(SignatureStatus Status, string Detail)
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public string? SignerSubject { get; init; }
 
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public string? SignerThumbprint { get; init; }
+
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
     public bool IsValveSigner { get; init; }
+
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool IsUntrustedRootOnly { get; init; }
 
     [System.Text.Json.Serialization.JsonIgnore]
     public SteamSentinel.Core.Reporting.MessageText DetailText
@@ -87,11 +93,18 @@ public static class AuthenticodeVerifier
             verificationRequested = true;
             int result = WinVerifyTrust(new IntPtr(-1), GenericVerifyV2, ref data);
             SignatureResult interpreted = InterpretOfflineResult(result);
-            if (interpreted.Status != SignatureStatus.Valid) return interpreted;
-            string? subject = TryGetSignerSubject(filePath);
+            if (interpreted.Status != SignatureStatus.Valid &&
+                result != unchecked((int)0x800B0109))
+            {
+                return interpreted;
+            }
+
+            // 在 WTD_STATEACTION_CLOSE 释放状态句柄前直接从绑定的 StateData 提取签名叶证书，杜绝路径重开引起的 TOCTOU。
+            (string? subject, string? thumbprint) = TryGetSignerInfoFromStateData(data.StateData);
             return interpreted with
             {
                 SignerSubject = subject,
+                SignerThumbprint = thumbprint,
                 IsValveSigner = IsTrustedValveSigner(interpreted.Status, subject)
             };
         }
@@ -123,7 +136,12 @@ public static class AuthenticodeVerifier
         0 => new(SignatureStatus.Valid, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.01")),
         unchecked((int)0x800B0100) => new(SignatureStatus.Unsigned, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.02")),
         unchecked((int)0x80096010) => new(SignatureStatus.HashMismatch, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.03")),
-        unchecked((int)0x800B0109) or unchecked((int)0x800B0111) or unchecked((int)0x800B0004) =>
+        unchecked((int)0x800B0109) =>
+            new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04"))
+            {
+                IsUntrustedRootOnly = true
+            },
+        unchecked((int)0x800B0111) or unchecked((int)0x800B0004) =>
             new(SignatureStatus.Untrusted, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.04")),
         unchecked((int)0x800B010A) or unchecked((int)0x80092013) or unchecked((int)0x800B010E) =>
             new(SignatureStatus.Unavailable, MessageText.Create("Backend.Core.AuthenticodeVerifier.InterpretOfflineResult.05")),
@@ -215,11 +233,122 @@ public static class AuthenticodeVerifier
         }
     }
 
+    /// <summary>直接从 WinVerifyTrust 返回的状态数据提取主签名者叶证书主题与 SHA-1 指纹。</summary>
+    private static (string? Subject, string? Thumbprint) TryGetSignerInfoFromStateData(IntPtr stateData)
+    {
+        if (stateData == IntPtr.Zero) return (null, null);
+        try
+        {
+            IntPtr provData = WTHelperProvDataFromStateData(stateData);
+            if (provData == IntPtr.Zero) return (null, null);
+
+            IntPtr signerPtr = WTHelperGetProvSignerFromChain(provData, 0, false, 0);
+            if (signerPtr == IntPtr.Zero) return (null, null);
+
+            CryptProviderSgnr signer = Marshal.PtrToStructure<CryptProviderSgnr>(signerPtr);
+            if (signer.CsCertChain == 0) return (null, null);
+
+            IntPtr certPtr = WTHelperGetProvCertFromChain(signerPtr, 0);
+            if (certPtr == IntPtr.Zero) return (null, null);
+
+            CryptProviderCert provCert = Marshal.PtrToStructure<CryptProviderCert>(certPtr);
+            if (provCert.PCert == IntPtr.Zero) return (null, null);
+
+            NativeCertContext context = Marshal.PtrToStructure<NativeCertContext>(provCert.PCert);
+            if (context.PbCertEncoded == IntPtr.Zero ||
+                context.CbCertEncoded == 0 ||
+                context.CbCertEncoded > 1024 * 1024)
+            {
+                return (null, null);
+            }
+
+            byte[] encoded = new byte[context.CbCertEncoded];
+            Marshal.Copy(context.PbCertEncoded, encoded, 0, encoded.Length);
+            using X509Certificate2 certificate = X509CertificateLoader.LoadCertificate(encoded);
+            return (certificate.Subject, certificate.Thumbprint);
+        }
+        catch (Exception ex) when (ex is CryptographicException or ArgumentException or InvalidOperationException)
+        {
+            return (null, null);
+        }
+    }
+
     [DllImport("wintrust.dll", ExactSpelling = true, SetLastError = true)]
     private static extern int WinVerifyTrust(IntPtr hwnd, [MarshalAs(UnmanagedType.LPStruct)] Guid actionId, ref WinTrustData data);
 
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperProvDataFromStateData(IntPtr stateData);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperGetProvSignerFromChain(
+        IntPtr provData,
+        uint idxSigner,
+        [MarshalAs(UnmanagedType.Bool)] bool fCounterSigner,
+        uint idxCounterSigner);
+
+    [DllImport("wintrust.dll", ExactSpelling = true)]
+    private static extern IntPtr WTHelperGetProvCertFromChain(IntPtr sgnr, uint idxCert);
+
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern SafeFileHandle ReOpenFile(SafeFileHandle original, uint access, uint share, uint flags);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeFileTime
+    {
+        public uint DwLowDateTime;
+        public uint DwHighDateTime;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CryptProviderSgnr
+    {
+        public uint CbStruct;
+        public NativeFileTime SftVerifyAsOf;
+        public uint CsCertChain;
+        public IntPtr PasCertChain;
+        public uint DwSignerType;
+        public IntPtr PsSigner;
+        public uint DwError;
+        public uint CsCounterSigners;
+        public IntPtr PasCounterSigners;
+        public IntPtr PChainContext;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CryptProviderCert
+    {
+        public uint CbStruct;
+        public IntPtr PCert;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FCommercial;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FTrustedRoot;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FSelfSigned;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FTestCert;
+        public uint DwRevokedReason;
+        public uint DwConfidence;
+        public uint DwError;
+        public IntPtr PTrustListContext;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FTrustListSignerCert;
+        public IntPtr PCtlContext;
+        public uint DwCtlError;
+        [MarshalAs(UnmanagedType.Bool)]
+        public bool FIsCyclic;
+        public IntPtr PChainElement;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeCertContext
+    {
+        public uint DwCertEncodingType;
+        public IntPtr PbCertEncoded;
+        public uint CbCertEncoded;
+        public IntPtr PCertInfo;
+        public IntPtr HCertStore;
+    }
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private sealed class WinTrustFileInfo

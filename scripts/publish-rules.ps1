@@ -20,6 +20,9 @@ param(
     [string]$FamiliesJsonPath = '',
     [string]$SshTarget = 'aliyun',
     [string]$RemoteUpdatesDir = '/var/lib/steamsentinel-cloudhub/updates',
+    [string]$RemoteInstallersDir = '/var/lib/steamsentinel-cloudhub/installers',
+    [switch]$UploadInstaller,
+    [int]$KeepInstallers = 2,
     [switch]$OutputOnly,
     [switch]$SkipRemoteVerify
 )
@@ -143,6 +146,25 @@ if ([string]::IsNullOrWhiteSpace($SourceRoot)) {
 if ($ValidDays -lt 1 -or $ValidDays -gt 365) {
     throw 'ValidDays 必须介于 1 到 365 之间。'
 }
+if ($KeepInstallers -lt 1) {
+    throw 'KeepInstallers 必须大于或等于 1。'
+}
+if ($RemoteInstallersDir -match "['`"\s]") {
+    throw "RemoteInstallersDir 包含非法字符：$RemoteInstallersDir"
+}
+
+$installerFileName = $null
+if ($UploadInstaller) {
+    if ([string]::IsNullOrWhiteSpace($AppInstallerPath) -or
+        -not (Test-Path -LiteralPath $AppInstallerPath -PathType Leaf)) {
+        throw '使用 -UploadInstaller 时必须提供有效的 -AppInstallerPath 安装包文件。'
+    }
+
+    $installerFileName = [IO.Path]::GetFileName($AppInstallerPath)
+    if ($installerFileName -notmatch '^[A-Za-z0-9._-]+-setup\.exe$') {
+        throw "待上传安装包文件名必须仅包含安全字符并以 -setup.exe 结尾：$installerFileName"
+    }
+}
 
 $SigningThumbprint = ($SigningThumbprint -replace '\s', '').ToUpperInvariant()
 $managerSource = Get-Content -LiteralPath (Join-Path $SourceRoot 'SteamSentinel.Core\Rules\RulePackageManager.cs') -Raw -Encoding UTF8
@@ -181,7 +203,23 @@ if ($normalizedBaseUrl -notmatch '^https://') {
     throw "BaseUrl 必须为 HTTPS 地址：$BaseUrl"
 }
 
-$normalizedAppUrls = @($AppDownloadUrls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+$rawAppUrls = @($AppDownloadUrls | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | ForEach-Object { $_.Trim() })
+$uploadedInstallerUrl = $null
+$normalizedAppUrlList = [System.Collections.Generic.List[string]]::new()
+$seenAppUrls = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+if ($UploadInstaller) {
+    # 启用安装包直链上传时，将自建限速直链自动置于下载列表首位，其余镜像作为容灾回退
+    $uploadedInstallerUrl = "$normalizedBaseUrl/v1/updates/installers/$installerFileName"
+    if ($seenAppUrls.Add($uploadedInstallerUrl)) {
+        $normalizedAppUrlList.Add($uploadedInstallerUrl)
+    }
+}
+foreach ($url in $rawAppUrls) {
+    if ($seenAppUrls.Add($url)) {
+        $normalizedAppUrlList.Add($url)
+    }
+}
+$normalizedAppUrls = @($normalizedAppUrlList.ToArray())
 if ($normalizedAppUrls.Count -lt 1 -or $normalizedAppUrls.Count -gt 8) {
     throw 'AppDownloadUrls 数量必须介于 1 到 8 个之间。'
 }
@@ -329,6 +367,34 @@ $remoteVerifyResult = $null
 try {
     if (-not $OutputOnly) {
         $remoteToken = [Guid]::NewGuid().ToString('N')
+        $remoteInstallerFinal = $null
+        $remoteInstallerSize = 0L
+
+        if ($UploadInstaller) {
+            $remoteInstallerSize = (Get-Item -LiteralPath $AppInstallerPath).Length
+            $remoteInstallerTmp = "$RemoteInstallersDir/.tmp-$installerFileName.$remoteToken"
+            $remoteInstallerFinal = "$RemoteInstallersDir/$installerFileName"
+
+            & ssh $SshTarget "mkdir -p '$RemoteInstallersDir' && chmod 0755 '$RemoteInstallersDir'"
+            if ($LASTEXITCODE -ne 0) { throw "无法初始化远端安装包目录 $RemoteInstallersDir" }
+
+            & scp -q $AppInstallerPath "${SshTarget}:$remoteInstallerTmp"
+            if ($LASTEXITCODE -ne 0) { throw "上传安装包至远端失败：$remoteInstallerTmp" }
+
+            # 按修改时间保留最新 KeepInstallers 个 *-setup.exe 安装包并清理历史旧包
+            $pruneCmdTemplate = @'
+chmod 0644 '__TMP__' && mv -f '__TMP__' '__FINAL__' && touch '__FINAL__' && cd '__DIR__' && count=0 && for f in $(ls -1t -- *-setup.exe 2>/dev/null); do [ -f "$f" ] || continue; count=$((count + 1)); if [ "$count" -gt __KEEP__ ] && [ "$f" != '__NAME__' ]; then rm -f -- "$f"; fi; done
+'@
+            $pruneCmd = $pruneCmdTemplate.Trim()
+            $pruneCmd = $pruneCmd.Replace('__TMP__', $remoteInstallerTmp)
+            $pruneCmd = $pruneCmd.Replace('__FINAL__', $remoteInstallerFinal)
+            $pruneCmd = $pruneCmd.Replace('__DIR__', $RemoteInstallersDir)
+            $pruneCmd = $pruneCmd.Replace('__KEEP__', [string]$KeepInstallers)
+            $pruneCmd = $pruneCmd.Replace('__NAME__', $installerFileName)
+            & ssh $SshTarget $pruneCmd
+            if ($LASTEXITCODE -ne 0) { throw "远端原子部署并清理旧安装包失败：$remoteInstallerFinal" }
+        }
+
         $remoteSrulesTmp = "$RemoteUpdatesDir/rules/.tmp-$srulesFileName.$remoteToken"
         $remoteSrulesFinal = "$RemoteUpdatesDir/rules/$srulesFileName"
         $remoteManifestTmp = "$RemoteUpdatesDir/.tmp-manifest.sjson.$remoteToken"
@@ -374,6 +440,19 @@ try {
                     manifestVerified   = $true
                     rulePackageSha256  = $dlSrulesSha
                 }
+
+                if ($UploadInstaller) {
+                    $headResp = Invoke-WebRequest -Uri $uploadedInstallerUrl -Method Head -UseBasicParsing -TimeoutSec 15
+                    $remoteLengthHeader = $headResp.Headers['Content-Length']
+                    $remoteLength = 0L
+                    if ($headResp.StatusCode -ne 200 -or
+                        -not [long]::TryParse([string]$remoteLengthHeader, [ref]$remoteLength) -or
+                        $remoteLength -ne $remoteInstallerSize) {
+                        throw "线上安装包直链校验失败：status=$($headResp.StatusCode), remoteLength=$remoteLengthHeader, expected=$remoteInstallerSize"
+                    }
+                    $remoteVerifyResult['installerUrl'] = $uploadedInstallerUrl
+                    $remoteVerifyResult['installerBytes'] = $remoteLength
+                }
             }
             finally {
                 Remove-Item -LiteralPath $verifyDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -389,9 +468,11 @@ try {
         srulesSha256       = $srulesSha256
         manifestPath       = if ($createdTempStaging) { $remoteManifestFinal } else { $manifestPath }
         manifestSha256     = $manifestSha256
-        keyId              = $SigningThumbprint
-        rulePackageUrl     = "$normalizedBaseUrl/v1/updates/rules/$srulesFileName"
-        remoteVerification = $remoteVerifyResult
+        keyId                = $SigningThumbprint
+        rulePackageUrl       = "$normalizedBaseUrl/v1/updates/rules/$srulesFileName"
+        appDownloadUrls      = $normalizedAppUrls
+        uploadedInstallerUrl = $uploadedInstallerUrl
+        remoteVerification   = $remoteVerifyResult
     }
 }
 finally {

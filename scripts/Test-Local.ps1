@@ -17,6 +17,8 @@ param(
 
     [switch]$SkipInstaller,
 
+    [switch]$AllowNonElevated,
+
     [string]$OutputRoot
 )
 
@@ -116,6 +118,13 @@ function Invoke-TierL1 {
 function Invoke-TierL2([bool]$ForceTempOutput = $false) {
     if ($filterTerms.Count -gt 0) {
         throw '-Filter 仅支持在 -Tier L1 下使用；L2/L3 必须运行完整无筛选的全量自检以校验门禁基线。'
+    }
+
+    if (-not $AllowNonElevated) {
+        $principal = [Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())
+        if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw 'Tier L2 需要以管理员权限运行 PowerShell，因为全量自检包含需要 SeSecurityPrivilege 的管理员套件；请以管理员身份运行，或改用 -Tier L1（确需非提权执行全量测试请显式附加 -AllowNonElevated）。'
+        }
     }
 
     if (-not $NoBuild) {
