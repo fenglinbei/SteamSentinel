@@ -405,7 +405,7 @@ internal sealed partial class BrokerEngine
         SignatureResult signature = verifyBinarySignature is not null
             ? verifyBinarySignature(targetPath, targetHandle)
             : AuthenticodeVerifier.VerifyOffline(targetPath, targetHandle);
-        if (signature.Status == SignatureStatus.Valid)
+        if (signature.Status is SignatureStatus.Valid or SignatureStatus.Error)
             throw ConfigDenied("SteamConfig.InvalidTarget");
 
         if (!SteamConfigurationRepairTarget.TryResolveConfigurationSteamRoot(

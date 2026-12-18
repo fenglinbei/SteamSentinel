@@ -86,6 +86,13 @@ public static class AuthenticodeVerifier
                 // ReOpenFile changes I/O flags on the same locked object without reopening
                 // its pathname or altering the caller's stream position/sharing protection.
                 signatureHandle = ReOpenFile(fileHandle, 0x80000000, 1, 0x00200000 | 0x08000000);
+                if (signatureHandle.IsInvalid && Marshal.GetLastWin32Error() == 32)
+                {
+                    // 当调用方句柄携带 DELETE 权限（例如 Broker 的 SecureFileLease）时，仅传 FILE_SHARE_READ 会触发 ERROR_SHARING_VIOLATION (32)；
+                    // 仅补充 FILE_SHARE_DELETE (4) 且严禁放行 FILE_SHARE_WRITE，保持对同一锁定对象的独占只读约束。
+                    signatureHandle.Dispose();
+                    signatureHandle = ReOpenFile(fileHandle, 0x80000000, 1u | 4u, 0x00200000 | 0x08000000);
+                }
                 if (signatureHandle.IsInvalid)
                     throw MessageExceptions.Win32(Marshal.GetLastWin32Error(), MessageText.Create("Backend.Core.AuthenticodeVerifier.VerifyOffline.02"));
             }

@@ -1,5 +1,6 @@
 using System.Buffers.Binary;
 using System.IO;
+using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Security.Principal;
 using System.Text;
@@ -367,12 +368,9 @@ internal static partial class Program
 
         byte[] cryptBytes = "OFFICIAL_COMPANION_CRYPT_PAYLOAD"u8.ToArray();
         byte[] md5Bytes = "9e107d9d372bb6826bd81d3542a419d6"u8.ToArray();
-        byte[] companionTargetBytes = "MZ_UNSIGNED_COMPANION_DLL_BODY"u8.ToArray();
-        byte[] legacyCefBytes = "MZ_UNSIGNED_LEGACY_CEF_DLL_BODY"u8.ToArray();
-        byte[] largeBinaryBytes = new byte[33 * 1024 * 1024]; // 大于 32 MiB UiFile 上限，证明 64 MiB 通道通畅
-        largeBinaryBytes[0] = (byte)'M';
-        largeBinaryBytes[1] = (byte)'Z';
-        largeBinaryBytes[^1] = 0x5A;
+        byte[] companionTargetBytes = CreateMinimalUnsignedPe(1024, 0x11);
+        byte[] legacyCefBytes = CreateMinimalUnsignedPe(1024, 0x22);
+        byte[] largeBinaryBytes = CreateMinimalUnsignedPe(33 * 1024 * 1024, 0x5A); // 大于 32 MiB UiFile 上限，证明 64 MiB 通道通畅
 
         string manifest =
             """
@@ -414,7 +412,7 @@ internal static partial class Program
         await File.WriteAllBytesAsync(largePath + ".md5", md5Bytes);
 
         string signedStubPath = Path.Combine(steamRoot, "signed_companion.dll");
-        await File.WriteAllBytesAsync(signedStubPath, "MZ_STUB_FOR_SIGNED_TEST"u8.ToArray());
+        await File.WriteAllBytesAsync(signedStubPath, CreateMinimalUnsignedPe(1024, 0x33));
         await File.WriteAllBytesAsync(signedStubPath + ".crypt", cryptBytes);
         await File.WriteAllBytesAsync(signedStubPath + ".md5", md5Bytes);
 
@@ -599,6 +597,66 @@ internal static partial class Program
             eligibilitySignedStubRejected &&
             eligibilityRealSignedRejected);
 
+        // 4b(a). 独立校验：SignatureStatus.Error 必须按 fail-closed 拒绝两种新类型
+        bool errorStatusCompInvoked = false;
+        bool errorStatusLegInvoked = false;
+        bool errorStatusRejected;
+        using (FileStream compFs = RelatedArtifactReader.Open(companionPath))
+        using (FileStream legFs = RelatedArtifactReader.Open(legacyPath))
+        {
+            bool compRej = ThrowsSync<InvalidOperationException>(() =>
+                BrokerEngine.VerifyRemovableBinaryEligibility(
+                    companionPath, compFs.SafeFileHandle, SteamConfigurationRepair.CryptCompanionBinary, layout,
+                    (_, _) =>
+                    {
+                        errorStatusCompInvoked = true;
+                        return new SignatureResult(SignatureStatus.Error, "Simulated signature verification error");
+                    }));
+            bool legRej = ThrowsSync<InvalidOperationException>(() =>
+                BrokerEngine.VerifyRemovableBinaryEligibility(
+                    legacyPath, legFs.SafeFileHandle, SteamConfigurationRepair.LegacyCefBinary, layout,
+                    (_, _) =>
+                    {
+                        errorStatusLegInvoked = true;
+                        return new SignatureResult(SignatureStatus.Error, "Simulated signature verification error");
+                    }));
+            errorStatusRejected = errorStatusCompInvoked && compRej && errorStatusLegInvoked && legRej;
+        }
+        Check("v0.5.1 Broker VerifyRemovableBinaryEligibility 在 SignatureStatus.Error 时 fail-closed 拒绝两种新类型",
+            errorStatusRejected);
+
+        // 4b(b). 独立校验：以与 SecureFileLease 一致的 DELETE+OVERLAPPED+FILE_SHARE_READ 句柄打开真实已签名 PE，VerifyOffline 须返回 Valid 且 Broker 必拦截
+        string? leaseStyleSignedSource = FindRealOfflineSignedPe();
+        if (leaseStyleSignedSource is not null)
+        {
+            string leaseStyleCopy = Path.Combine(cefLegacyDir, "real_signed_lease_handle_probe.dll");
+            File.Copy(leaseStyleSignedSource, leaseStyleCopy, overwrite: true);
+            using SafeFileHandle leaseStyleHandle = V051CreateLeaseStyleFile(
+                LocalNativePath.Encode(Path.GetFullPath(leaseStyleCopy)),
+                0x80000000u | 0x00010000u | 0x00000080u | 0x00000100u,
+                1u,
+                IntPtr.Zero,
+                3u,
+                0x00200000u | 0x08000000u | 0x40000000u,
+                IntPtr.Zero);
+            if (leaseStyleHandle.IsInvalid)
+            {
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error());
+            }
+
+            SignatureResult leaseHandleSignature = AuthenticodeVerifier.VerifyOffline(leaseStyleCopy, leaseStyleHandle);
+            bool leaseHandleRejected = ThrowsSync<InvalidOperationException>(() =>
+                BrokerEngine.VerifyRemovableBinaryEligibility(
+                    leaseStyleCopy, leaseStyleHandle, SteamConfigurationRepair.LegacyCefBinary, layout, verifyBinarySignature: null));
+            Check("v0.5.1 VerifyOffline 与 Broker 在 SecureFileLease 权限句柄(含 DELETE/OVERLAPPED)上识别有效签名并拒绝移除",
+                leaseHandleSignature.Status == SignatureStatus.Valid && leaseHandleRejected);
+        }
+        else
+        {
+            Check("v0.5.1 VerifyOffline 与 Broker 在 SecureFileLease 权限句柄(含 DELETE/OVERLAPPED)上识别有效签名并拒绝移除",
+                false);
+        }
+
         // 5. Broker 执行、自动关停 Steam、回滚及 fail-closed 拒绝（非管理员环境验证自动关停已触发且保持权限拒绝语义）
         V051MockSteamProcessEnvironment procEnv = new();
         string steamExePath = Path.Combine(steamRoot, "steam.exe");
@@ -705,27 +763,38 @@ internal static partial class Program
             missingCryptRejected && File.Exists(companionPath));
         await File.WriteAllBytesAsync(companionPath + ".crypt", cryptBytes);
 
-        // 5d. Broker 拒绝有效签名文件（离线验签桩返回 Valid，分别覆盖两种新类型）
+        // 5d. Broker 拒绝有效签名文件（离线验签桩返回 Valid，分别覆盖两种新类型；回滚后重捕 legacyFinding 获取最新 NTFS FileId）
         string signedStubSha = SteamConfigurationRepair.Hash(await File.ReadAllBytesAsync(signedStubPath));
         RemediationAction signedCompAction = await SteamConfigurationRepairTarget.CaptureAsync(
             CreateCompanionFinding(signedStubPath, signedStubSha),
             layout);
+        bool cryptVerifierInvoked = false;
         bool signedCryptRejected = await ThrowsBrokerAsync<InvalidOperationException>(
             () => BrokerEngine.QuarantineSteamMarkerAsync(
                 signedCompAction, layout, Path.Combine(work, "signed-comp.bak"),
                 (_, _) => Task.CompletedTask, _ => { }, CancellationToken.None,
-                verifyBinarySignature: (_, _) => new SignatureResult(SignatureStatus.Valid, "Valid fixture signer")
+                verifyBinarySignature: (_, _) =>
                 {
-                    SignerSubject = "CN=Valve Corp."
+                    cryptVerifierInvoked = true;
+                    return new SignatureResult(SignatureStatus.Valid, "Valid fixture signer")
+                    {
+                        SignerSubject = "CN=Valve Corp."
+                    };
                 }));
 
+        RemediationAction signedLegacyAction = await SteamConfigurationRepairTarget.CaptureAsync(legacyFinding, layout);
+        bool legacyVerifierInvoked = false;
         bool signedLegacyRejected = await ThrowsBrokerAsync<InvalidOperationException>(
             () => BrokerEngine.QuarantineSteamMarkerAsync(
-                legacyAction, layout, Path.Combine(work, "signed-legacy.bak"),
+                signedLegacyAction, layout, Path.Combine(work, "signed-legacy.bak"),
                 (_, _) => Task.CompletedTask, _ => { }, CancellationToken.None,
-                verifyBinarySignature: (_, _) => new SignatureResult(SignatureStatus.Valid, "Valid fixture signer")
+                verifyBinarySignature: (_, _) =>
                 {
-                    SignerSubject = "CN=Microsoft Corporation"
+                    legacyVerifierInvoked = true;
+                    return new SignatureResult(SignatureStatus.Valid, "Valid fixture signer")
+                    {
+                        SignerSubject = "CN=Microsoft Corporation"
+                    };
                 }));
 
         // 若本机存在可通过真实 AuthenticodeVerifier.VerifyOffline 的系统 PE（如 powershell.exe/explorer.exe），追加真实 WinVerifyTrust 拒绝验证
@@ -747,9 +816,21 @@ internal static partial class Program
         }
 
         Check("v0.5.1 Broker 独立验签拦截所有有效签名文件（含真实离线 Authenticode 签名与双新类型）",
-            signedCryptRejected && signedLegacyRejected && realSignedRejected &&
+            cryptVerifierInvoked && signedCryptRejected &&
+            legacyVerifierInvoked && signedLegacyRejected &&
+            realSignedRejected &&
             File.Exists(signedStubPath) && File.Exists(legacyPath));
     }
+
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true, EntryPoint = "CreateFileW")]
+    private static extern SafeFileHandle V051CreateLeaseStyleFile(
+        string fileName,
+        uint desiredAccess,
+        uint shareMode,
+        IntPtr securityAttributes,
+        uint creationDisposition,
+        uint flagsAndAttributes,
+        IntPtr templateFile);
 
     private static string? FindRealOfflineSignedPe()
     {
@@ -772,6 +853,33 @@ internal static partial class Program
         }
 
         return null;
+    }
+
+    private static byte[] CreateMinimalUnsignedPe(int totalSize, byte tagByte)
+    {
+        byte[] pe = new byte[Math.Max(1024, totalSize)];
+        pe[0] = (byte)'M';
+        pe[1] = (byte)'Z';
+        BinaryPrimitives.WriteInt32LittleEndian(pe.AsSpan(0x3C), 0x80);
+        "PE\0\0"u8.CopyTo(pe.AsSpan(0x80));
+        BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(0x84), 0x8664); // AMD64
+        BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(0x86), 1); // NumberOfSections
+        BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(0x94), 240); // SizeOfOptionalHeader
+        BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(0x96), 0x2022); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE | DLL
+        const int optionalOffset = 0x98;
+        BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(optionalOffset), 0x020B); // PE32+
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(optionalOffset + 56), 0x2000); // SizeOfImage
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(optionalOffset + 60), 0x200); // SizeOfHeaders
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(optionalOffset + 108), 16); // NumberOfRvaAndSizes
+        const int sectionOffset = optionalOffset + 240;
+        ".text\0\0\0"u8.CopyTo(pe.AsSpan(sectionOffset));
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(sectionOffset + 8), 0x200); // VirtualSize
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(sectionOffset + 12), 0x1000); // VirtualAddress
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(sectionOffset + 16), 0x200); // SizeOfRawData
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(sectionOffset + 20), 0x200); // PointerToRawData
+        BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(sectionOffset + 36), 0x60000020); // CODE | EXECUTE | READ
+        pe[^1] = tagByte;
+        return pe;
     }
 
     private static byte[] CreateMinimalPeHeader(ushort machine)
