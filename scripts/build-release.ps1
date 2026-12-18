@@ -57,6 +57,8 @@ function Start-WindowsPowerShellFile {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
+    # 从 PowerShell 7 (pwsh) 调用时隔离 PSModulePath，确保 5.1 子进程加载系统内置模块。
+    $psi.EnvironmentVariables['PSModulePath'] = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules;$env:ProgramFiles\WindowsPowerShell\Modules"
 
     $process = [Diagnostics.Process]::new()
     $process.StartInfo = $psi

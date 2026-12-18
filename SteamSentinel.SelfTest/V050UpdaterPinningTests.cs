@@ -600,6 +600,12 @@ internal static partial class Program
             RedirectStandardOutput = true,
             RedirectStandardError = true
         };
+        // 显式覆盖 PSModulePath，避免从 pwsh（如 GitHub Runner / PowerShell 7）拉起 powershell.exe 5.1 时无法加载 Microsoft.PowerShell.Security。
+        string systemDir = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        string programFilesDir = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        psi.Environment["PSModulePath"] = string.Join(Path.PathSeparator,
+            Path.Combine(systemDir, "WindowsPowerShell", "v1.0", "Modules"),
+            Path.Combine(programFilesDir, "WindowsPowerShell", "Modules"));
         psi.ArgumentList.Add("-NoProfile");
         psi.ArgumentList.Add("-NonInteractive");
         psi.ArgumentList.Add("-ExecutionPolicy");

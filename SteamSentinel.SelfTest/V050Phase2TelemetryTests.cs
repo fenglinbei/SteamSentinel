@@ -765,6 +765,32 @@ internal static partial class Program
             .FirstOrDefault(c => c.HasPrivateKey &&
                                  string.Equals(c.Subject, "CN=SteamSentinel-Diagnostic-Receiver", StringComparison.Ordinal));
 
+        if (receiverCert is null &&
+            string.Equals(Environment.GetEnvironmentVariable("GITHUB_ACTIONS"), "true", StringComparison.OrdinalIgnoreCase))
+        {
+            // GitHub Runner 无开发者本机接收端私钥：校验内置固定指纹公钥证书属性与信封加密结构（保持与私钥路径一致的 2 项检查计数）。
+            using X509Certificate2 embeddedCert = DiagnosticEnvelopeCrypto.LoadEmbeddedCertificate();
+            Check("V050 CI 内置诊断公钥证书指纹/主题匹配且绝不含私钥",
+                !embeddedCert.HasPrivateKey &&
+                string.Equals(embeddedCert.Thumbprint, DiagnosticEnvelopeCrypto.PinnedCertificateThumbprint, StringComparison.OrdinalIgnoreCase) &&
+                string.Equals(embeddedCert.Subject, "CN=SteamSentinel-Diagnostic-Receiver", StringComparison.Ordinal));
+
+            DiagnosticEnvelope ciEnvelope = DiagnosticEnvelopeCrypto.EncryptAndCompress(sanitized.Utf8JsonBytes);
+            bool validEnvelopeFields =
+                string.Equals(ciEnvelope.Magic, "SSDIAG1", StringComparison.Ordinal) &&
+                string.Equals(ciEnvelope.KeyId, DiagnosticEnvelopeCrypto.PinnedCertificateThumbprint, StringComparison.OrdinalIgnoreCase) &&
+                !string.IsNullOrWhiteSpace(ciEnvelope.WrappedKeyBase64) &&
+                !string.IsNullOrWhiteSpace(ciEnvelope.NonceBase64) &&
+                !string.IsNullOrWhiteSpace(ciEnvelope.TagBase64) &&
+                !string.IsNullOrWhiteSpace(ciEnvelope.CiphertextBase64) &&
+                Convert.FromBase64String(ciEnvelope.WrappedKeyBase64).Length > 0 &&
+                Convert.FromBase64String(ciEnvelope.NonceBase64).Length == 12 &&
+                Convert.FromBase64String(ciEnvelope.TagBase64).Length == 16 &&
+                Convert.FromBase64String(ciEnvelope.CiphertextBase64).Length > 0;
+            Check("V050 CI 内置公钥产出的真实 SSDIAG1 信封结构与固定 KeyId 校验通过", validEnvelopeFields);
+            return;
+        }
+
         Check("V050 本机 Cert:\\CurrentUser\\My 存在 CN=SteamSentinel-Diagnostic-Receiver 且持有私钥",
             receiverCert is not null);
         if (receiverCert is null)

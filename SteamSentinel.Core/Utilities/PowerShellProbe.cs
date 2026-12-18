@@ -22,6 +22,12 @@ public static class PowerShellProbe
             RedirectStandardError = true,
             CreateNoWindow = true
         };
+        // 显式固定 Windows PowerShell 5.1 模块路径，避免从 PowerShell 7 (pwsh) 继承不兼容的 PSModulePath。
+        string system = Environment.GetFolderPath(Environment.SpecialFolder.System);
+        string programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+        startInfo.Environment["PSModulePath"] = string.Join(Path.PathSeparator,
+            Path.Combine(system, "WindowsPowerShell", "v1.0", "Modules"),
+            Path.Combine(programFiles, "WindowsPowerShell", "Modules"));
         startInfo.ArgumentList.Add("-NoProfile");
         startInfo.ArgumentList.Add("-NonInteractive");
         startInfo.ArgumentList.Add("-ExecutionPolicy");
