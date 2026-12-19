@@ -746,16 +746,16 @@ public partial class MainWindow
     {
         ScanReport report = SelectDiagnosticScanReport(_lastReport, _caseScan, _caseContentFollowUp, _caseBatch)
             ?? new ScanReport
-        {
-            ProductVersion = ProductInfo.Version,
-            BuildIdentity = ProductInfo.BuildIdentity,
-            RuleSetVersion = _activeRulesSnapshot?.Metadata.Version ?? _coordinator.Rules.Version,
-            Mode = ScanMode.Quick,
-            Coverage = ScanCoverage.Skipped,
-            StatusSchemaVersion = ScanExecution.SchemaVersion,
-            ExecutionState = ScanExecutionState.Completed,
-            CompletedAtUtc = DateTimeOffset.UtcNow
-        };
+            {
+                ProductVersion = ProductInfo.Version,
+                BuildIdentity = ProductInfo.BuildIdentity,
+                RuleSetVersion = _activeRulesSnapshot?.Metadata.Version ?? _coordinator.Rules.Version,
+                Mode = ScanMode.Quick,
+                Coverage = ScanCoverage.Skipped,
+                StatusSchemaVersion = ScanExecution.SchemaVersion,
+                ExecutionState = ScanExecutionState.Completed,
+                CompletedAtUtc = DateTimeOffset.UtcNow
+            };
 
         return new TelemetrySanitizationInput
         {

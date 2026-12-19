@@ -575,17 +575,17 @@ internal static partial class Program
         SteamAlertClosureTestEnvironment MakeEnv(
             IReadOnlyList<SteamAlertClosureRunEntry> entries,
             bool useDeclarativeFolders = true) => new()
-        {
-            ResidentDirectory = demoDir,
-            UpdaterDirectory = updaterDir,
-            CachesDirectory = cachesDir,
-            EmbeddedEvidenceRules = embeddedRules,
-            FamilyRules = useDeclarativeFolders ? builtInRules : null,
-            DeclarativeFolderOverrides = useDeclarativeFolders ? folderOverrides : null,
-            RunEntries = entries,
-            FileHashOverride = hashOverride,
-            SkipLiveProcessProbe = true
-        };
+            {
+                ResidentDirectory = demoDir,
+                UpdaterDirectory = updaterDir,
+                CachesDirectory = cachesDir,
+                EmbeddedEvidenceRules = embeddedRules,
+                FamilyRules = useDeclarativeFolders ? builtInRules : null,
+                DeclarativeFolderOverrides = useDeclarativeFolders ? folderOverrides : null,
+                RunEntries = entries,
+                FileHashOverride = hashOverride,
+                SkipLiveProcessProbe = true
+            };
 
         RemediationAction qWce = QuarantineAction(wceExe, wceExeHash, SteamAlertEmbeddedEvidence.RuleId);
         RemediationAction qLnk = QuarantineAction(lnkSetup, SteamAlertWatchdog.LnkSetupHash);

@@ -13,7 +13,7 @@
 - **修复第三方杀软实时扫描大文件引发的 `SecureFileLease.DisposeAsync` 删档误报竞态（`SecureFileLease`）**：
   - `SecureFileLease.DisposeAsync` 对已提交的句柄绑定 `DeleteOnClose` 删除标记增加有界递增退避等待（`DeleteVerificationTimeoutMs`，默认 `5000 ms`），避免杀软实时防护短时持有只读句柄导致 NTFS 处于 `DELETE_PENDING` 时误抛 `IOException`；超时后仍严格 fail-closed 抛异常，绝不按路径补删或放宽 ACL。
 - **自检基线更新**：
-  - 在 `V051DetectorsNoise`、`V051UiAndVerdict` 与 `V030FileLeaseTests` 中补充 10 项回归断言（含同包精确恶意哈希不跳过实质检测校验、压缩包目标列紧凑格式验证、以及短暂/持久只读句柄下的 `DELETE_PENDING` 等待与 fail-closed 超时验证），全量自检门禁基线由 `4485` 更新至 **4495** 项。
+  - 在 `V051DetectorsNoise`、`V051UiAndVerdict` 与 `V030FileLeaseTests` 中补充 10 项回归断言（含同包精确恶意哈希不跳过实质检测校验、压缩包目标列紧凑格式验证、以及短暂/持久只读句柄下的 `DELETE_PENDING` 等待与 fail-closed 超时验证），并在 `SteamAlertEmbeddedEvidenceTests`、`SteamAlertClosureTests`、`RemediationFailureDetailsTests` 与 `V050Phase2TelemetryTests` 中补充 18 项 `SS-CN4K-24HJ` 回归断言，全量自检门禁基线由 `4485` 更新至 **4513** 项。
 - **修复新驻留目录内嵌宿主（如 `%LOCALAPPDATA%\WceStudents\`）处置策略死锁并细分闭合诊断子码（`SteamAlertInstallation` / `RelatedArtifactRelations` / `RelatedArtifactScanner` / `RelatedArtifactExpansion` / `BrokerBoundActions` / `BrokerSteamAlertClosure`）**：
   - 新增 `SteamAlertInstallation.IsEmbeddedBoundTargetPath`，统一规划侧与 Broker 侧边界：凡通过字节级静态证明且位于非系统/非敏感安全用户目录的 `.exe` 宿主，均可自动清理直接绑定的 `HKCU\Run` 与自身进程，同时严格保持 `Windows` / `Program Files`、`HKLM`、`RunOnce`、shell 包装命令、服务/计划任务/`StopHostProcess` 与回滚路径篡改的全部拒绝护栏；
   - 对齐 `BrokerSteamAlertClosure` 与执行层权限口径，支持独立非固定目录内嵌宿主运行时闭合校验，并为 16 类闭合拦截图景附加 `[{diagnosticCode}]` 诊断子码。

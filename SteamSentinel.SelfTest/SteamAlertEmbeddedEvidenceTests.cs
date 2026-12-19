@@ -151,7 +151,7 @@ internal static partial class Program
         related.RegisterVerifiedFileFinding(nonExe, hostHash, Source(nonExe));
         Check("Embedded Core: byte-proven user-safe .exe outside fixed directory may stop itself, while protected/non-exe paths remain review-only",
             related.CreateProcessAssociation(copy, hostHash, copy, hostHash, 54323, DateTimeOffset.UnixEpoch, resident) is
-                { CanRemediate: true, IsKnownMalware: false, ReasonCode: SteamAlertEmbeddedEvidence.ReasonCode } &&
+            { CanRemediate: true, IsKnownMalware: false, ReasonCode: SteamAlertEmbeddedEvidence.ReasonCode } &&
             related.CreateProcessAssociation(systemExe, hostHash, systemExe, hostHash, 54324, DateTimeOffset.UnixEpoch, resident) is null or { CanRemediate: false } &&
             related.CreateProcessAssociation(nonExe, hostHash, nonExe, hostHash, 54325, DateTimeOffset.UnixEpoch, resident) is null or { CanRemediate: false });
         Check("Embedded Core: changed or fabricated source identity is refused",
