@@ -9,6 +9,12 @@
         UseLayoutRounding="True" SnapsToDevicePixels="True" FontFamily="Microsoft YaHei UI, Segoe UI" FontSize="12"
         WindowStartupLocation="CenterScreen"
         Background="{StaticResource CanvasBrush}" Foreground="{StaticResource TextPrimaryBrush}">
+    <Window.Resources>
+        <!-- 目标列展示压缩包紧凑路径，悬停时显示完整 ContentPath -->
+        <Style x:Key="TargetGridPathText" TargetType="TextBlock" BasedOn="{StaticResource GridPathText}">
+            <Setter Property="ToolTip" Value="{Binding TargetToolTip}" />
+        </Style>
+    </Window.Resources>
     <Grid x:Name="WindowLayout" SizeChanged="WindowLayout_SizeChanged">
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
@@ -294,7 +300,7 @@
                             <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.038}" Binding="{Binding Severity}" IsReadOnly="True" Width="114" ElementStyle="{StaticResource SeverityCellText}" HeaderStyle="{StaticResource GridCenteredHeader}" />
                             <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.039}" Binding="{Binding Category}" IsReadOnly="True" Width="98" ElementStyle="{StaticResource GridCenteredText}" HeaderStyle="{StaticResource GridCenteredHeader}" />
                             <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.041}" Binding="{Binding Title}" IsReadOnly="True" Width="2*" MinWidth="110" ElementStyle="{StaticResource GridPathText}" />
-                            <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.042}" Binding="{Binding TargetDisplay}" IsReadOnly="True" Width="2*" MinWidth="120" ElementStyle="{StaticResource GridPathText}" />
+                            <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.042}" Binding="{Binding TargetDisplay}" IsReadOnly="True" Width="2*" MinWidth="120" ElementStyle="{StaticResource TargetGridPathText}" />
                             <DataGridTemplateColumn Header="{ui:Text Ui.Xaml.MainWindow.043}" Width="3*" MinWidth="174" IsReadOnly="True">
                                 <DataGridTemplateColumn.CellTemplate>
                                     <DataTemplate>
@@ -328,7 +334,7 @@
                                     </DataGridTemplateColumn.CellTemplate>
                                 </DataGridTemplateColumn>
                                 <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.041}" Binding="{Binding Title}" IsReadOnly="True" Width="*" MinWidth="120" ElementStyle="{StaticResource GridPathText}" />
-                                <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.042}" Binding="{Binding TargetDisplay}" IsReadOnly="True" Width="2*" MinWidth="140" ElementStyle="{StaticResource GridPathText}" />
+                                <DataGridTextColumn Header="{ui:Text Ui.Xaml.MainWindow.042}" Binding="{Binding TargetDisplay}" IsReadOnly="True" Width="2*" MinWidth="140" ElementStyle="{StaticResource TargetGridPathText}" />
                             </DataGrid.Columns>
                         </DataGrid>
                     </Expander>

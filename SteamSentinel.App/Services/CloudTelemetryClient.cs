@@ -152,7 +152,7 @@ internal sealed partial class CloudTelemetryClient : IDisposable
             : Path.GetFullPath(sentTicketsDirectory);
         _diagnosticPublicKeyOverride = diagnosticPublicKeyOverride;
         _diagnosticKeyIdOverride = diagnosticKeyIdOverride;
-        _appVersion = NormalizeSafeToken(appVersionOverride ?? ProductInfo.Version, "0.5.1", 32);
+        _appVersion = NormalizeSafeToken(appVersionOverride ?? ProductInfo.Version, "0.5.2", 32);
         _osBuild = NormalizeSafeToken(osBuildOverride ?? Environment.OSVersion.Version.ToString(), "10.0.0.0", 64);
     }
 

@@ -122,6 +122,79 @@ public static class FileTypeDetector
         (extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) ||
          extension.Equals(".old", StringComparison.OrdinalIgnoreCase));
 
+    /// <summary>
+    /// 提取普通路径或归档内路径（含 "!/" 分隔符）的末尾文件名。
+    /// </summary>
+    internal static string ExtractLeafFileName(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path)) return string.Empty;
+        string segment = path;
+        int bang = segment.LastIndexOf("!/", StringComparison.Ordinal);
+        if (bang >= 0) segment = segment[(bang + 2)..];
+        int sep = segment.LastIndexOfAny(['/', '\\']);
+        if (sep >= 0) segment = segment[(sep + 1)..];
+        return segment;
+    }
+
+    /// <summary>
+    /// 判断是否为显式保留 PE 扩展名的备份或禁用双后缀文件（如 Mod.dll.old、app.exe.disabled）。
+    /// 要求主干名非空，排除 .dll.old 等裸名及 photo.jpg.old 等欺骗性双后缀。
+    /// 仅用于降低格式不符提示等级，绝不豁免任何实质检测。
+    /// </summary>
+    public static bool IsExplicitPeBackupOrDisabledFile(string? path)
+    {
+        string leaf = ExtractLeafFileName(path);
+        if (string.IsNullOrEmpty(leaf)) return false;
+        string outerExt = Path.GetExtension(leaf);
+        if (!IsBackupOrDisabledSuffix(outerExt)) return false;
+        string stem = leaf[..^outerExt.Length];
+        string innerExt = Path.GetExtension(stem);
+        if (string.IsNullOrEmpty(innerExt)) return false;
+        string baseName = stem[..^innerExt.Length];
+        return !string.IsNullOrEmpty(baseName) && IsExplicitPeInnerExtension(innerExt);
+    }
+
+    /// <summary>
+    /// 判断是否为已知游戏引擎惯例数据后缀的 PE 产物（精确匹配 Unity Burst 的 lib_burst_generated.data）。
+    /// 仅用于降低格式不符提示等级，绝不放宽为通配 *.data。
+    /// </summary>
+    public static bool IsKnownGameEnginePeDataFile(string? path) =>
+        ExtractLeafFileName(path).Equals("lib_burst_generated.data", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// 判断是否为泛用二进制数据扩展名（.dat/.data/.bin），供单信号格式不符提示降为 Medium 复核。
+    /// </summary>
+    public static bool IsGenericBinaryDataExtension(string? extension) =>
+        !string.IsNullOrEmpty(extension) &&
+        (extension.Equals(".dat", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".data", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".bin", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsBackupOrDisabledSuffix(string? extension) =>
+        !string.IsNullOrEmpty(extension) &&
+        (extension.Equals(".old", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".bak", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".backup", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".disabled", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".failed", StringComparison.OrdinalIgnoreCase));
+
+    private static bool IsExplicitPeInnerExtension(string? extension) =>
+        !string.IsNullOrEmpty(extension) &&
+        (extension.Equals(".exe", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".dll", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".sys", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".scr", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".com", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".cpl", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".pyd", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".node", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".asi", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".ocx", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".ax", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".drv", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".flt", StringComparison.OrdinalIgnoreCase) ||
+         extension.Equals(".m3d", StringComparison.OrdinalIgnoreCase));
+
     public static FileTypeResult Detect(ReadOnlySpan<byte> head, string? extension)
     {
         extension = extension?.ToLowerInvariant() ?? string.Empty;

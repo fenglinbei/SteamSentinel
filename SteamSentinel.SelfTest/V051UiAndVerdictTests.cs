@@ -226,6 +226,33 @@ internal static partial class Program
             !FindingPriorityPresentation.ReferenceFindingIds(new() { Findings = [unknownRootCa, loopbackProxy] }).Contains(unknownRootCa.Id) &&
             !FindingPriorityPresentation.ReferenceFindingIds(new() { Findings = [unknownRootCa, pacProxy] }).Contains(unknownRootCa.Id) &&
             !FindingPriorityPresentation.ReferenceFindingIds(new() { Findings = [unknownRootCa, certReview] }).Contains(unknownRootCa.Id));
+
+        FindingItemViewModel topNull = new(new() { Target = @"D:\a.exe", ContentPath = null });
+        FindingItemViewModel topSame = new(new() { Target = @"D:\a.exe", ContentPath = @"D:\a.exe" });
+        FindingItemViewModel shallowArchive = new(new()
+        {
+            Target = @"D:\a.rar",
+            ContentPath = @"D:\a.rar!/DeskMateHost/DeskMateResident.exe"
+        });
+        FindingItemViewModel deepArchive = new(new()
+        {
+            Target = @"D:\Downloads\致命公司 .zip",
+            ContentPath = @"D:\Downloads\致命公司 .zip!/致命公司/BepInEx/plugins/FlipMods/Mod.dll.old"
+        });
+        FindingItemViewModel nestedArchive = new(new()
+        {
+            Target = @"D:\a.zip",
+            ContentPath = @"D:\a.zip!/inner.zip!/x/y/z.dll.old"
+        });
+        Check("v0.5.2 目标列紧凑展示压缩包内部路径且悬停保留完整 ContentPath",
+            topNull.TargetDisplay == @"D:\a.exe" && topNull.TargetToolTip == @"D:\a.exe" &&
+            topSame.TargetDisplay == @"D:\a.exe" && topSame.TargetToolTip == @"D:\a.exe" &&
+            shallowArchive.TargetDisplay == @"D:\a.rar → DeskMateHost/DeskMateResident.exe" &&
+            shallowArchive.TargetToolTip == @"D:\a.rar!/DeskMateHost/DeskMateResident.exe" &&
+            deepArchive.TargetDisplay == @"D:\Downloads\致命公司 .zip → …/Mod.dll.old" &&
+            deepArchive.TargetToolTip == @"D:\Downloads\致命公司 .zip!/致命公司/BepInEx/plugins/FlipMods/Mod.dll.old" &&
+            nestedArchive.TargetDisplay == @"D:\a.zip → inner.zip → …/z.dll.old" &&
+            nestedArchive.TargetToolTip == @"D:\a.zip!/inner.zip!/x/y/z.dll.old");
     }
 
     private static void TestV051HandlingAndSelection()

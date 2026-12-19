@@ -104,7 +104,42 @@ public sealed class FindingItemViewModel : INotifyPropertyChanged
         ? DisplayText.Get("FindingPriority.FormatHint")
         : Finding.TitleText.Display;
     public string Target => Finding.Target;
-    public string TargetDisplay => Finding.TargetText.Display;
+    public string TargetDisplay => FormatCompactTargetDisplay(Finding.TargetText.Display, Finding.Target, Finding.ContentPath);
+    public string TargetToolTip => !string.IsNullOrWhiteSpace(Finding.ContentPath) ? Finding.ContentPath : TargetDisplay;
+
+    /// <summary>
+    /// 紧凑格式化目标列文本：若存在压缩包内部成员路径（"!/"），在宿主路径后追加缩略的内部路径，避免同包多条目完全重复。
+    /// </summary>
+    internal static string FormatCompactTargetDisplay(string targetDisplay, string? rawTarget, string? contentPath)
+    {
+        if (string.IsNullOrWhiteSpace(contentPath)) return targetDisplay;
+        string trimmedContent = contentPath.Trim();
+        if (trimmedContent.Equals(rawTarget?.Trim(), StringComparison.OrdinalIgnoreCase) ||
+            trimmedContent.Equals(targetDisplay.Trim(), StringComparison.OrdinalIgnoreCase))
+        {
+            return targetDisplay;
+        }
+
+        int bang = trimmedContent.IndexOf("!/", StringComparison.Ordinal);
+        if (bang >= 0)
+        {
+            string inner = trimmedContent[(bang + 2)..].TrimStart('/', '\\');
+            if (string.IsNullOrEmpty(inner)) return targetDisplay;
+            string[] layers = inner.Split("!/", StringSplitOptions.RemoveEmptyEntries);
+            if (layers.Length == 0) return targetDisplay;
+            string[] compactLayers = new string[layers.Length];
+            for (int i = 0; i < layers.Length; i++)
+            {
+                string[] parts = layers[i].Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries);
+                compactLayers[i] = parts.Length > 2
+                    ? "…/" + parts[^1]
+                    : parts.Length > 0 ? string.Join('/', parts) : layers[i];
+            }
+            return $"{targetDisplay} → {string.Join(" → ", compactLayers)}";
+        }
+
+        return trimmedContent;
+    }
     public string Evidence => Finding.EvidenceDisplay;
     public string Description => Finding.DescriptionText.Display;
     public string Sha256 => Finding.Sha256 ?? string.Empty;

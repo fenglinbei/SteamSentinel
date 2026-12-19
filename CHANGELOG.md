@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.2] - 2026-12-19
+
+- **PE 扩展名不符（`CONTENT-EXTENSION-MISMATCH`）按伪装意图精细分级降噪（`FileTypeDetector` / `ContentScanner.Containers`）**：
+  - `FileTypeDetector` 新增 `ExtractLeafFileName`、`IsExplicitPeBackupOrDisabledFile`、`IsKnownGameEnginePeDataFile` 与 `IsGenericBinaryDataExtension` 辅助识别方法；
+  - 显式保留 PE 扩展名的备份或禁用双后缀文件（如 `*.dll.old`、`*.dll.bak`、`*.dll.backup`、`*.dll.disabled`、`*.dll.failed` 及对应 `*.exe.*`，严格排除 `.dll.old` 裸名与 `photo.jpg.old` 等欺骗性双后缀）以及精确匹配的 Unity Burst 编译产物 `lib_burst_generated.data`（严禁放宽为通配 `*.data`）降级为 `Low (15)`，在无实质告警共存时自动折叠至「信息与参考」；
+  - 泛用二进制数据扩展名（`.dat`/`.data`/`.bin`）降级为 `Medium (40)`（需要复核），保留在主表供人工核对，且不再触发主动增量监控的 `High` 级红色预警卡；
+  - 欺骗性媒体/文档/文本/网页/压缩包伪装 PE（`.jpg`/`.png`/`.mp4`/`.txt`/`.pdf`/`.json`/`.zip` 等）、`photo.jpg.old` 及未签名/嵌套单后缀备份（`.bak`/`.old`）继续保持 `High (65)`；顶层物理单后缀 `.bak`/`.old` 仍须句柄绑定离线 Authenticode 校验有效才降为 `Low (15)`；
+  - 本次分级仅调整格式提示自身的展示等级，**绝不跳过** SHA-256 哈希、字符串特征、AMSI、内嵌载荷还原等任何实质检测（同包若存在精确恶意哈希仍直接报 `Critical` 且可处置）。
+- **主表与参考表「目标」列紧凑展示压缩包内部路径（`FindingItemViewModel` / `MainWindow.xaml`）**：
+  - 保持 `Finding.Target` / `FindingItemViewModel.Target` 原始宿主路径语义不变，新增 `FormatCompactTargetDisplay` 与 `TargetToolTip`：`TargetDisplay` 在存在压缩包成员路径（`"!/"`）时于宿主路径后追加缩略的内部路径（超过两段目录时显示为 `…/<文件名>`，支持多层嵌套 `→` 连接），悬停 `ToolTip` 保留完整 `ContentPath`，消除同包多条目在表格中刷成完全重复路径的观感噪音。
+- **修复第三方杀软实时扫描大文件引发的 `SecureFileLease.DisposeAsync` 删档误报竞态（`SecureFileLease`）**：
+  - `SecureFileLease.DisposeAsync` 对已提交的句柄绑定 `DeleteOnClose` 删除标记增加有界递增退避等待（`DeleteVerificationTimeoutMs`，默认 `5000 ms`），避免杀软实时防护短时持有只读句柄导致 NTFS 处于 `DELETE_PENDING` 时误抛 `IOException`；超时后仍严格 fail-closed 抛异常，绝不按路径补删或放宽 ACL。
+- **自检基线更新**：
+  - 在 `V051DetectorsNoise`、`V051UiAndVerdict` 与 `V030FileLeaseTests` 中补充 10 项回归断言（含同包精确恶意哈希不跳过实质检测校验、压缩包目标列紧凑格式验证、以及短暂/持久只读句柄下的 `DELETE_PENDING` 等待与 fail-closed 超时验证），全量自检门禁基线由 `4485` 更新至 **4495** 项。
+
 ## [0.5.1] - 2026-12-17
 
 - **中央版本升级至 `0.5.1` 与 Schema v3 规则架构（`RuleModels` / `RuleLoader` / `RulePackageManager` / `default-rules.json` / `publish-rules.ps1` / `new-rule-package.ps1`）**：

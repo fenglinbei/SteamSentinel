@@ -25,6 +25,9 @@ internal sealed class SecureFileLease : IAsyncDisposable
     internal SafeFileHandle Handle => _stream.SafeFileHandle;
     internal bool HasSecurityAccess { get; }
 
+    /// <summary>等待已标记 DeleteOnClose 的句柄在关闭后由 NTFS 完成目录项移除的最大毫秒数（防实时杀软短时只读扫描竞态）。</summary>
+    internal int DeleteVerificationTimeoutMs { get; set; } = 5000;
+
     internal static SecureFileLease OpenWithSecurity(string path)
     {
         using BrokerRestorePrivilege security = BrokerRestorePrivilege.EnableSecurity();
@@ -277,8 +280,20 @@ internal sealed class SecureFileLease : IAsyncDisposable
     public async ValueTask DisposeAsync()
     {
         await _stream.DisposeAsync().ConfigureAwait(false);
-        if (_deleteRequested && File.Exists(FinalPath))
-            throw MessageExceptions.Create(MessageText.Create("Backend.Broker.SecureFileLease.DisposeAsync.01"), sourceText => new IOException(sourceText));
+        if (!_deleteRequested || !File.Exists(FinalPath)) return;
+
+        // 仅等待已由锁定句柄提交的 NTFS DELETE_PENDING 标记在外部短时只读句柄（如杀软实时扫描）释放后生效；
+        // 绝不按路径补删或放宽 ACL，超时仍严格 fail-closed 抛出异常。
+        long deadlineTick = Environment.TickCount64 + Math.Max(0, DeleteVerificationTimeoutMs);
+        int delayMs = 20;
+        while (File.Exists(FinalPath))
+        {
+            long remainingMs = deadlineTick - Environment.TickCount64;
+            if (remainingMs <= 0)
+                throw MessageExceptions.Create(MessageText.Create("Backend.Broker.SecureFileLease.DisposeAsync.01"), sourceText => new IOException(sourceText));
+            await Task.Delay((int)Math.Min(delayMs, remainingMs)).ConfigureAwait(false);
+            delayMs = Math.Min(delayMs * 2, 100);
+        }
     }
 
     private static string GetFinalPath(SafeFileHandle handle)

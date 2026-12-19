@@ -104,6 +104,44 @@ internal static partial class Program
         Check("V051 PE 备份扩展名识别忽略大小写",
             new[] { ".bak", ".OLD", ".Bak" }.All(FileTypeDetector.IsBackupPeExtension) &&
             !new[] { null, "", ".asi", ".exe", ".backup", "bak" }.Any(FileTypeDetector.IsBackupPeExtension));
+        Check("V052 显式 PE 备份或禁用双后缀识别准确且排除欺骗性双后缀与裸名",
+            new[]
+            {
+                "foo.dll.old",
+                "BepInEx/plugins/Mod.DLL.OLD",
+                "pack.zip!/a/b/MMHOOK_Assembly-CSharp.dll.backup",
+                "pack.zip!/a/b/MMHOOK_Assembly-CSharp.dll.failed",
+                "game.exe.disabled",
+                "steamclient.dll.bak",
+                "plugin.asi.old"
+            }.All(FileTypeDetector.IsExplicitPeBackupOrDisabledFile) &&
+            !new[]
+            {
+                null,
+                "",
+                "payload.bak",
+                "payload.old",
+                ".dll.old",
+                "photo.jpg.old",
+                "readme.txt.disabled",
+                "lib_burst_generated.data",
+                "normal.dll"
+            }.Any(FileTypeDetector.IsExplicitPeBackupOrDisabledFile));
+        Check("V052 游戏引擎惯例数据文件精确匹配 lib_burst_generated.data",
+            new[]
+            {
+                "lib_burst_generated.data",
+                "pack.zip!/BepInEx/plugins/LethalPerformance/LIB_BURST_GENERATED.DATA"
+            }.All(FileTypeDetector.IsKnownGameEnginePeDataFile) &&
+            !new[]
+            {
+                "payload.data",
+                "my_lib_burst_generated.data",
+                "lib_burst_generated.dat"
+            }.Any(FileTypeDetector.IsKnownGameEnginePeDataFile));
+        Check("V052 泛用二进制数据扩展名识别准确",
+            new[] { ".dat", ".DATA", ".bin" }.All(FileTypeDetector.IsGenericBinaryDataExtension) &&
+            !new[] { ".jpg", ".dll", ".bak", "", null }.Any(FileTypeDetector.IsGenericBinaryDataExtension));
     }
 
     private static async Task TestV051ExtensionMismatchNoiseAsync(string workDir)
@@ -129,28 +167,123 @@ internal static partial class Program
 
         Finding? jpg = await MismatchFor("wallpaper-preview.jpg", inertPe);
         Finding? txt = await MismatchFor("readme.txt", inertPe);
-        Check("V051 伪装为 .jpg/.txt 的 PE 仍保持 High(65)",
+        Finding? png = await MismatchFor("cover.png", inertPe);
+        Finding? fakeDouble = await MismatchFor("photo.jpg.old", inertPe);
+        Check("V051 伪装为 .jpg/.txt/.png 或 photo.jpg.old 的 PE 仍保持 High(65)",
             jpg is { Severity: FindingSeverity.High, Score: 65 } &&
-            txt is { Severity: FindingSeverity.High, Score: 65 });
+            txt is { Severity: FindingSeverity.High, Score: 65 } &&
+            png is { Severity: FindingSeverity.High, Score: 65 } &&
+            fakeDouble is { Severity: FindingSeverity.High, Score: 65 });
 
-        Finding? unsignedBak = await MismatchFor("steamclient.dll.bak", inertPe);
-        Check("V051 未签名 .bak PE 保持 High(65)", unsignedBak is { Severity: FindingSeverity.High, Score: 65 });
+        Finding? unsignedBak = await MismatchFor("payload.bak", inertPe);
+        Check("V051 未签名单后缀 .bak PE 保持 High(65)", unsignedBak is { Severity: FindingSeverity.High, Score: 65 });
 
         Finding? nonPe = await MismatchFor("document.png", "%PDF-1.4\n% inert v051 fixture\n"u8.ToArray());
         Check("V051 非 PE 格式不符保持 Medium(40)", nonPe is { Severity: FindingSeverity.Medium, Score: 40 });
 
-        // 使用桩签名器隔离签名判定：顶层物理 .old 备份在“有效签名”时降级，嵌套成员即使桩返回有效也不降级。
+        Finding? topDoubleBak = await MismatchFor("steamclient.dll.bak", inertPe);
+        Finding? topDoubleDisabled = await MismatchFor("app.exe.disabled", inertPe);
+        Check("V052 顶层未签名显式 PE 双后缀降为 Low(15) 且仍完成哈希",
+            topDoubleBak is { Severity: FindingSeverity.Low, Score: 15, CanRemediate: false } && topDoubleBak.Sha256 is not null &&
+            topDoubleDisabled is { Severity: FindingSeverity.Low, Score: 15, CanRemediate: false } && topDoubleDisabled.Sha256 is not null);
+
+        // 结构完整有效的最小惰性 PE32+ 夹具，确保不会触发 CONTAINER-STRUCTURE-PARTIAL 从而真实检验参考折叠。
+        byte[] validMinimalPe = CreateMinimalValidPeFixture();
+        string modZip = Path.Combine(directory, "mod-pack-noise.zip");
+        CreateZip(modZip, archive =>
+        {
+            string[] entries =
+            [
+                "BepInEx/plugins/Mod/Mod.dll.old",
+                "MMHOOK/MMHOOK_Assembly-CSharp.dll.backup",
+                "MMHOOK/MMHOOK_Assembly-CSharp.dll.failed",
+                "BepInEx/plugins/LethalPerformance/lib_burst_generated.data"
+            ];
+            foreach (string entryName in entries)
+            {
+                using Stream entry = archive.CreateEntry(entryName).Open();
+                entry.Write(validMinimalPe);
+            }
+        });
+        ScanReport modReport = await ScanV051FixtureAsync(modZip, scanner: null, inspectArchives: true);
+        Finding[] modMismatches = modReport.Findings
+            .Where(f => f.RuleId == "CONTENT-EXTENSION-MISMATCH" && f.ContentPath?.Contains("!/", StringComparison.Ordinal) == true)
+            .ToArray();
+        IReadOnlySet<string> modRefs = FindingPriorityPresentation.ReferenceFindingIds(modReport);
+        Check("V052 压缩包内显式 PE 双后缀与 lib_burst_generated.data 降为 Low(15)、完成哈希并全部折叠进参考",
+            modMismatches.Length == 4 &&
+            modMismatches.All(f => f is { Severity: FindingSeverity.Low, Score: 15, CanRemediate: false } &&
+                f.Sha256 is not null && modRefs.Contains(f.Id)));
+
+        Finding? topDat = await MismatchFor("stage2.dat", inertPe);
+        Finding? topData = await MismatchFor("payload.data", inertPe);
+        Finding? topBin = await MismatchFor("loader.bin", inertPe);
+        string dataZip = Path.Combine(directory, "generic-data.zip");
+        CreateZip(dataZip, archive =>
+        {
+            using Stream entry = archive.CreateEntry("assets/payload.data").Open();
+            entry.Write(validMinimalPe);
+        });
+        ScanReport dataZipReport = await ScanV051FixtureAsync(dataZip, scanner: null, inspectArchives: true);
+        Finding? nestedData = dataZipReport.Findings.SingleOrDefault(f =>
+            f.RuleId == "CONTENT-EXTENSION-MISMATCH" && f.ContentPath?.Contains("!/", StringComparison.Ordinal) == true);
+        IReadOnlySet<string> dataZipRefs = FindingPriorityPresentation.ReferenceFindingIds(dataZipReport);
+        Check("V052 泛用 .dat/.data/.bin（含压缩包内嵌）降为 Medium(40) 且留在主表复核",
+            topDat is { Severity: FindingSeverity.Medium, Score: 40 } &&
+            topData is { Severity: FindingSeverity.Medium, Score: 40 } &&
+            topBin is { Severity: FindingSeverity.Medium, Score: 40 } &&
+            nestedData is { Severity: FindingSeverity.Medium, Score: 40 } &&
+            !dataZipRefs.Contains(nestedData.Id));
+
+        // 验证同包存在精确恶意哈希时，即使包含 Mod.dll.old，实质检测仍正常触发 Critical 且不可被降噪跳过。
+        byte[] markedPe = [.. CreateV0117PeHeader(), .. "inert v052 exact hash marker inside mod zip"u8];
+        string markedHash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(markedPe));
+        string mixedZip = Path.Combine(directory, "mod-with-exact-hash.zip");
+        CreateZip(mixedZip, archive =>
+        {
+            using (Stream oldEntry = archive.CreateEntry("BepInEx/plugins/Mod/Mod.dll.old").Open())
+                oldEntry.Write(inertPe);
+            using (Stream evilEntry = archive.CreateEntry("BepInEx/plugins/Mod/Evil.dll.old").Open())
+                evilEntry.Write(markedPe);
+        });
+        RuleSet exactRules = new()
+        {
+            KnownHashes =
+            [
+                new HashRule
+                {
+                    Id = "TEST-V052-INERT-DLL-OLD-HASH",
+                    Sha256 = markedHash,
+                    Label = "Inert v052 hash fixture",
+                    Malware = true,
+                    Severity = FindingSeverity.Critical
+                }
+            ]
+        };
+        ScanReport mixedReport;
+        using (ContentScanner exactScanner = new(exactRules))
+            mixedReport = await ScanV051FixtureAsync(mixedZip, exactScanner, inspectArchives: true);
+        Check("V052 显式 PE 双后缀降噪不跳过实质检测（精确恶意哈希仍报 Critical 且可处置）",
+            mixedReport.Findings.Any(f =>
+                f.RuleId == "TEST-V052-INERT-DLL-OLD-HASH" &&
+                f.Severity == FindingSeverity.Critical &&
+                f.Score == 100 &&
+                f.IsKnownMalware &&
+                f.CanRemediate &&
+                f.Sha256 == markedHash));
+
+        // 使用桩签名器隔离签名判定：顶层物理单后缀 .old 备份在“有效签名”时降级，嵌套成员即使桩返回有效也不降级。
         using (ContentScanner stubValid = new(new RuleSet()) { PeSignatureVerifier = static (_, _) => SignatureStatus.Valid })
         {
-            Finding? stubOld = await MismatchFor("tier0_s.dll.old", inertPe, stubValid);
-            Check("V051 顶层物理 .old 备份经句柄绑定签名校验有效时降为 Low(15)",
+            Finding? stubOld = await MismatchFor("payload.old", inertPe, stubValid);
+            Check("V051 顶层物理单后缀 .old 备份经句柄绑定签名校验有效时降为 Low(15)",
                 stubOld is { Severity: FindingSeverity.Low, Score: 15 });
         }
 
         string nestedZip = Path.Combine(directory, "nested-backup.zip");
         CreateZip(nestedZip, archive =>
         {
-            using Stream entry = archive.CreateEntry("bin/steamclient.dll.bak").Open();
+            using Stream entry = archive.CreateEntry("bin/payload.bak").Open();
             entry.Write(inertPe);
         });
         ScanReport nestedReport;
@@ -158,7 +291,7 @@ internal static partial class Program
             nestedReport = await ScanV051FixtureAsync(nestedZip, stubNested, inspectArchives: true);
         Finding? nested = nestedReport.Findings.FirstOrDefault(f =>
             f.RuleId == "CONTENT-EXTENSION-MISMATCH" && f.ContentPath?.Contains("!/", StringComparison.Ordinal) == true);
-        Check("V051 压缩包内嵌 .bak PE 不参与签名降级并保持 High(65)",
+        Check("V051 压缩包内嵌单后缀 .bak PE 不参与签名降级并保持 High(65)",
             nested is { Severity: FindingSeverity.High, Score: 65 });
 
         string signedSource = ResolveSignedDotnetHostPath();
@@ -169,9 +302,25 @@ internal static partial class Program
             Skip("V051 真实有效签名 .bak 降级（本机离线信任缓存无法验证 dotnet.exe 签名）");
             return;
         }
-        Finding? signedBak = await MismatchFor("dotnet-host.exe.bak", await File.ReadAllBytesAsync(signedSource));
-        Check("V051 真实有效 Authenticode 签名的顶层 .bak PE 降为 Low(15)",
+        Finding? signedBak = await MismatchFor("signed-payload.bak", await File.ReadAllBytesAsync(signedSource));
+        Check("V051 真实有效 Authenticode 签名的顶层单后缀 .bak PE 降为 Low(15)",
             signedBak is { Severity: FindingSeverity.Low, Score: 15 });
+    }
+
+    /// <summary>生成 512 字节结构完整的最小惰性 PE32+ 头（不含可执行代码），避免触发结构残缺覆盖缺口。</summary>
+    private static byte[] CreateMinimalValidPeFixture()
+    {
+        byte[] pe = new byte[512];
+        pe[0] = (byte)'M';
+        pe[1] = (byte)'Z';
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(pe.AsSpan(0x3C), 64);
+        "PE\0\0"u8.CopyTo(pe.AsSpan(64));
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(68), 0x8664); // AMD64
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(70), 1);      // NumberOfSections
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(84), 112);    // SizeOfOptionalHeader
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt16LittleEndian(pe.AsSpan(88), 0x020B); // PE32+
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(pe.AsSpan(88 + 60), 512); // SizeOfHeaders
+        return pe;
     }
 
     private static async Task<ScanReport> ScanV051FixtureAsync(string path, ContentScanner? scanner, bool inspectArchives)
