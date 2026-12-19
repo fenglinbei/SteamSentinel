@@ -117,6 +117,25 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                     if (session.PreparationNotes.Count < 4096)
                         session.PreparationNotes.Add(new(finding.Target, reason, detail));
         }
+        void RecordAttributed(IReadOnlyList<Finding> findings, IEnumerable<MessageText> details, string reason)
+        {
+            Dictionary<string, int> addedPerTarget = new(StringComparer.OrdinalIgnoreCase);
+            HashSet<string> seenTargetDetails = new(StringComparer.OrdinalIgnoreCase);
+            foreach (MessageText detail in details)
+            {
+                notes.AddText(detail);
+                foreach (Finding matched in MatchPreparationNoteTargets(findings, detail.OriginalText))
+                {
+                    if (session.PreparationNotes.Count >= 4096) continue;
+                    string dedupKey = matched.Target + "\0" + detail.OriginalText;
+                    if (!seenTargetDetails.Add(dedupKey)) continue;
+                    int count = addedPerTarget.GetValueOrDefault(matched.Target);
+                    if (count >= 5) continue;
+                    addedPerTarget[matched.Target] = count + 1;
+                    session.PreparationNotes.Add(new(matched.Target, reason, detail));
+                }
+            }
+        }
         foreach (Finding finding in selected.Where(f => !f.UserSelectedRisk && RemediationEvidencePolicy.IsReviewOnlyEvidence(f)))
             Record([finding], [RemediationEvidencePolicy.ReviewOnlyMessage(finding)], ReasonCodes.ActionsNotIncluded);
         HashSet<string> scopeBlocked = new(StringComparer.Ordinal);
@@ -153,7 +172,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                     ScanReport combined = ScanReportMerger.Merge(original, additional);
                     expansion = await new RelatedArtifactScanner(rules, _liveProbeMode).ExpandLocalAsync(batches[index], combined, timeout.Token,
                         RelatedArtifactScanner.MaximumVerificationBytes, requestExplicitFileTargets, _steamLayout, _residentDirectory);
-                    Record(batches[index], additional.CoverageTexts, ReasonCodes.EvidenceUnavailable);
+                    RecordAttributed(batches[index], additional.CoverageTexts, ReasonCodes.EvidenceUnavailable);
                 }
                 verified.AddRange(expansion.Findings);
                 RememberLiveAssociations(expansion.Findings);
@@ -164,7 +183,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                 foreach (MessageText detail in expansion.ScopeTexts.Where(text =>
                     text.Message?.MessageId is "SteamAlert.Plan.ModSources" or "SteamAlert.Plan.ClientPatch" or "SteamAlert.Watchdog.PlanScope"))
                     if (!notes.Contains(detail.OriginalText)) notes.AddText(detail);
-                Record(batches[index], expansion.NoteTexts, ReasonCodes.EvidenceUnavailable);
+                RecordAttributed(batches[index], expansion.NoteTexts, ReasonCodes.EvidenceUnavailable);
             }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             { Record(batches[index], [MessageText.Create("Backend.Core.RemediationBatchPlanner.PrepareAsync.05")], ReasonCodes.ResourceLimit); }
@@ -404,6 +423,97 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                 });
     }
 
+    /// <summary>
+    /// 根据消息文本是否明确包含某个 Finding 的 Target 原值或其规范化全路径，返回应归属该准备说明的目标（按目标去重）；
+    /// 无法归属到特定目标的全局说明返回空列表，仅保留在会话级 Notes 中，避免向整批目标广播污染。
+    /// </summary>
+    internal static IReadOnlyList<Finding> MatchPreparationNoteTargets(
+        IReadOnlyList<Finding> findings,
+        string? detailText)
+    {
+        if (findings.Count == 0 || string.IsNullOrWhiteSpace(detailText)) return [];
+        List<Finding> matched = [];
+        HashSet<string> seenTargets = new(StringComparer.OrdinalIgnoreCase);
+        foreach (Finding finding in findings)
+        {
+            if (string.IsNullOrWhiteSpace(finding.Target)) continue;
+            if (!NoteMentionsTarget(detailText, finding.Target)) continue;
+            if (seenTargets.Add(finding.Target))
+                matched.Add(finding);
+        }
+        return matched;
+    }
+
+    private static bool NoteMentionsTarget(string detailText, string target)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return false;
+        string trimmed = target.Trim();
+        if (TryMatchTargetToken(detailText, trimmed)) return true;
+        if (trimmed.EndsWith('\\') || trimmed.EndsWith('/'))
+        {
+            if (TryMatchTargetToken(detailText, trimmed.TrimEnd('\\', '/'))) return true;
+        }
+        string normalized = Normalize(trimmed);
+        if (!string.Equals(normalized, trimmed, StringComparison.OrdinalIgnoreCase))
+        {
+            if (TryMatchTargetToken(detailText, normalized)) return true;
+            if (normalized.EndsWith('\\') || normalized.EndsWith('/'))
+            {
+                if (TryMatchTargetToken(detailText, normalized.TrimEnd('\\', '/'))) return true;
+            }
+        }
+        return false;
+    }
+
+    private static bool TryMatchTargetToken(string text, string candidate)
+    {
+        // 避免空串、盘符根（如 "C:\"）或过短字符串误匹配无关文本。
+        if (candidate.Length < 4) return false;
+        int searchFrom = 0;
+        while (searchFrom <= text.Length - candidate.Length)
+        {
+            int index = text.IndexOf(candidate, searchFrom, StringComparison.OrdinalIgnoreCase);
+            if (index < 0) return false;
+            int end = index + candidate.Length;
+            bool leftOk = index == 0 || !IsAsciiPathOrWordChar(text[index - 1]);
+            bool rightOk = end == text.Length || !IsRightTargetContinuation(text, end);
+            if (leftOk && rightOk) return true;
+            searchFrom = index + 1;
+        }
+        return false;
+    }
+
+    private static bool IsRightTargetContinuation(string text, int endIndex)
+    {
+        char next = text[endIndex];
+        // 允许句末标点 '.'，仅当 '.' 后仍紧跟 ASCII 路径/标识字符（如 ".bak"）时视为同一路径延伸。
+        if (next == '.')
+            return endIndex + 1 < text.Length && IsAsciiPathOrWordChar(text[endIndex + 1]);
+        return IsAsciiPathOrWordChar(next);
+    }
+
+    private static bool IsAsciiPathOrWordChar(char c) =>
+        c is (>= 'a' and <= 'z') or (>= 'A' and <= 'Z') or (>= '0' and <= '9') or '_' or '-' or '.' or '\\' or '/';
+
+    private static bool IsEvidenceNoteForDifferentTarget(
+        RemediationPreparationNote note,
+        string currentTarget,
+        IReadOnlyList<string> distinctTargets)
+    {
+        if (note.ReasonCode != ReasonCodes.EvidenceUnavailable || string.IsNullOrWhiteSpace(note.Detail))
+            return false;
+        if (NoteMentionsTarget(note.Detail, currentTarget))
+            return false;
+        foreach (string otherTarget in distinctTargets)
+        {
+            if (string.Equals(otherTarget, currentTarget, StringComparison.OrdinalIgnoreCase))
+                continue;
+            if (NoteMentionsTarget(note.Detail, otherTarget))
+                return true;
+        }
+        return false;
+    }
+
     internal static void MapOutcomes(RemediationBatchSession session)
     {
         Dictionary<string, List<(RemediationAction Action, int Batch)>> actionsByKey = new(StringComparer.OrdinalIgnoreCase);
@@ -431,6 +541,11 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             }
             list.Add(note);
         }
+        string[] distinctTargets = session.Targets
+            .Select(t => t.Target)
+            .Where(t => !string.IsNullOrWhiteSpace(t))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
         foreach (RemediationTargetOutcome target in session.Targets)
         {
             foreach (string key in target.RequiredActions)
@@ -446,8 +561,13 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             }
             RemediationTargetState state = target.ActionIds.Count == 0 ? RemediationTargetState.NotIncluded
                 : target.MissingActions.Count > 0 ? RemediationTargetState.PartiallyIncluded : RemediationTargetState.Ready;
-            RemediationPreparationNote[] relevant = notesByTarget.TryGetValue(target.Target, out List<RemediationPreparationNote>? targetNotes)
-                ? targetNotes.OrderBy(n => n.ReasonCode == ReasonCodes.ActionsNotIncluded ? 0 : 1).Take(5).ToArray()
+            RemediationPreparationNote[] relevant = state != RemediationTargetState.Ready &&
+                notesByTarget.TryGetValue(target.Target, out List<RemediationPreparationNote>? targetNotes)
+                ? targetNotes
+                    .Where(n => !IsEvidenceNoteForDifferentTarget(n, target.Target, distinctTargets))
+                    .OrderBy(n => n.ReasonCode == ReasonCodes.ActionsNotIncluded ? 0 : 1)
+                    .Take(5)
+                    .ToArray()
                 : [];
             string reason = state == RemediationTargetState.Ready ? ReasonCodes.PlanReady
                 : relevant.Length > 0 ? relevant[0].ReasonCode

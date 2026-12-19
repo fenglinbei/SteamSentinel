@@ -462,6 +462,34 @@ public sealed partial class ContentScanner
                 CanRemediate = physicalHost,
                 SuggestedActions = physicalHost ? [SuggestedActionKind.QuarantineFile] : [SuggestedActionKind.ReviewOnly]
             });
+        else
+        {
+            // 若当前节点未命中宿主证明且不在已知恶意 Core 哈希表中，尝试独立 Core 双因子静态证明。
+            bool knownMalwareCore = node.Sha256 is not null && _rules.KnownHashes.Any(rule =>
+                rule.Malware &&
+                rule.Id.StartsWith("STEAMALERT-CORE", StringComparison.OrdinalIgnoreCase) &&
+                rule.Sha256.Equals(node.Sha256, StringComparison.OrdinalIgnoreCase));
+            if (!knownMalwareCore && SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, _rules, context.Token) is { } coreProof)
+                context.Report.Findings.Add(new()
+                {
+                    RuleId = SteamAlertEmbeddedEvidence.StandaloneCoreRuleId,
+                    Category = FindingCategory.File,
+                    Severity = FindingSeverity.Critical,
+                    Score = 100,
+                    TitleText = MessageText.Create("Scan.ManagedEmbedded.Core.Title"),
+                    DescriptionText = MessageText.Create("Scan.ManagedEmbedded.Core.Description"),
+                    EvidenceText = MessageText.Create("Scan.ManagedEmbedded.Core.Evidence", coreProof.PayloadSha256),
+                    ReasonCode = SteamAlertEmbeddedEvidence.StandaloneCoreReasonCode,
+                    Target = node.OriginalTarget,
+                    Sha256 = node.Sha256,
+                    TargetSha256 = node.OriginalTargetSha256,
+                    ContentPath = node.DisplayPath,
+                    WorkshopId = context.WorkshopId,
+                    IsKnownMalware = false,
+                    CanRemediate = physicalHost,
+                    SuggestedActions = physicalHost ? [SuggestedActionKind.QuarantineFile] : [SuggestedActionKind.ReviewOnly]
+                });
+        }
         ManagedSteamAlertMatch match = ManagedSteamAlertInspector.Inspect(stream, context.Token);
         if (match == ManagedSteamAlertMatch.None) return;
         (string rule, MessageText title, MessageText description, MessageText evidence) = match switch

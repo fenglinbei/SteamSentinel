@@ -201,11 +201,12 @@ public static class SteamAlertInstallation
         return Environment.GetFolderPath(specialFolder);
     }
 
-    // 仅在显式提供测试目录映射或处于生产默认驻留根目录时展开声明式宿主机目录，确保隔离测试不受宿主机污染。
+    // 仅在显式提供测试目录映射或处于生产默认驻留/更新根目录时展开声明式宿主机目录，确保隔离测试不受宿主机污染。
     private static bool ShouldExpandHostDeclarativePaths(string residentDirectory, string? updaterDirectory,
         IReadOnlyDictionary<string, string>? folderOverrides) =>
         folderOverrides is not null ||
-        (updaterDirectory is null && RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory));
+        ((updaterDirectory is null || RelatedArtifactRelations.SamePath(updaterDirectory, UpdaterDirectory)) &&
+         RelatedArtifactRelations.SamePath(residentDirectory, ResidentDirectory));
 
     /// <summary>收集声明式家族展开后的驻留目录（仅限通过安全边界与重解析点校验的目录）。</summary>
     internal static IReadOnlyList<string> DeclarativeResidentDirectories(RuleSet? rules, string residentDirectory,
@@ -369,8 +370,8 @@ public static class SteamAlertInstallation
 
     internal static IEnumerable<Finding> InstalledPeers(IEnumerable<Finding> findings, IReadOnlyDictionary<string, HashRule> known,
         SteamLayout layout, string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null,
-        string? cachesDirectory = null) =>
-        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory));
+        string? cachesDirectory = null, RuleSet? rules = null) =>
+        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory, rules));
 
     // The system-only phase may finish before Workshop scanning. These paths are probes:
     // only a verified family component identity can add an action to the preview.
@@ -475,6 +476,34 @@ public static class SteamAlertInstallation
                 ContentDiscovery.IsWorkshopContentPath(path) && layout.WorkshopRoots.Any(root => ContentDiscovery.IsWithin(path, root)),
             _ => false
         };
+
+    /// <summary>
+    /// 判定 .exe 路径是否满足内嵌核心宿主绑定 Run/进程处置的安全路径边界；
+    /// 仅作为路径与自保护范围约束，绝不替代独立字节证明。
+    /// </summary>
+    public static bool IsEmbeddedBoundTargetPath(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path) ||
+            !ContentDiscovery.IsLocalSafePath(path) ||
+            !Validation.IsSafeExactTarget(path))
+            return false;
+        try
+        {
+            string full = Path.GetFullPath(path);
+            if (!Path.GetExtension(full).Equals(".exe", StringComparison.OrdinalIgnoreCase))
+                return false;
+            FileScopeSafetyResult safety = FileScopeSafety.EvaluatePath(full);
+            if (!safety.Allowed || safety.Sensitive)
+                return false;
+            return !FileScopeSafety.IsWithin(full, AppContext.BaseDirectory) &&
+                   !FileScopeSafety.IsWithin(full, AppPaths.MachineStateRoot) &&
+                   !FileScopeSafety.IsWithin(full, AppPaths.UserStateRoot);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
 
     public static bool IsInstalledResidentPath(string path, string residentDirectory, string? deskMateDirectory = null) =>
         IsInstalledResidentPath(path, residentDirectory, deskMateDirectory, rules: null, folderOverrides: null);

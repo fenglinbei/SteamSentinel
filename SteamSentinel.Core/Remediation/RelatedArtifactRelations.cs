@@ -56,7 +56,7 @@ public static class RelatedArtifactRelations
         finding.RuleId == SteamAlertEmbeddedEvidence.RuleId && finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode &&
         !finding.IsKnownMalware && finding.Score >= 100 && IsFileEvidence(finding) &&
         (finding.ContentPath is null || SamePath(finding.ContentPath, finding.Target)) &&
-        SteamAlertInstallation.IsInstalledResidentPath(finding.Target, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory);
+        SteamAlertInstallation.IsEmbeddedBoundTargetPath(finding.Target);
 
     /// <summary>Close only existing report edges. Live discovery and coverage notes belong to ExpandAsync.</summary>
     public static IReadOnlyList<Finding> SelectForPlan(IEnumerable<Finding> selected, IEnumerable<Finding> allFindings, RuleSet rules)

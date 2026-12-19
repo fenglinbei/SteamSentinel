@@ -111,10 +111,35 @@ internal static partial class Program
         RelatedArtifactScanner related = new(rules);
         Finding? verified = related.RegisterVerifiedFileFinding(path, hostHash, Source(path));
         Check("Embedded Core: association independently rechecks the physical host bytes", verified is { CanRemediate: true, IsKnownMalware: false });
-        Check("Embedded Core: installed location is required for entry closure",
-            verified is not null && RelatedArtifactRelations.SupportsBoundEntry(verified, resident) && !RelatedArtifactRelations.SupportsBoundEntry(Source(copy), resident));
+        string wceHost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WceStudents", "renamed.exe");
+        string localWceDir = Path.Combine(directory, "WceStudents");
+        Directory.CreateDirectory(localWceDir);
+        string localWceHost = Path.Combine(localWceDir, "renamed.exe");
+        File.Copy(path, localWceHost);
+        string systemExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "renamed.exe");
+        string programFilesExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "InertApp", "renamed.exe");
+        string nonExe = Path.Combine(downloads, "evidence.tmp");
+        File.Copy(path, nonExe);
+        string appBaseExe = Path.Combine(AppContext.BaseDirectory, "renamed.exe");
+        Check("Embedded Core: safe user .exe paths are eligible for entry closure while protected/non-exe paths remain rejected",
+            verified is not null &&
+            RelatedArtifactRelations.SupportsBoundEntry(verified, resident) &&
+            RelatedArtifactRelations.SupportsBoundEntry(Source(copy), resident) &&
+            RelatedArtifactRelations.SupportsBoundEntry(Source(localWceHost), resident) &&
+            !RelatedArtifactRelations.SupportsBoundEntry(Source(systemExe), resident) &&
+            !RelatedArtifactRelations.SupportsBoundEntry(Source(programFilesExe), resident) &&
+            !RelatedArtifactRelations.SupportsBoundEntry(Source(nonExe), resident) &&
+            SteamAlertInstallation.IsEmbeddedBoundTargetPath(path) &&
+            SteamAlertInstallation.IsEmbeddedBoundTargetPath(copy) &&
+            SteamAlertInstallation.IsEmbeddedBoundTargetPath(wceHost) &&
+            SteamAlertInstallation.IsEmbeddedBoundTargetPath(localWceHost) &&
+            !SteamAlertInstallation.IsEmbeddedBoundTargetPath(systemExe) &&
+            !SteamAlertInstallation.IsEmbeddedBoundTargetPath(programFilesExe) &&
+            !SteamAlertInstallation.IsEmbeddedBoundTargetPath(nonExe) &&
+            !SteamAlertInstallation.IsEmbeddedBoundTargetPath(appBaseExe));
         Check("Embedded Core: only direct commands bind to a host",
             BoundContentEvidence.IsDirectInvocation('"' + path + '"', path) &&
+            BoundContentEvidence.IsDirectInvocation('"' + copy + '"', copy) &&
             !BoundContentEvidence.IsDirectInvocation("cmd.exe /c echo " + '"' + path + '"', path) &&
             !BoundContentEvidence.IsDirectInvocation('"' + copy + '"', path));
         Finding? direct = related.CreateProcessAssociation(path, hostHash, path, hostHash, 54321, DateTimeOffset.UnixEpoch, resident);
@@ -123,8 +148,12 @@ internal static partial class Program
             direct is { CanRemediate: true, IsKnownMalware: false, ReasonCode: SteamAlertEmbeddedEvidence.ReasonCode } &&
             loaded is { CanRemediate: false, IsKnownMalware: false } && loaded.SuggestedActions.SequenceEqual([SuggestedActionKind.ReviewOnly]));
         related.RegisterVerifiedFileFinding(copy, hostHash, Source(copy));
-        Check("Embedded Core: an evidence copy cannot authorize stopping a process",
-            related.CreateProcessAssociation(copy, hostHash, copy, hostHash, 54323, DateTimeOffset.UnixEpoch, resident) is { CanRemediate: false });
+        related.RegisterVerifiedFileFinding(nonExe, hostHash, Source(nonExe));
+        Check("Embedded Core: byte-proven user-safe .exe outside fixed directory may stop itself, while protected/non-exe paths remain review-only",
+            related.CreateProcessAssociation(copy, hostHash, copy, hostHash, 54323, DateTimeOffset.UnixEpoch, resident) is
+                { CanRemediate: true, IsKnownMalware: false, ReasonCode: SteamAlertEmbeddedEvidence.ReasonCode } &&
+            related.CreateProcessAssociation(systemExe, hostHash, systemExe, hostHash, 54324, DateTimeOffset.UnixEpoch, resident) is null or { CanRemediate: false } &&
+            related.CreateProcessAssociation(nonExe, hostHash, nonExe, hostHash, 54325, DateTimeOffset.UnixEpoch, resident) is null or { CanRemediate: false });
         Check("Embedded Core: changed or fabricated source identity is refused",
             related.RegisterVerifiedFileFinding(path, new string('A', 64), Source(path, new string('A', 64))) is null);
 
@@ -162,6 +191,7 @@ internal static partial class Program
         await TestEmbeddedQuarantineRequestAsync(directory, host);
         TestXorLoadFromEmbeddedEvidence(core, coreHash);
         TestCrossVersionEmbeddedResourceProof();
+        await TestStandaloneCoreEvidenceAsync(directory);
     }
 
     private enum XorHostCase { ValidLoadFrom, ValidWithReaper, WrongKey, SkipXor, MutateAfterXor, DeleteBeforeLoadFrom, LeakBytesToHelper }
@@ -416,7 +446,12 @@ internal static partial class Program
     private static async Task TestEmbeddedBrokerBoundariesAsync(string directory, byte[] inertHost)
     {
         string resident = Path.Combine(directory, "scope", "SteamAlertDemo"), installed = Path.Combine(resident, "renamed.exe");
+        string wceHost = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "WceStudents", "renamed.exe");
         string other = Path.Combine(directory, "Downloads", "renamed.exe"), hash = Hashing.Sha256Bytes(inertHost);
+        string systemExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "renamed.exe");
+        string programFilesExe = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "InertVendor", "renamed.exe");
+        string nonExe = Path.Combine(directory, "Downloads", "renamed.tmp");
+        string appBaseExe = Path.Combine(AppContext.BaseDirectory, "renamed.exe");
         RemediationAction Action(RemediationActionType type = RemediationActionType.RemoveRegistryValue, string? path = null,
             string hive = "HKCU", string key = @"Software\Microsoft\Windows\CurrentVersion\Run", string? image = null,
             string? imageHash = null, bool known = false, bool risk = false, int score = 100) => new()
@@ -437,12 +472,21 @@ internal static partial class Program
                 UserSelectedRisk = risk
             };
         string command = '"' + installed + '"';
-        Check("Embedded Broker: independent proof still needs installed direct Run scope",
-            BrokerEngine.SupportsEmbeddedBoundAction(Action(), command, resident));
-        Check("Embedded Broker: independent proof still needs the same direct process image",
-            BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess), null, resident));
-        Check("Embedded Broker: evidence copies and arbitrary related hosts are excluded",
-            !BrokerEngine.SupportsEmbeddedBoundAction(Action(path: other), '"' + other + '"', resident) &&
+        string wceCommand = '"' + wceHost + '"';
+        string otherCommand = '"' + other + '"';
+        Check("Embedded Broker: safe user-path .exe hosts allow direct HKCU\\Run scope",
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(), command, resident) &&
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(path: wceHost), wceCommand, resident) &&
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(path: other), otherCommand, resident));
+        Check("Embedded Broker: safe user-path .exe hosts allow direct self StopProcess",
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess), null, resident) &&
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess, path: wceHost), null, resident) &&
+            BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess, path: other), null, resident));
+        Check("Embedded Broker: protected system paths, product directory and non-exe paths are strictly excluded",
+            new[] { systemExe, programFilesExe, nonExe, appBaseExe }.All(blocked =>
+                !BrokerEngine.SupportsEmbeddedBoundAction(Action(path: blocked), '"' + blocked + '"', resident) &&
+                !BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess, path: blocked), null, resident)));
+        Check("Embedded Broker: unrelated loading process and mismatched image hash remain excluded",
             !BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess, image: other), null, resident) &&
             !BrokerEngine.SupportsEmbeddedBoundAction(Action(RemediationActionType.StopProcess, imageHash: new string('B', 64)), null, resident));
         Check("Embedded Broker: HKLM, RunOnce and shell text do not inherit Run permission",
@@ -457,10 +501,10 @@ internal static partial class Program
             !BrokerEngine.SupportsEmbeddedBoundAction(Action(risk: true), command, resident) &&
             !BrokerEngine.SupportsEmbeddedBoundAction(Action(score: 99), command, resident));
         QuarantineRecord Record(string path, string? proof = SteamAlertEmbeddedEvidence.RuleId, string hive = "HKCU",
-            string key = @"Software\Microsoft\Windows\CurrentVersion\Run", string? saved = null, bool risk = false) => new()
+            string key = @"Software\Microsoft\Windows\CurrentVersion\Run", string? saved = null, bool risk = false, string? originalTarget = null) => new()
             {
                 Type = RemediationActionType.RemoveRegistryValue,
-                OriginalTarget = path,
+                OriginalTarget = originalTarget ?? path,
                 RelatedFilePath = path,
                 RelatedFileSha256 = hash,
                 VerifiedContentRuleId = proof,
@@ -473,11 +517,20 @@ internal static partial class Program
                 UserSelectedRisk = risk,
                 MutationConfirmed = true
             };
-        Check("Embedded Broker: trusted rollback shape preserves exact installed Run binding",
-            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed), resident));
-        Check("Embedded Broker: rollback rejects a moved target, missing proof and changed command",
-            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(other), resident) &&
+        Check("Embedded Broker: trusted rollback shape preserves exact safe user-path Run binding (plain path or original command)",
+            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed), resident) &&
+            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, originalTarget: command), resident) &&
+            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(wceHost), resident) &&
+            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(wceHost, originalTarget: wceCommand), resident) &&
+            BrokerEngine.SupportsEmbeddedRegistryRecord(Record(other), resident));
+        Check("Embedded Broker: rollback rejects tampered OriginalTarget, protected/non-exe paths, missing or standalone-core proof and changed command",
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, originalTarget: other), resident) &&
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, originalTarget: otherCommand), resident) &&
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(systemExe), resident) &&
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(programFilesExe), resident) &&
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(nonExe), resident) &&
             !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, proof: null), resident) &&
+            !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, proof: SteamAlertEmbeddedEvidence.StandaloneCoreRuleId), resident) &&
             !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, saved: "cmd.exe /c echo " + command), resident));
         Check("Embedded Broker: rollback cannot change authority into another registry scope or user risk",
             !BrokerEngine.SupportsEmbeddedRegistryRecord(Record(installed, hive: "HKLM"), resident) &&
@@ -661,6 +714,161 @@ internal static partial class Program
         Check("Embedded Core 跨版本证明: 缺少 Run(string) 入口时即使内嵌 2 个已知恶意组件也必须返回 null",
             Inspect(EmbeddedHostFixture(missingRunCore), componentRules) is null &&
             Inspect(XorEmbeddedHostFixture(missingRunCore, key, XorHostCase.ValidLoadFrom), componentRules) is null);
+    }
+
+    private static async Task TestStandaloneCoreEvidenceAsync(string directory)
+    {
+        byte[] comp1 = Encoding.UTF8.GetBytes("STEAMALERT-STEAMWRAP-20261201-STANDALONE-" + new string('X', 96));
+        byte[] comp2 = Encoding.UTF8.GetBytes("STEAMALERT-LNKSETUP-20261201-STANDALONE-" + new string('Y', 96));
+        byte[] benign = Encoding.UTF8.GetBytes("INERT-STANDALONE-BENIGN-" + new string('Z', 110));
+        string h1 = Hashing.Sha256Bytes(comp1);
+        string h2 = Hashing.Sha256Bytes(comp2);
+
+        RuleSet componentRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "STEAMALERT-STEAMWRAP-20261201", Sha256 = h1, Malware = true, Severity = FindingSeverity.Critical },
+                new() { Id = "STEAMALERT-LNKSETUP-20261201", Sha256 = h2, Malware = true, Severity = FindingSeverity.Critical }
+            ]
+        };
+
+        static SteamAlertEmbeddedProof? InspectCore(byte[] bytes, RuleSet rules)
+        {
+            using MemoryStream stream = new(bytes);
+            return SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, rules);
+        }
+
+        byte[] validCore = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1), ("LnkSetup.exe", comp2));
+        string coreHash = Hashing.Sha256Bytes(validCore);
+        SteamAlertEmbeddedProof? proof = InspectCore(validCore, componentRules);
+        Check("Standalone Core: 唯一 Run(string) + >=2 个已知恶意内嵌组件通过双因子静态证明",
+            proof is { RuleId: SteamAlertEmbeddedEvidence.StandaloneCoreRuleId, ResourceName: "" } &&
+            proof.PayloadSha256 == coreHash && proof.EntryPointToken != 0);
+
+        using (MemoryStream positioned = new(validCore))
+        {
+            positioned.Position = 17;
+            bool ok = SteamAlertEmbeddedEvidence.InspectStandaloneCore(positioned, componentRules) is not null;
+            bool cancelled = false;
+            try { SteamAlertEmbeddedEvidence.InspectStandaloneCore(positioned, componentRules, new CancellationToken(true)); }
+            catch (OperationCanceledException) { cancelled = true; }
+            Check("Standalone Core: 保留流位置并正确传播取消异常", ok && cancelled && positioned.Position == 17);
+        }
+
+        byte[] missingRunCore = CrossVersionCoreFixture(includeRun: false, ("steamwrap.exe", comp1), ("LnkSetup.exe", comp2));
+        byte[] onlyOneComp = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1));
+        byte[] oneCompOneBenign = CrossVersionCoreFixture(includeRun: true, ("steamwrap.exe", comp1), ("benign.bin", benign));
+        byte[] duplicateComp = CrossVersionCoreFixture(includeRun: true, ("dup1.exe", comp1), ("dup2.exe", comp1));
+        byte[] nonMz = Encoding.ASCII.GetBytes(new string('N', 256));
+        RuleSet nonMalwareRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "STEAMALERT-STEAMWRAP-20261201", Sha256 = h1, Malware = false },
+                new() { Id = "STEAMALERT-LNKSETUP-20261201", Sha256 = h2, Malware = false }
+            ]
+        };
+        RuleSet nonWhitelistRules = new()
+        {
+            KnownHashes =
+            [
+                new() { Id = "OTHER-COMPONENT-1", Sha256 = h1, Malware = true },
+                new() { Id = "OTHER-COMPONENT-2", Sha256 = h2, Malware = true }
+            ]
+        };
+        Check("Standalone Core: 缺少入口、不足 2 个不同已知恶意组件、非 MZ、截断或超限均返回 null",
+            InspectCore(missingRunCore, componentRules) is null &&
+            InspectCore(onlyOneComp, componentRules) is null &&
+            InspectCore(oneCompOneBenign, componentRules) is null &&
+            InspectCore(duplicateComp, componentRules) is null &&
+            InspectCore(validCore, nonMalwareRules) is null &&
+            InspectCore(validCore, nonWhitelistRules) is null &&
+            InspectCore(validCore[..64], componentRules) is null &&
+            InspectCore(nonMz, componentRules) is null &&
+            InspectCore(new byte[checked((int)SteamAlertEmbeddedEvidence.MaximumBytes + 1)], componentRules) is null);
+
+        string coreDir = Path.Combine(directory, "standalone-core-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(coreDir);
+        string coreTmp = Path.Combine(coreDir, "rebuilt_core.tmp");
+        string coreZip = Path.Combine(coreDir, "standalone.zip");
+        await File.WriteAllBytesAsync(coreTmp, validCore);
+        using (ZipArchive archive = ZipFile.Open(coreZip, ZipArchiveMode.Create))
+        using (Stream member = archive.CreateEntry("core.tmp").Open())
+            member.Write(validCore);
+
+        ScanReport scan = await new ScanCoordinator(componentRules, new SteamLayout()).RunAsync(new ScanOptions
+        {
+            Mode = ScanMode.Custom,
+            IncludeSystem = false,
+            IncludeSteam = false,
+            IncludeWorkshop = false,
+            UseAmsi = false,
+            InspectArchives = true,
+            InspectDeepSignatures = false,
+            CustomRoots = [coreDir]
+        });
+        Finding[] coreFindings = scan.Findings.Where(f => f.RuleId == SteamAlertEmbeddedEvidence.StandaloneCoreRuleId).ToArray();
+        Finding? looseCore = coreFindings.FirstOrDefault(f => f.Target == coreTmp);
+        Finding? zippedCore = coreFindings.FirstOrDefault(f => f.Target == coreZip);
+        Check("Standalone Core: 改后缀 .tmp 的独立 PE 产出可处置 STEAMALERT-CORE-VERIFIED 检出，压缩包内成员保持 ReviewOnly",
+            looseCore is
+            {
+                ReasonCode: SteamAlertEmbeddedEvidence.StandaloneCoreReasonCode,
+                Severity: FindingSeverity.Critical,
+                Score: 100,
+                IsKnownMalware: false,
+                CanRemediate: true
+            } &&
+            looseCore.Sha256 == coreHash && looseCore.TargetSha256 == coreHash &&
+            looseCore.SuggestedActions.SequenceEqual([SuggestedActionKind.QuarantineFile]) &&
+            zippedCore is { CanRemediate: false } &&
+            zippedCore.SuggestedActions.SequenceEqual([SuggestedActionKind.ReviewOnly]));
+
+        if (looseCore is not null)
+        {
+            RemediationPlan plan = await new RemediationPlanBuilder(componentRules).BuildAsync([looseCore], false, requestExplicitFileTargets: true);
+            RemediationAction action = plan.Actions.Single();
+            BrokerEngine.ValidateContentEvidenceRequestShape(plan);
+            Check("Standalone Core: 规划层生成带 STEAMALERT-CORE-VERIFIED 证明的隔离动作并纳入家族链",
+                action.Type == RemediationActionType.QuarantineFile &&
+                action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.StandaloneCoreRuleId &&
+                RemediationDependencies.IsSteamAlertChainAction(action));
+
+            string fakeExe = Path.Combine(coreDir, "core.exe");
+            Finding exeCoreFinding = new()
+            {
+                RuleId = SteamAlertEmbeddedEvidence.StandaloneCoreRuleId,
+                ReasonCode = SteamAlertEmbeddedEvidence.StandaloneCoreReasonCode,
+                Category = FindingCategory.File,
+                Target = fakeExe,
+                ContentPath = fakeExe,
+                Sha256 = coreHash,
+                TargetSha256 = coreHash,
+                CanRemediate = true,
+                Score = 100,
+                Severity = FindingSeverity.Critical,
+                SuggestedActions = [SuggestedActionKind.QuarantineFile]
+            };
+            Check("Standalone Core: StandaloneCoreRuleId 不授予绑定 Run/StopProcess 权限",
+                !RelatedArtifactRelations.SupportsBoundEntry(looseCore, coreDir) &&
+                !RelatedArtifactRelations.SupportsBoundEntry(exeCoreFinding, coreDir) &&
+                !BrokerEngine.SupportsEmbeddedRegistryRecord(new QuarantineRecord
+                {
+                    Type = RemediationActionType.RemoveRegistryValue,
+                    OriginalTarget = fakeExe,
+                    RelatedFilePath = fakeExe,
+                    RelatedFileSha256 = coreHash,
+                    VerifiedContentRuleId = SteamAlertEmbeddedEvidence.StandaloneCoreRuleId,
+                    RegistryHive = "HKCU",
+                    RegistryView = "Default",
+                    RegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run",
+                    RegistryValueName = "inert-standalone",
+                    RegistryValueData = '"' + fakeExe + '"',
+                    RegistryValueKind = (int)RegistryValueKind.String,
+                    MutationConfirmed = true
+                }, coreDir));
+        }
     }
 
     private static byte[] CrossVersionCoreFixture(bool includeRun, params (string Name, byte[] Payload)[] resources)

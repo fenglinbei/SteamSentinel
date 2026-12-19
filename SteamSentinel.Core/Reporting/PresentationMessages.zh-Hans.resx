@@ -11912,6 +11912,9 @@ DER SHA-256：{3}
   <data name="Scan.ManagedEmbedded.Host.Title" xml:space="preserve"><value>宿主入口加载已知恶意 SteamAlert 内嵌载荷</value></data>
   <data name="Scan.ManagedEmbedded.Host.Description" xml:space="preserve"><value>静态检查确认：宿主入口从自身资源读取已知恶意 Core 的完整字节，复制后加载同一字节数组，并调用该载荷的入口。此确认基于内嵌载荷身份和可追踪的加载调用关系，不代表整个宿主文件已在哈希名单中。</value></data>
   <data name="Scan.ManagedEmbedded.Host.Evidence" xml:space="preserve"><value>已绑定资源：{0}；内嵌载荷 SHA-256：{1}。</value></data>
+  <data name="Scan.ManagedEmbedded.Core.Title" xml:space="preserve"><value>独立文件已确认为恶意 SteamAlert 核心载荷</value></data>
+  <data name="Scan.ManagedEmbedded.Core.Description" xml:space="preserve"><value>静态双因子检查确认该独立 .NET 程序集具备唯一的公开静态 SteamAlertCore.Core.Run(string) 入口，且精确命中已知核心载荷哈希或内嵌至少 2 个不同的已确认 SteamAlert 家族组件资源。此判定仅确认文件自身为恶意核心载荷，不授予自启动项或进程终止绑定权限。</value></data>
+  <data name="Scan.ManagedEmbedded.Core.Evidence" xml:space="preserve"><value>已核验独立核心载荷 SHA-256：{0}。</value></data>
   <data name="RemediationMode.UnresolvedSource" xml:space="preserve"><value>仍有可疑来源未处置，可能再次修改 Steam。脚本修复成功不表示这些来源已清除。</value></data>
   <data name="SteamConfig.Verified" xml:space="preserve"><value>该项 Steam 配置已恢复并复核；仍需复扫确认可疑来源。</value></data>
   <data name="SteamConfig.VerificationUnavailable" xml:space="preserve"><value>无法确认该项 Steam 配置保持修复后的状态，请重新扫描。</value></data>

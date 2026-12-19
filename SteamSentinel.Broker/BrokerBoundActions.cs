@@ -148,14 +148,14 @@ internal sealed partial class BrokerEngine
         proof is "HEUR-STEAM-UI-PATCHER" or "HEUR-STEAM-TOKEN-STEALER" or "HEUR-STEAM-CREDENTIAL-PLUGIN" ||
         proof == SteamAlertEmbeddedEvidence.RuleId && SupportsEmbeddedBoundAction(action, command) &&
         PathsEquivalent(finalPath, action.RelatedFilePath!) &&
-        SteamAlertInstallation.IsInstalledResidentPath(finalPath, SteamAlertInstallation.ResidentDirectory);
+        SteamAlertInstallation.IsEmbeddedBoundTargetPath(finalPath);
 
     // This is an additional scope gate after independent byte proof, never authority on its own.
     internal static bool SupportsEmbeddedBoundAction(RemediationAction action, string? command, string? residentDirectory = null, string? deskMateDirectory = null)
     {
         if (action.UserSelectedRisk || action.IsKnownMalware || action.ConfidenceScore != 100 ||
             action.RelatedFilePath is not { } path || !Validation.IsSafeExactTarget(path) ||
-            !SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory) ||
+            !SteamAlertInstallation.IsEmbeddedBoundTargetPath(path) ||
             !Validation.IsHexSha256(action.RelatedFileSha256)) return false;
         return action.Type switch
         {
@@ -175,11 +175,13 @@ internal sealed partial class BrokerEngine
         !record.UserSelectedRisk && record.Type == RemediationActionType.RemoveRegistryValue &&
         record.VerifiedContentRuleId == SteamAlertEmbeddedEvidence.RuleId &&
         record.RelatedFilePath is { } path && Validation.IsSafeExactTarget(path) &&
-        SteamAlertInstallation.IsInstalledResidentPath(path, residentDirectory ?? SteamAlertInstallation.ResidentDirectory, deskMateDirectory) &&
+        SteamAlertInstallation.IsEmbeddedBoundTargetPath(path) &&
         Validation.IsHexSha256(record.RelatedFileSha256) && IsEmbeddedRunKey(record.RegistryHive, record.RegistryView, record.RegistryKey) &&
         !string.IsNullOrWhiteSpace(record.RegistryValueName) &&
         record.RegistryValueKind is (int)RegistryValueKind.String or (int)RegistryValueKind.ExpandString &&
-        record.RegistryValueData is { } command && BoundContentEvidence.IsDirectInvocation(command, path);
+        record.RegistryValueData is { } command && BoundContentEvidence.IsDirectInvocation(command, path) &&
+        // BrokerEngine 写入 RemoveRegistryValue 记录时 OriginalTarget 为原始命令串（可能含引号）；兼容纯路径与原命令串两种合法形式，阻止篡改目标。
+        (PathsEquivalent(record.OriginalTarget, path) || string.Equals(record.OriginalTarget, command, StringComparison.Ordinal));
 
     internal static void RequireTaskSnapshotHash(string actual, string? expected)
     {
@@ -200,7 +202,8 @@ internal sealed partial class BrokerEngine
             await VerifyHandoffQuarantineRecordAsync(record, manifest, token);
             return;
         }
-        if (record.VerifiedContentRuleId == SteamAlertEmbeddedEvidence.RuleId && record.Type == RemediationActionType.QuarantineFile)
+        if (record.VerifiedContentRuleId is SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId &&
+            record.Type == RemediationActionType.QuarantineFile)
         {
             await VerifyEmbeddedQuarantineRecordAsync(record, token);
             return;
@@ -215,7 +218,8 @@ internal sealed partial class BrokerEngine
             await VerifySteamConfigurationRecordedContentAsync(record, token);
             return;
         }
-        if (record.VerifiedContentRuleId == SteamAlertEmbeddedEvidence.RuleId && !SupportsEmbeddedRegistryRecord(record))
+        if (record.VerifiedContentRuleId is SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId &&
+            !SupportsEmbeddedRegistryRecord(record))
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerBoundActions.VerifyRecordedContentAsync.03"), sourceText => new InvalidDataException(sourceText));
         if (!HasHeuristicRecord(record)) return;
         // Reprove the protected manifest claim from actual original or same-incident quarantine bytes.

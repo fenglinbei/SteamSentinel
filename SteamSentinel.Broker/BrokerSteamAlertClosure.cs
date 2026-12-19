@@ -46,7 +46,7 @@ internal sealed partial class BrokerEngine
         if (duringExecution)
         {
             if (_result is null || _result.PlanId != plan.PlanId ||
-                _result.PlanIdentitySha256 != RemediationPlanIdentity.Fingerprint(plan)) throw WatchdogClosureFailure();
+                _result.PlanIdentitySha256 != RemediationPlanIdentity.Fingerprint(plan)) throw WatchdogClosureFailure("closure.plan_identity_mismatch");
             completed.UnionWith(_result.Actions.Where(result => result.Success && result.ExecutionStatus == RemediationExecutionStatus.Succeeded)
                 .Select(result => result.ActionId));
         }
@@ -94,12 +94,12 @@ internal sealed partial class BrokerEngine
                 hashOverride: hashOverride);
             if (current is null)
             {
-                if (!WasQuarantined(path, expected)) throw WatchdogClosureFailure();
+                if (!WasQuarantined(path, expected)) throw WatchdogClosureFailure("closure.claim_missing");
                 scopeSeeds[path] = expected; // A successful action in this run is still an established installation seed.
                 if (isEmbeddedClaim) embeddedSeedPaths.Add(path);
                 continue;
             }
-            if (!expected.Equals(current.Hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
+            if (!expected.Equals(current.Hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure("closure.claim_hash_mismatch");
             reads[path] = current with { Content = null };
             if (SteamAlertInstallation.IsFamilyHash(current.Hash, familyRules))
             {
@@ -109,14 +109,14 @@ internal sealed partial class BrokerEngine
             {
                 // 声明了内嵌证据的宿主必须由 Broker 独立重新证明字节，绝不信任计划文本声明。
                 if (current.Content is null || !TryVerifyEmbeddedPayload(current.Content, embeddedRules))
-                    throw WatchdogClosureFailure();
+                    throw WatchdogClosureFailure("closure.embedded_proof_failed");
                 identities[path] = current.Hash;
                 embeddedPayloadPaths.Add(path);
                 embeddedSeedPaths.Add(path);
             }
             else
             {
-                throw WatchdogClosureFailure();
+                throw WatchdogClosureFailure("closure.claim_invalid");
             }
             scopeSeeds[path] = current.Hash;
         }
@@ -149,7 +149,7 @@ internal sealed partial class BrokerEngine
                 if (current.Length > SteamAlertEmbeddedEvidence.MaximumBytes ||
                     current.Content is null ||
                     !TryVerifyEmbeddedPayload(current.Content, embeddedRules))
-                    throw WatchdogClosureFailure();
+                    throw WatchdogClosureFailure("closure.resident_unknown_payload");
                 identities[fullPath] = current.Hash;
                 embeddedPayloadPaths.Add(fullPath);
                 continue;
@@ -173,9 +173,9 @@ internal sealed partial class BrokerEngine
         {
             string path = action.Type == RemediationActionType.StopHostProcess ? action.RelatedFilePath ?? string.Empty : action.Target;
             string? hash = action.Type == RemediationActionType.StopHostProcess ? action.RelatedFileSha256 : action.ExpectedSha256;
-            if (!FileScopeSafety.IsLocalFilePath(path) || !Validation.IsHexSha256(hash)) throw WatchdogClosureFailure();
+            if (!FileScopeSafety.IsLocalFilePath(path) || !Validation.IsHexSha256(hash)) throw WatchdogClosureFailure("closure.handoff_invalid");
             path = Path.GetFullPath(path);
-            if (handoffClaims.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
+            if (handoffClaims.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure("closure.handoff_invalid");
             handoffClaims[path] = hash!;
         }
         IReadOnlyList<PowerShellScriptHostSnapshot> cmdHosts = inspectRuntime || handoffClaims.Count > 0
@@ -186,7 +186,7 @@ internal sealed partial class BrokerEngine
             if (host.IsReadable && SteamAlertUpdateHandoff.IsTrustedImagePath(host.ImagePath) &&
                 SteamAlertUpdateHandoff.TryParseCommandLine(host.CommandLine, out string? script) &&
                 (inspectRuntime || handoffClaims.ContainsKey(script))) handoffCandidates.Add(script);
-        if (handoffCandidates.Count > MaximumClosureHandoffs) throw WatchdogClosureFailure();
+        if (handoffCandidates.Count > MaximumClosureHandoffs) throw WatchdogClosureFailure("closure.script_limit_or_path");
         List<SteamAlertUpdateHandoffProof> handoffs = [];
         foreach (string script in handoffCandidates)
         {
@@ -195,18 +195,18 @@ internal sealed partial class BrokerEngine
             if (current is null)
             {
                 if (selected && !WasQuarantined(script, expected!) || cmdHosts.Any(host => host.IsReadable && SteamAlertUpdateHandoff.TryParseCommandLine(host.CommandLine, out string? path) &&
-                    PathsEquivalent(path, script))) throw WatchdogClosureFailure();
+                    PathsEquivalent(path, script))) throw WatchdogClosureFailure("closure.handoff_invalid");
                 continue;
             }
-            if (selected && !current.Hash.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
+            if (selected && !current.Hash.Equals(expected, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure("closure.claim_hash_mismatch");
             if (!SteamAlertUpdateHandoff.TryParse(current.Content!, script, out SteamAlertUpdateHandoffDescriptor? descriptor))
             {
-                if (selected || ReferencesClosurePaths(current.Content!, identities.Keys.Concat(scopeSeeds.Keys))) throw WatchdogClosureFailure();
+                if (selected || ReferencesClosurePaths(current.Content!, identities.Keys.Concat(scopeSeeds.Keys))) throw WatchdogClosureFailure("closure.handoff_invalid");
                 continue; // A readable, unrelated temporary CMD is not evidence of this installation.
             }
             if (!IsSteamAlertHandoffInScope(descriptor, scopeSeeds, scope, _steamLayout, embeddedSeedPaths))
             {
-                if (selected) throw WatchdogClosureFailure();
+                if (selected) throw WatchdogClosureFailure("closure.handoff_invalid");
                 continue;
             }
             long repeatedBytes = current.Length;
@@ -218,29 +218,46 @@ internal sealed partial class BrokerEngine
                 if (file is null) continue;
                 repeatedBytes += file.Length;
                 AddSteamAlertClosureIdentity(identities, payload, file.Hash, familyRules);
-                if (SteamAlertInstallation.RoleForHash(file.Hash, familyRules) != SteamAlertWatchdog.PayloadRole) throw WatchdogClosureFailure();
+                if (SteamAlertInstallation.RoleForHash(file.Hash, familyRules) != SteamAlertWatchdog.PayloadRole) throw WatchdogClosureFailure("closure.resident_unknown_payload");
             }
             bytes += repeatedBytes; // VerifyAsync independently rereads the script and payload bytes.
-            if (bytes > MaximumClosureBytes) throw WatchdogClosureFailure();
+            if (bytes > MaximumClosureBytes) throw WatchdogClosureFailure("closure.script_limit_or_path");
             SteamAlertUpdateHandoffProof proof = SteamAlertUpdateHandoff.VerifyAsync(script, current.Hash).GetAwaiter().GetResult()
-                ?? throw WatchdogClosureFailure();
+                ?? throw WatchdogClosureFailure("closure.handoff_invalid");
             if (proof.Descriptor != descriptor || proof.Payloads.Any(payload =>
                 !identities.TryGetValue(payload.Path, out string? observed) || !observed.Equals(payload.Sha256, StringComparison.OrdinalIgnoreCase)))
-                throw WatchdogClosureFailure();
+                throw WatchdogClosureFailure("closure.handoff_invalid");
             handoffs.Add(proof);
         }
         RequireSteamAlertCoverage(plan, identities, hosts, completed, scopeSeeds, embeddedPayloadPaths, familyRules);
         RequireSteamAlertHandoffCoverage(plan, handoffs, cmdHosts, completed, handoffClaims.Keys.ToArray(), familyRules);
 
-        if (!inspectRuntime && handoffs.Count == 0) return; // Quarantining offline samples does not inspect unrelated live installations.
+        string windowsRoot = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
+        bool CanEnforceEmbedded(string path, string hash) =>
+            SteamAlertInstallation.IsEmbeddedBoundTargetPath(path) &&
+            !IsWithin(path, windowsRoot) &&
+            (testEnvironment is not null || IsAllowedFileTarget(path, hash));
+        bool hasBoundEmbeddedSeed = embeddedSeedPaths.Any(path =>
+            CanEnforceEmbedded(path, scopeSeeds.GetValueOrDefault(path, string.Empty)));
+        bool checkEmbeddedRuntimeOnly = !inspectRuntime && handoffs.Count == 0 && hasBoundEmbeddedSeed;
+        if (!inspectRuntime && handoffs.Count == 0 && !checkEmbeddedRuntimeOnly) return; // Quarantining offline samples does not inspect unrelated live installations.
         Dictionary<string, string> established = new(scopeSeeds, StringComparer.OrdinalIgnoreCase);
         foreach ((string path, string hash) in identities) established[path] = hash;
+        HashSet<string> allEmbeddedPaths = new(embeddedPayloadPaths, StringComparer.OrdinalIgnoreCase);
+        allEmbeddedPaths.UnionWith(embeddedSeedPaths);
+        // 仅含非固定目录内嵌宿主时，仅对内嵌宿主自身做活进程与 HKCU\Run 闭合检查，不扩大到脚本宿主或固定目录枚举。
+        IReadOnlyDictionary<string, string> runtimeTargets = checkEmbeddedRuntimeOnly
+            ? established
+                .Where(pair => !SteamAlertInstallation.IsFamilyHash(pair.Value, familyRules) &&
+                    IsEmbeddedPath(pair.Key, allEmbeddedPaths) &&
+                    CanEnforceEmbedded(pair.Key, pair.Value))
+                .ToDictionary(pair => pair.Key, pair => pair.Value, StringComparer.OrdinalIgnoreCase)
+            : established;
         if (testEnvironment?.SkipLiveProcessProbe != true)
         {
-            foreach ((string path, string hash) in established.Where(pair =>
+            foreach ((string path, string hash) in runtimeTargets.Where(pair =>
                 SteamAlertInstallation.RoleForHash(pair.Value, familyRules) == SteamAlertWatchdog.PayloadRole ||
-                (embeddedPayloadPaths.Contains(pair.Key) || embeddedSeedPaths.Contains(pair.Key)) &&
-                pair.Key.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)))
+                IsEmbeddedPath(pair.Key, allEmbeddedPaths) && CanEnforceEmbedded(pair.Key, pair.Value)))
             {
                 // Same path, even if the image has since been replaced, requires a new preview.
                 // Process names only bound enumeration; path/start time supply the identity.
@@ -255,27 +272,28 @@ internal sealed partial class BrokerEngine
                         if (!PowerShellScriptHost.TryReadProcessImage(pid, out string? imagePath, out DateTimeOffset started, out bool exited, out bool isProtectedSystemProcess))
                         {
                             if (exited || isProtectedSystemProcess) continue;
-                            throw WatchdogClosureFailure();
+                            throw WatchdogClosureFailure("closure.live_process_unreadable");
                         }
                         if (!PathsEquivalent(imagePath ?? string.Empty, path)) continue;
                         if (!plan.Actions.Any(action => action.Type == RemediationActionType.StopProcess && !completed.Contains(action.ActionId) &&
                             action.ProcessId == pid && action.ProcessStartedAtUtc == started &&
                             PathsEquivalent(action.Target, path) && string.Equals(action.ExpectedSha256, hash, StringComparison.OrdinalIgnoreCase)))
-                            throw WatchdogClosureFailure();
+                            throw WatchdogClosureFailure("closure.live_process_uncovered");
                     }
                 }
                 finally { foreach (Process process in processes) process.Dispose(); }
             }
         }
-        RequireSteamAlertRunCoverage(plan, established, completed, testEnvironment is null ? null : testEnvironment.RunEntries ?? [], familyRules);
+        RequireSteamAlertRunCoverage(plan, runtimeTargets, completed, testEnvironment is null ? null : testEnvironment.RunEntries ?? [],
+            familyRules, allEmbeddedPaths, CanEnforceEmbedded);
 
         void AddClaim(string path, string hash)
         {
-            if (!FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure();
+            if (!FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure("closure.claim_invalid");
             path = Path.GetFullPath(path);
-            if (claims.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
+            if (claims.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure("closure.claim_invalid");
             claims[path] = hash;
-            if (claims.Count > 64) throw WatchdogClosureFailure();
+            if (claims.Count > 64) throw WatchdogClosureFailure("closure.claim_invalid");
         }
 
         bool WasQuarantined(string path, string hash) => plan.Actions.Any(action => completed.Contains(action.ActionId) &&
@@ -332,16 +350,16 @@ internal sealed partial class BrokerEngine
             {
                 IReadOnlyList<string> scripts = enumerateScripts(directory);
                 count += scripts.Count;
-                if (count > MaximumClosureScripts) throw WatchdogClosureFailure();
+                if (count > MaximumClosureScripts) throw WatchdogClosureFailure("closure.script_limit_or_path");
                 foreach (string script in scripts)
                 {
                     if (!FileScopeSafety.IsLocalFilePath(script) || !Path.GetExtension(script).Equals(".ps1", StringComparison.OrdinalIgnoreCase) ||
-                        !PathsEquivalent(Path.GetDirectoryName(script) ?? string.Empty, directory)) throw WatchdogClosureFailure();
+                        !PathsEquivalent(Path.GetDirectoryName(script) ?? string.Empty, directory)) throw WatchdogClosureFailure("closure.script_limit_or_path");
                     candidates.Add(Path.GetFullPath(script));
                 }
             }
         }
-        if (candidates.Count > MaximumClosureFiles) throw WatchdogClosureFailure();
+        if (candidates.Count > MaximumClosureFiles) throw WatchdogClosureFailure("closure.script_limit_or_path");
         return new(installed, resident, updater, candidates.ToArray(), deskMate, caches, familyRules, folderOverrides);
     }
 
@@ -349,9 +367,9 @@ internal sealed partial class BrokerEngine
         RuleSet? familyRules = null)
     {
         if (hash is null) return; // Only a positively established missing file reaches this branch.
-        if (!SteamAlertInstallation.IsFamilyHash(hash, familyRules) || !FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure();
+        if (!SteamAlertInstallation.IsFamilyHash(hash, familyRules) || !FileScopeSafety.IsLocalFilePath(path)) throw WatchdogClosureFailure("closure.resident_unknown_payload");
         path = Path.GetFullPath(path);
-        if (identities.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure();
+        if (identities.TryGetValue(path, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase)) throw WatchdogClosureFailure("closure.claim_hash_mismatch");
         identities[path] = hash;
     }
 
@@ -384,7 +402,7 @@ internal sealed partial class BrokerEngine
             if (current.Content is not null && TryVerifyEmbeddedPayload(current.Content, embeddedRules))
             {
                 if (identities.TryGetValue(fullPath, out string? previous) && !previous.Equals(current.Hash, StringComparison.OrdinalIgnoreCase))
-                    throw WatchdogClosureFailure();
+                    throw WatchdogClosureFailure("closure.claim_hash_mismatch");
                 identities[fullPath] = current.Hash;
                 embeddedPayloadPaths?.Add(fullPath);
             }
@@ -400,12 +418,12 @@ internal sealed partial class BrokerEngine
 
     private static IReadOnlyList<string> EnumerateClosureFiles(string directory, string pattern, int maximum)
     {
-        if (!FileScopeSafety.IsLocalFilePath(directory) || Validation.ContainsReparsePoint(directory)) throw WatchdogClosureFailure();
+        if (!FileScopeSafety.IsLocalFilePath(directory) || Validation.ContainsReparsePoint(directory)) throw WatchdogClosureFailure("closure.script_limit_or_path");
         try
         {
-            if ((File.GetAttributes(directory) & FileAttributes.Directory) == 0) throw WatchdogClosureFailure();
+            if ((File.GetAttributes(directory) & FileAttributes.Directory) == 0) throw WatchdogClosureFailure("closure.script_limit_or_path");
             string[] paths = Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly).Take(maximum + 1).ToArray();
-            if (paths.Length > maximum) throw WatchdogClosureFailure();
+            if (paths.Length > maximum) throw WatchdogClosureFailure("closure.script_limit_or_path");
             return paths;
         }
         catch (FileNotFoundException) { return []; }
@@ -415,12 +433,12 @@ internal sealed partial class BrokerEngine
     private static ClosureFileRead? ReadClosureFile(string path, int maximum, bool content, ref long bytes,
         int? contentIfPeUpToBytes = null, int? contentUpToBytes = null, Func<string, string?>? hashOverride = null)
     {
-        if (!FileScopeSafety.IsLocalFilePath(path) || Validation.ContainsReparsePoint(path)) throw WatchdogClosureFailure();
+        if (!FileScopeSafety.IsLocalFilePath(path) || Validation.ContainsReparsePoint(path)) throw WatchdogClosureFailure("closure.script_limit_or_path");
         try
         {
             using FileStream input = new(path, FileMode.Open, FileAccess.Read, FileShare.Read);
             FileScopeSafety.ValidateHandlePath(input.SafeFileHandle, path);
-            if (input.Length > maximum || input.Length > MaximumClosureBytes - bytes) throw WatchdogClosureFailure();
+            if (input.Length > maximum || input.Length > MaximumClosureBytes - bytes) throw WatchdogClosureFailure("closure.script_limit_or_path");
             bytes += input.Length;
             bool readContent = content || (contentUpToBytes is int maxContent && input.Length <= maxContent);
             byte[]? data = null;
@@ -519,10 +537,10 @@ internal sealed partial class BrokerEngine
         IReadOnlySet<string>? embeddedPayloadPaths = null,
         RuleSet? familyRules = null)
     {
-        if (identities.Count > 64 || hosts.Count > 256) throw WatchdogClosureFailure();
+        if (identities.Count > 64 || hosts.Count > 256) throw WatchdogClosureFailure("closure.script_limit_or_path");
         if (embeddedPayloadPaths is not null &&
             (embeddedPayloadPaths.Count > 64 || embeddedPayloadPaths.Any(path => !identities.Keys.Any(key => PathsEquivalent(key, path)))))
-            throw WatchdogClosureFailure();
+            throw WatchdogClosureFailure("closure.embedded_proof_failed");
         Dictionary<string, string> bindings = new(StringComparer.OrdinalIgnoreCase);
         if (historicalBindings is not null)
             foreach ((string path, string hash) in historicalBindings) bindings[path] = hash;
@@ -535,7 +553,7 @@ internal sealed partial class BrokerEngine
             if (!plan.Actions.Any(action => action.Type == RemediationActionType.QuarantineFile && completed?.Contains(action.ActionId) != true &&
                 PathsEquivalent(action.Target, path) && string.Equals(action.ExpectedSha256, hash, StringComparison.OrdinalIgnoreCase) &&
                 (isFamily || action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.RuleId)))
-                throw WatchdogClosureFailure();
+                throw WatchdogClosureFailure("closure.missing_quarantine");
         }
         foreach (PowerShellScriptHostSnapshot host in hosts)
         {
@@ -546,23 +564,23 @@ internal sealed partial class BrokerEngine
                 if (host.IsProtectedSystemProcess) continue;
                 if (host.Status == ScriptHostReadStatus.Unsupported && host.CommandLine is not null &&
                     !bindings.Keys.Any(path => MentionsClosurePath(host.CommandLine, path))) continue;
-                throw WatchdogClosureFailure();
+                throw WatchdogClosureFailure("closure.script_host_unreadable");
             }
             if (!PowerShellScriptHost.TryParse(host.CommandLine, out var invocation))
             {
                 if (bindings.Any(pair => SteamAlertInstallation.IsScriptHash(pair.Value, familyRules) &&
-                    MentionsClosurePath(host.CommandLine!, pair.Key))) throw WatchdogClosureFailure();
+                    MentionsClosurePath(host.CommandLine!, pair.Key))) throw WatchdogClosureFailure("closure.script_host_unreadable");
                 continue;
             }
             string? hash = bindings.FirstOrDefault(pair => PathsEquivalent(pair.Key, invocation.ScriptPath)).Value;
             if (!SteamAlertInstallation.IsScriptHash(hash, familyRules)) continue;
-            if (!PowerShellScriptHost.IsTrustedImagePath(host.ImagePath)) throw WatchdogClosureFailure();
+            if (!PowerShellScriptHost.IsTrustedImagePath(host.ImagePath)) throw WatchdogClosureFailure("closure.missing_stop_host");
             if (!plan.Actions.Any(action => action.Type == RemediationActionType.StopHostProcess && completed?.Contains(action.ActionId) != true &&
                 action.ConfigurationKind == SteamAlertWatchdog.ScriptHostKind && action.ProcessId == host.ProcessId &&
                 !action.UserSelectedRisk && !action.IsKnownMalware && Validation.IsHexSha256(action.ExpectedSha256) &&
                 action.ProcessStartedAtUtc == host.StartedAtUtc && PathsEquivalent(action.Target, host.ImagePath ?? string.Empty) &&
                 action.ConfigurationSnapshot == host.CommandLine && PathsEquivalent(action.RelatedFilePath ?? string.Empty, invocation.ScriptPath) &&
-                string.Equals(action.RelatedFileSha256, hash, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure();
+                string.Equals(action.RelatedFileSha256, hash, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure("closure.missing_stop_host");
         }
     }
 
@@ -570,7 +588,7 @@ internal sealed partial class BrokerEngine
         IReadOnlyList<PowerShellScriptHostSnapshot> hosts, IReadOnlySet<Guid>? completed = null, IReadOnlyList<string>? knownScriptPaths = null,
         RuleSet? familyRules = null)
     {
-        if (proofs.Count > MaximumClosureHandoffs || hosts.Count > 256) throw WatchdogClosureFailure();
+        if (proofs.Count > MaximumClosureHandoffs || hosts.Count > 256) throw WatchdogClosureFailure("closure.script_limit_or_path");
         HashSet<string> paths = proofs.Select(proof => proof.Descriptor.ScriptPath).Concat(knownScriptPaths ?? [])
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
         foreach (SteamAlertUpdateHandoffProof proof in proofs)
@@ -578,13 +596,13 @@ internal sealed partial class BrokerEngine
             if (!Validation.IsHexSha256(proof.ScriptSha256) || proof.Payloads.Count is < 1 or > 3 ||
                 !plan.Actions.Any(action => action.Type == RemediationActionType.QuarantineFile && completed?.Contains(action.ActionId) != true &&
                     action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId && PathsEquivalent(action.Target, proof.Descriptor.ScriptPath) &&
-                    string.Equals(action.ExpectedSha256, proof.ScriptSha256, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure();
+                    string.Equals(action.ExpectedSha256, proof.ScriptSha256, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure("closure.handoff_uncovered");
             foreach (SteamAlertUpdatePayloadProof payload in proof.Payloads)
                 if (SteamAlertInstallation.RoleForHash(payload.Sha256, familyRules) != SteamAlertWatchdog.PayloadRole ||
                     !new[] { proof.Descriptor.TargetExe, proof.Descriptor.StagedExe, proof.Descriptor.BackupExe }.Any(path => PathsEquivalent(path, payload.Path)) ||
                     !plan.Actions.Any(action => action.Type == RemediationActionType.QuarantineFile && completed?.Contains(action.ActionId) != true &&
                         PathsEquivalent(action.Target, payload.Path) && string.Equals(action.ExpectedSha256, payload.Sha256, StringComparison.OrdinalIgnoreCase)))
-                    throw WatchdogClosureFailure();
+                    throw WatchdogClosureFailure("closure.handoff_uncovered");
         }
         foreach (PowerShellScriptHostSnapshot host in hosts)
         {
@@ -592,17 +610,17 @@ internal sealed partial class BrokerEngine
             if (!host.IsReadable)
             {
                 if (host.IsProtectedSystemProcess) continue;
-                throw WatchdogClosureFailure();
+                throw WatchdogClosureFailure("closure.script_host_unreadable");
             }
             if (!SteamAlertUpdateHandoff.TryParseCommandLine(host.CommandLine, out string? script))
             {
-                if (paths.Any(path => MentionsClosurePath(host.CommandLine!, path))) throw WatchdogClosureFailure();
+                if (paths.Any(path => MentionsClosurePath(host.CommandLine!, path))) throw WatchdogClosureFailure("closure.handoff_uncovered");
                 continue;
             }
             SteamAlertUpdateHandoffProof? proof = proofs.FirstOrDefault(candidate => PathsEquivalent(candidate.Descriptor.ScriptPath, script));
             if (proof is null)
             {
-                if (paths.Contains(script)) throw WatchdogClosureFailure();
+                if (paths.Contains(script)) throw WatchdogClosureFailure("closure.handoff_invalid");
                 continue;
             }
             if (!SteamAlertUpdateHandoff.IsTrustedImagePath(host.ImagePath) ||
@@ -612,18 +630,19 @@ internal sealed partial class BrokerEngine
                     action.ProcessId == host.ProcessId && action.ProcessStartedAtUtc == host.StartedAtUtc &&
                     PathsEquivalent(action.Target, host.ImagePath ?? string.Empty) && action.ConfigurationSnapshot == host.CommandLine &&
                     PathsEquivalent(action.RelatedFilePath ?? string.Empty, script) &&
-                    string.Equals(action.RelatedFileSha256, proof.ScriptSha256, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure();
+                    string.Equals(action.RelatedFileSha256, proof.ScriptSha256, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure("closure.handoff_uncovered");
         }
     }
 
     private static void RequireSteamAlertRunCoverage(RemediationPlan plan, IReadOnlyDictionary<string, string> identities,
         IReadOnlySet<Guid>? completed = null, IReadOnlyList<SteamAlertClosureRunEntry>? testEntries = null,
-        RuleSet? familyRules = null)
+        RuleSet? familyRules = null, IReadOnlySet<string>? embeddedPaths = null,
+        Func<string, string, bool>? embeddedScopeAllowed = null)
     {
         if (testEntries is not null)
         {
             foreach (SteamAlertClosureRunEntry entry in testEntries)
-                RequireSteamAlertRunEntry(plan, identities, entry, completed, familyRules);
+                RequireSteamAlertRunEntry(plan, identities, entry, completed, familyRules, embeddedPaths, embeddedScopeAllowed);
             return;
         }
         foreach ((RegistryHive hive, RegistryView view) in new[]
@@ -637,40 +656,60 @@ internal sealed partial class BrokerEngine
                 using RegistryKey? key = baseKey.OpenSubKey(keyName);
                 if (key is null) continue;
                 string[] names = key.GetValueNames();
-                if (names.Length > 4096) throw WatchdogClosureFailure();
+                if (names.Length > 4096) throw WatchdogClosureFailure("closure.script_limit_or_path");
                 foreach (string name in names)
                 {
                     if (key.GetValueKind(name) is not (RegistryValueKind.String or RegistryValueKind.ExpandString) ||
                         key.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames) is not string command) continue;
                     RequireSteamAlertRunEntry(plan, identities, new(hive == RegistryHive.CurrentUser ? "HKCU" : "HKLM",
-                        view.ToString(), keyName, name, command), completed, familyRules);
+                        view.ToString(), keyName, name, command), completed, familyRules, embeddedPaths, embeddedScopeAllowed);
                 }
             }
     }
 
     internal static void RequireSteamAlertRunEntry(RemediationPlan plan, IReadOnlyDictionary<string, string> identities,
-        SteamAlertClosureRunEntry entry, IReadOnlySet<Guid>? completed = null, RuleSet? familyRules = null)
+        SteamAlertClosureRunEntry entry, IReadOnlySet<Guid>? completed = null, RuleSet? familyRules = null,
+        IReadOnlySet<string>? embeddedPaths = null, Func<string, string, bool>? embeddedScopeAllowed = null)
     {
         string expanded = Environment.ExpandEnvironmentVariables(entry.Command);
         foreach ((string path, string hash) in identities)
         {
+            bool isFamilyHash = SteamAlertInstallation.IsFamilyHash(hash, familyRules);
+            if (!isFamilyHash)
+            {
+                // 非已知家族哈希的内嵌宿主仅对 HKCU\Run 且满足安全路径边界的 .exe 强制闭合，
+                // 避免在规划层/Broker 明确禁止自动处置的 HKLM、RunOnce 或受保护路径上制造无解死锁。
+                bool isEmbeddedTarget = embeddedPaths is null || IsEmbeddedPath(path, embeddedPaths);
+                bool scopeOk = embeddedScopeAllowed is null
+                    ? SteamAlertInstallation.IsEmbeddedBoundTargetPath(path) &&
+                      !IsWithin(path, Environment.GetFolderPath(Environment.SpecialFolder.Windows))
+                    : embeddedScopeAllowed(path, hash);
+                if (!isEmbeddedTarget || !IsEmbeddedRunKey(entry.Hive, entry.View, entry.Key) || !scopeOk)
+                    continue;
+            }
             bool direct = SteamAlertInstallation.IsScriptHash(hash, familyRules)
                 ? PowerShellScriptHost.TryParse(expanded, out var invocation) && PathsEquivalent(invocation.ScriptPath, path)
                 : BoundContentEvidence.IsDirectInvocation(expanded, path);
             if (!direct)
             {
-                if (MentionsClosurePath(expanded, path)) throw WatchdogClosureFailure();
+                if (MentionsClosurePath(expanded, path)) throw WatchdogClosureFailure("closure.run_entry_indirect_mention");
                 continue;
             }
             if (!plan.Actions.Any(action => action.Type == RemediationActionType.RemoveRegistryValue && completed?.Contains(action.ActionId) != true &&
                 action.RegistryHive == entry.Hive && action.RegistryView == entry.View && action.RegistryKey == entry.Key && action.RegistryValueName == entry.Name &&
                 action.ExpectedValueData == entry.Command && PathsEquivalent(action.RelatedFilePath ?? string.Empty, path) &&
-                string.Equals(action.RelatedFileSha256, hash, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure();
+                string.Equals(action.RelatedFileSha256, hash, StringComparison.OrdinalIgnoreCase))) throw WatchdogClosureFailure("closure.run_entry_uncovered");
         }
     }
 
-    private static InvalidOperationException WatchdogClosureFailure() => MessageExceptions.Create(
-        MessageText.Create("SteamAlert.Watchdog.ClosureChanged"), text => new InvalidOperationException(text));
+    private static InvalidOperationException WatchdogClosureFailure(string? diagnosticCode = null)
+    {
+        MessageText baseMessage = MessageText.Create("SteamAlert.Watchdog.ClosureChanged");
+        if (string.IsNullOrWhiteSpace(diagnosticCode))
+            return MessageExceptions.Create(baseMessage, text => new InvalidOperationException(text));
+        // 附加精确诊断子码以便工单定位；不复用不匹配的 DisplayMessage 描述符以免被校验器丢弃。
+        return new InvalidOperationException($"{baseMessage.OriginalText} [{diagnosticCode}]");
+    }
 
     private sealed record ClosureFileRead(string Hash, long Length, byte[]? Content);
 }

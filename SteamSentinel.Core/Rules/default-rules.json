@@ -1274,6 +1274,18 @@
     ".zst",
     ".tgz"
   ],
+  "families": [
+    {
+      "familyId": "STEAMALERT-WCESTUDENTS",
+      "residentDirectoryTemplates": [
+        "%LOCALAPPDATA%\\WceStudents"
+      ],
+      "updaterDirectoryTemplates": [],
+      "backupExtensions": [],
+      "watchdogRequiredTokens": [],
+      "roleMappings": {}
+    }
+  ],
   "verifiedSteamBinaryHashes": [],
   "knownLocalCaHints": [
     { "id": "LOCALCA-WMPVP", "subjectContains": "WMPVP Local CA", "displayName": "完美世界竞技平台", "category": "GamePlatform" },

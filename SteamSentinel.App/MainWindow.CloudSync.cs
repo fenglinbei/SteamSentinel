@@ -717,9 +717,35 @@ public partial class MainWindow
         dialog.ShowDialog();
     }
 
+    /// <summary>
+    /// 选择写入诊断工单的扫描报告：当当前报告仅为不含系统与 Steam 扫描上下文的处置后内容复查、
+    /// 且当前批次存在未完成或失败结果时，优先保留包含完整系统与内容信息的原始扫描报告。
+    /// </summary>
+    internal static ScanReport? SelectDiagnosticScanReport(
+        ScanReport? lastReport,
+        ScanReport? caseScan,
+        ScanReport? caseContentFollowUp,
+        RemediationBatchSession? caseBatch)
+    {
+        bool isContentFollowUpOnly = lastReport is not null &&
+            ReferenceEquals(lastReport, caseContentFollowUp);
+        bool batchHasIncompleteOrFailed = caseBatch is not null &&
+            (caseBatch.InterruptionReasonCode is not null ||
+             caseBatch.FailedCount > 0 ||
+             caseBatch.Targets.Any(t => t.State != RemediationTargetState.Completed) ||
+             caseBatch.Results.Any(r => !r.Success || r.Disposition != RemediationRunDisposition.Completed));
+        if (caseScan is not null && isContentFollowUpOnly && batchHasIncompleteOrFailed)
+        {
+            return caseScan;
+        }
+
+        return lastReport;
+    }
+
     private TelemetrySanitizationInput BuildDiagnosticTelemetryInput(string? userNote)
     {
-        ScanReport report = _lastReport ?? new ScanReport
+        ScanReport report = SelectDiagnosticScanReport(_lastReport, _caseScan, _caseContentFollowUp, _caseBatch)
+            ?? new ScanReport
         {
             ProductVersion = ProductInfo.Version,
             BuildIdentity = ProductInfo.BuildIdentity,

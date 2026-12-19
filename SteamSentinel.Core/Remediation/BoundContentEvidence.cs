@@ -90,6 +90,8 @@ public static class BoundContentEvidence
         // Re-read the same hash-bound file stream. Report flags and resource names cannot authorize this proof.
         stream.Position = 0;
         if (SteamAlertEmbeddedEvidence.Inspect(stream, token: token) is not null) return SteamAlertEmbeddedEvidence.RuleId;
+        stream.Position = 0;
+        if (SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, token: token) is not null) return SteamAlertEmbeddedEvidence.StandaloneCoreRuleId;
         HeuristicMatch? proof = ContentHeuristics.Match(tokens.Contains, path);
         return proof?.Id is "HEUR-STEAM-UI-PATCHER" or "HEUR-STEAM-TOKEN-STEALER" or "HEUR-STEAM-CREDENTIAL-PLUGIN" ? proof.Id : null;
 

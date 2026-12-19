@@ -177,13 +177,14 @@ public partial class MainWindow
                                  action.ConfigurationKind == SteamConfigurationRepair.UiFile)
                 .Select(action => action.ActionId)
                 .ToHashSet();
+            bool anyExecutionStarted = HasAnyExecutionStarted(batch);
             _steamUiFileRemovedInActiveBatch = batch.ExecutionFinished && batch.Results
                 .SelectMany(result => result.Actions)
                 .Any(action => action.Success &&
                     (steamUiActionIds.Contains(action.ActionId) ||
                      (action.Type is RemediationActionType.QuarantineFile or RemediationActionType.QuarantineDirectory &&
                       IsSteamUiRemediationTarget(action.Target, original))));
-            _steamBatchFollowUpActive = batch.ExecutionFinished;
+            _steamBatchFollowUpActive = batch.ExecutionFinished && anyExecutionStarted;
             _lastSteamExeUntrustedOnLaunch = false;
             if (hasPackageRestore)
             {
@@ -200,8 +201,19 @@ public partial class MainWindow
                 UpdateHeaderStatusTone(HeaderStatusTone.Warning);
                 return;
             }
-            await RunBatchFollowUpAsync(batch, original, inspectTargetRunner, postRemediationRunner);
-            if (_closeWhenIdle) return;
+            if (anyExecutionStarted)
+            {
+                await RunBatchFollowUpAsync(batch, original, inspectTargetRunner, postRemediationRunner);
+                if (_closeWhenIdle) return;
+            }
+            else
+            {
+                // 全部计划停留在 NotStarted（或未产生任何执行记录）时跳过纯内容复查，避免用残缺报告覆盖原始 _lastReport。
+                BatchFollowUpText.Text = DisplayText.Get("Ui.Xaml.MainWindow.051");
+                ResultTabs.SelectedItem = BatchResultsTab;
+                UpdateSteamRecoveryActions();
+                UpdateScanStageOverlayVisibility();
+            }
             string guidance = SteamRecoveryGuide.BuildGuidance(
                 _findingScopeLayout,
                 batch,
@@ -270,6 +282,12 @@ public partial class MainWindow
     private static readonly Brush BatchWarningBorder = FreezeBrush(0xFD, 0xE6, 0x8A);
     private static readonly Brush BatchWarningTitleForeground = FreezeBrush(0x92, 0x40, 0x0E);
     private static readonly Brush BatchWarningDetailForeground = FreezeBrush(0xB4, 0x53, 0x09);
+
+    /// <summary>判定批次中是否至少有一个计划离开了 NotStarted 或产生了动作执行记录；结果为空（过期/取消）视为未开始。</summary>
+    internal static bool HasAnyExecutionStarted(RemediationBatchSession batch) =>
+        batch.Results.Any(result =>
+            result.Disposition != RemediationRunDisposition.NotStarted ||
+            result.Actions.Count > 0);
 
     private bool HasRemainingRiskAfterBatch() =>
         (_caseFollowUp?.Findings.Any(f => f.CanRemediate || f.IsKnownMalware || IsRemainingSteamRecoveryFinding(f)) == true) ||

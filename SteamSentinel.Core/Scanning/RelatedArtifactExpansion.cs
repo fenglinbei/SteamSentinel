@@ -234,7 +234,7 @@ public sealed partial class RelatedArtifactScanner
                 familyLayout ??= layout ?? SteamLocator.Discover();
                 // 已通过内嵌证据复核的宿主按内嵌规则界定安装范围，以覆盖驻留目录顶层 .exe.bak/.exe.old/.new.exe 与 cache\new.exe。
                 if (!SteamAlertInstallation.IsInstalled(embeddedSeed ? SteamAlertEmbeddedEvidence.RuleId : role, seedPath, familyLayout,
-                    residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)) continue;
+                    residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)) continue;
                 _installedFamilyScope = true;
                 await AddInstalledFamilyPeersAsync(candidates, familyLayout, residentDirectory, report, token);
                 await AddInstalledScriptPeersAsync(candidates, report, token);
@@ -269,7 +269,7 @@ public sealed partial class RelatedArtifactScanner
 
         if (familyLayout is not null && SteamSecurityScanner.IsCurrentUserReport(input) &&
             _proofs.Values.Any(f => SteamAlertInstallation.IsFamilyFile(f, _known) &&
-                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)))
+                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)))
         {
             ScanReport scripts = new();
             foreach (string steamRoot in familyLayout.SteamRoots)
@@ -283,11 +283,19 @@ public sealed partial class RelatedArtifactScanner
                      f.RuleId is "STEAM-UI-EXTERNAL-SCRIPT" or "STEAM-UI-SEMANTIC-TAMPERING" or "STEAM-UI-CSS-SUPPRESSION") &&
                     RelatedArtifactRelations.SamePath(f.Target, repair.Target)))
                     report.Findings.Add(repair);
-            foreach (MessageText note in scripts.CoverageTexts) Note(report, note);
+            foreach (MessageText note in scripts.CoverageTexts)
+            {
+                // 正常完成的 UI 语义统计信息归入 ScopeNotes，避免污染覆盖缺口说明与 preparationNotes。
+                if (scripts.Coverage == ScanCoverage.Complete &&
+                    note.Message?.MessageId == "Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.15")
+                    report.AddScopeNote(note);
+                else
+                    Note(report, note);
+            }
         }
 
-        if (familyLayout is not null && _proofs.Values.Any(f => SteamAlertInstallation.FamilyRole(f.RuleId) == SteamAlertInstallation.ResidentRule &&
-            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory)))
+        if (familyLayout is not null && _proofs.Values.Any(f => SteamAlertInstallation.FamilyRole(f.RuleId, rules) == SteamAlertInstallation.ResidentRule &&
+            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)))
             foreach (string patch in _previous.Where(f => f.RuleId == "STEAM-UI-LOOPBACK-SCRIPT" && f.ReasonCode == "SteamAlertResidentCorrelated" &&
                 f.Category == FindingCategory.Steam && ContentDiscovery.IsLocalSafePath(f.Target) &&
                 familyLayout.SteamRoots.Any(root => ContentDiscovery.IsWithin(f.Target, Path.Combine(root, "steamui")) ||
@@ -349,28 +357,43 @@ public sealed partial class RelatedArtifactScanner
         bool known = _known.TryGetValue(hash, out HashRule? knownRule);
         bool requestsEmbedded = !known && (source?.RuleId == SteamAlertEmbeddedEvidence.RuleId ||
             source is null && IsEmbeddedProofCandidatePath(path));
+        bool requestsStandaloneCore = !known && !requestsEmbedded &&
+            source?.RuleId == SteamAlertEmbeddedEvidence.StandaloneCoreRuleId;
         SteamAlertEmbeddedProof? embedded = requestsEmbedded ? ReadEmbeddedProof(path, hash) : null;
-        if (requestsEmbedded && embedded is null || source is null && !known && embedded is null) return null;
-        bool actionable = known || embedded is not null || source is not null && IsActionableFileSource(source);
+        SteamAlertEmbeddedProof? standaloneCore = requestsStandaloneCore ? ReadStandaloneCoreProof(path, hash) : null;
+        if (requestsEmbedded && embedded is null || requestsStandaloneCore && standaloneCore is null ||
+            source is null && !known && embedded is null) return null;
+        bool actionable = known || embedded is not null || standaloneCore is not null || source is not null && IsActionableFileSource(source);
         bool tokenOnly = !known && source is not null && IsTokenCooccurrenceOnly(source) &&
             !RemediationEvidencePolicy.IsBehaviorObservation(source.RuleId);
         Finding current = new()
         {
             // A fresh exact-hash match is independent evidence, not a revival of a retired
             // token-only rule or its historical reason code.
-            RuleId = known ? (string.IsNullOrEmpty(knownRule!.Id) ? "RELATION-KNOWN-HASH" : knownRule.Id) : embedded is not null ? SteamAlertEmbeddedEvidence.RuleId : source!.RuleId,
+            RuleId = known ? (string.IsNullOrEmpty(knownRule!.Id) ? "RELATION-KNOWN-HASH" : knownRule.Id)
+                : embedded is not null ? SteamAlertEmbeddedEvidence.RuleId
+                : standaloneCore is not null ? SteamAlertEmbeddedEvidence.StandaloneCoreRuleId
+                : source!.RuleId,
             Category = FindingCategory.File,
-            Severity = known || embedded is not null ? FindingSeverity.Critical : tokenOnly ? FindingSeverity.Medium : source!.Severity,
-            Score = known || embedded is not null ? 100 : tokenOnly ? Math.Min(source!.Score, 45) : source!.Score,
-            TitleText = known ? MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.16") : embedded is not null ? MessageText.Create("Scan.ManagedEmbedded.Host.Title") : source!.TitleText,
+            Severity = known || embedded is not null || standaloneCore is not null ? FindingSeverity.Critical : tokenOnly ? FindingSeverity.Medium : source!.Severity,
+            Score = known || embedded is not null || standaloneCore is not null ? 100 : tokenOnly ? Math.Min(source!.Score, 45) : source!.Score,
+            TitleText = known ? MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.16")
+                : embedded is not null ? MessageText.Create("Scan.ManagedEmbedded.Host.Title")
+                : standaloneCore is not null ? MessageText.Create("Scan.ManagedEmbedded.Core.Title")
+                : source!.TitleText,
             DescriptionText = actionable ? MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.17") : source!.DescriptionText,
-            ReasonCode = known ? null : embedded is not null ? SteamAlertEmbeddedEvidence.ReasonCode : tokenOnly ? "ScriptTokenCooccurrenceOnly" : source?.ReasonCode,
+            ReasonCode = known ? null
+                : embedded is not null ? SteamAlertEmbeddedEvidence.ReasonCode
+                : standaloneCore is not null ? SteamAlertEmbeddedEvidence.StandaloneCoreReasonCode
+                : tokenOnly ? "ScriptTokenCooccurrenceOnly" : source?.ReasonCode,
             Target = path,
             Sha256 = hash,
             TargetSha256 = hash,
-            ContentPath = known || embedded is not null ? path : source?.ContentPath,
-            EvidenceText = known ? MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.18") : embedded is not null ?
-                MessageText.Create("Scan.ManagedEmbedded.Host.Evidence", embedded.ResourceName, embedded.PayloadSha256) : source!.EvidenceText,
+            ContentPath = known || embedded is not null || standaloneCore is not null ? path : source?.ContentPath,
+            EvidenceText = known ? MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.18")
+                : embedded is not null ? MessageText.Create("Scan.ManagedEmbedded.Host.Evidence", embedded.ResourceName, embedded.PayloadSha256)
+                : standaloneCore is not null ? MessageText.Create("Scan.ManagedEmbedded.Core.Evidence", standaloneCore.PayloadSha256)
+                : source!.EvidenceText,
             IsKnownMalware = known,
             CanRemediate = actionable,
             SuggestedActions = actionable ? [SuggestedActionKind.QuarantineFile] : [SuggestedActionKind.ReviewOnly]
@@ -392,9 +415,9 @@ public sealed partial class RelatedArtifactScanner
         (RelatedArtifactRelations.SupportsHeuristicEntry(proof) || allowEmbedded && RelatedArtifactRelations.SupportsBoundEntry(proof, _residentDirectory, _deskMateDirectory)) &&
         BoundContentEvidence.IsDirectInvocation(Environment.ExpandEnvironmentVariables(command), path);
 
-    /// <summary>仅在驻留目录顶层宿主载荷（含 .exe.bak/.exe.old/.new.exe）、更新器 cache\new.exe 或 Caches\cs_* 上尝试内嵌核心证据；位置只是前提，仍须通过逐字节复核。</summary>
+    /// <summary>仅在内置或声明式驻留目录顶层宿主载荷（含 .exe.bak/.exe.old/.new.exe）、更新器 cache\new.exe 或 Caches\cs_* 上尝试内嵌核心证据；位置只是前提，仍须通过逐字节复核。</summary>
     private bool IsEmbeddedProofCandidatePath(string path) =>
-        SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory) ||
+        SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory, rules) ||
         SteamAlertInstallation.IsResurrectionCachePath(path, _residentDirectory, _updaterDirectory, _cachesDirectory);
 
     /// <summary>判定发现项是否以内嵌核心宿主证据作为家族种子（文件本身或其绑定的自启动/进程关联）。</summary>
@@ -415,8 +438,8 @@ public sealed partial class RelatedArtifactScanner
                 if (hash is not null && MatchesFamilyRole(peer, hash, targetRole))
                     candidates.Add(peer);
             }
-        // 重编译宿主可能改名：非递归复核驻留目录顶层 .exe/.exe.bak/.exe.old/.new.exe，仅已知哈希或独立内嵌证据通过者纳入，其余静默跳过。
-        foreach (string payloadPeer in SteamAlertInstallation.DiscoverResidentPayloadPaths(residentDirectory, _updaterDirectory, _deskMateDirectory))
+        // 重编译宿主可能改名：非递归复核内置与声明式驻留目录顶层 .exe/.exe.bak/.exe.old/.new.exe，仅已知哈希或独立内嵌证据通过者纳入，其余静默跳过。
+        foreach (string payloadPeer in SteamAlertInstallation.DiscoverResidentPayloadPaths(residentDirectory, _updaterDirectory, _deskMateDirectory, rules))
         {
             token.ThrowIfCancellationRequested();
             if (candidates.Contains(payloadPeer) || _blockedPaths.Contains(payloadPeer) || !File.Exists(payloadPeer)) continue;
@@ -437,7 +460,7 @@ public sealed partial class RelatedArtifactScanner
             if (hash is not null && MatchesFamilyRole(peer, hash, SteamAlertInstallation.ResidentRule))
                 candidates.Add(peer);
         }
-        foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory))
+        foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules))
         {
             string peerPath = Path.GetFullPath(peer.Target);
             if (candidates.Count >= 64 && !candidates.Contains(peerPath))
@@ -447,7 +470,7 @@ public sealed partial class RelatedArtifactScanner
     }
 
     private bool MatchesFamilyRole(string path, string hash, string role) =>
-        _known.TryGetValue(hash, out HashRule? rule) && SteamAlertInstallation.FamilyRole(rule.Id) == role ||
+        _known.TryGetValue(hash, out HashRule? rule) && SteamAlertInstallation.FamilyRole(rule.Id, rules) == role ||
         role == SteamAlertInstallation.ResidentRule && IsEmbeddedProofCandidatePath(path) &&
         ReadEmbeddedProof(path, hash) is not null;
 
@@ -464,6 +487,24 @@ public sealed partial class RelatedArtifactScanner
             if (!current.Equals(hash, StringComparison.OrdinalIgnoreCase)) return null;
             stream.Position = 0;
             return SteamAlertEmbeddedEvidence.Inspect(stream, rules);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception) { return null; }
+    }
+
+    private SteamAlertEmbeddedProof? ReadStandaloneCoreProof(string path, string hash)
+    {
+        try
+        {
+            if (_lockedIdentities.TryGetValue(Path.GetFullPath(path), out var locked))
+                return locked.Hash.Equals(hash, StringComparison.OrdinalIgnoreCase)
+                    ? SteamAlertEmbeddedEvidence.InspectStandaloneCore(locked.Stream, rules) : null;
+            using FileStream stream = RelatedArtifactReader.Open(path);
+            if (stream.Length > SteamAlertEmbeddedEvidence.MaximumBytes || stream.Length > _verificationByteLimit - _relatedBytesHashed) return null;
+            _relatedBytesHashed += stream.Length;
+            string current = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+            if (!current.Equals(hash, StringComparison.OrdinalIgnoreCase)) return null;
+            stream.Position = 0;
+            return SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, rules);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or Win32Exception) { return null; }
     }

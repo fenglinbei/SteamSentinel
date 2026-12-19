@@ -279,6 +279,14 @@ internal static partial class Program
                     Target = desktopMalware,
                     ExpectedSha256 = malwareHash,
                     IsKnownMalware = true
+                },
+                new RemediationAction
+                {
+                    Type = RemediationActionType.QuarantineFile,
+                    DisplayName = "Quarantine embedded host",
+                    Target = $@"C:\Users\{fakeUser}\AppData\Local\WceStudents\renamed.exe",
+                    ExpectedSha256 = new string('e', 64),
+                    ContentEvidenceRuleId = "STEAMALERT-EMBEDDED-CORE-HOST"
                 }
             ]
         };
@@ -417,6 +425,19 @@ internal static partial class Program
             result.Package.Remediation?.RunResult is { NonSucceededActions.Count: 1, SucceededActions: 1 };
 
         Check("V050 TelemetrySanitizer SID单次盐HMAC映射/备注截断/最近2份日志/TrustProxy异常与失败处置明细保留", sidMappedAndBounded);
+
+        using JsonDocument planDoc = JsonDocument.Parse(json);
+        JsonElement exportedActions = planDoc.RootElement
+            .GetProperty("remediation")
+            .GetProperty("plan")
+            .GetProperty("actions");
+        bool contentEvidenceExported =
+            exportedActions.GetArrayLength() == 2 &&
+            !exportedActions[0].TryGetProperty("contentEvidenceRuleId", out _) &&
+            exportedActions[1].TryGetProperty("contentEvidenceRuleId", out JsonElement evidenceProp) &&
+            evidenceProp.GetString() == "STEAMALERT-EMBEDDED-CORE-HOST" &&
+            result.Package.Remediation?.Plan?.Actions[1].ContentEvidenceRuleId == "STEAMALERT-EMBEDDED-CORE-HOST";
+        Check("V050 TelemetrySanitizer plan.actions 保留 contentEvidenceRuleId 且空值省略", contentEvidenceExported);
 
         return result;
 

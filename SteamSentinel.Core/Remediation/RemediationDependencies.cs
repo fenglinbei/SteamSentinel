@@ -28,7 +28,7 @@ public static class RemediationDependencies
     /// </summary>
     public static bool IsSteamAlertChainAction(RemediationAction action) =>
         SteamAlertWatchdog.IsFamilyHash(action.ExpectedSha256) || SteamAlertWatchdog.IsFamilyHash(action.RelatedFileSha256) ||
-        action.ContentEvidenceRuleId is SteamAlertUpdateHandoff.RuleId or SteamAlertEmbeddedEvidence.RuleId;
+        action.ContentEvidenceRuleId is SteamAlertUpdateHandoff.RuleId or SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId;
 
     public static int Phase(RemediationAction action)
     {

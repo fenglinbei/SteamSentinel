@@ -28,6 +28,8 @@ public sealed partial class RelatedArtifactScanner(RuleSet rules)
         // Discovery only. A directory name never authorizes quarantining its contents.
         AddCandidate(SteamAlertInstallation.ResidentDirectory, report);
         AddCandidate(SteamAlertInstallation.DeskMateDirectory, report);
+        foreach (string declResident in SteamAlertInstallation.DeclarativeResidentDirectories(rules, _residentDirectory, _updaterDirectory))
+            AddCandidate(declResident, report);
         foreach (string path in DiscoverUpdaterScripts(report)) AddCandidate(path, report);
         foreach (string path in DiscoverHandoffCandidates(_handoffDirectory, report)) AddCandidate(path, report);
         foreach (string path in DiscoverTempPayloadCandidates(_handoffDirectory)) AddCandidate(path, report);
@@ -113,7 +115,7 @@ public sealed partial class RelatedArtifactScanner(RuleSet rules)
             string? hash = await HashAsync(path, report, token);
             if (hash is null && _closureOnly && _proofs.ContainsKey(path)) _liveAssociationChecksComplete = false;
             if (hash is not null && !_known.ContainsKey(hash) && !MatchesProof(path, hash) &&
-                SteamAlertInstallation.IsInstalledResidentPath(path, _residentDirectory, _deskMateDirectory))
+                SteamAlertInstallation.IsEmbeddedBoundTargetPath(path))
                 RegisterVerifiedFileFinding(path, hash, null);
             if (hash is not null && (_known.ContainsKey(hash) || MatchesProof(path, hash))) return (path, hash);
         }

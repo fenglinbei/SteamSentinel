@@ -504,5 +504,123 @@ internal static partial class Program
             batchGroups.Any(g => g.Length == 5 &&
                 new[] { fExe.Id, fBak.Id, fWatch.Id, fRun.Id, fProc.Id }.All(id => g.Any(f => f.Id == id))) &&
             batchGroups.Any(g => g.Length == 1 && g[0].Id == fUnrelated.Id));
+
+        await TestSsCn4k24hjClosureAsync(root);
+    }
+
+    private static async Task TestSsCn4k24hjClosureAsync(string root)
+    {
+        static (bool Rejected, string Message) RejectWithMessage(Action action)
+        {
+            try { action(); return (false, string.Empty); }
+            catch (Exception error) when (error is InvalidOperationException or UnauthorizedAccessException or IOException)
+            { return (true, error.Message); }
+        }
+
+        string ssRoot = Path.Combine(root, "ss-cn4k-24hj-" + Guid.NewGuid().ToString("N"));
+        string wceDir = Path.Combine(ssRoot, "WceStudents");
+        string demoDir = Path.Combine(ssRoot, "SteamAlertDemo");
+        string updaterDir = Path.Combine(ssRoot, "SteamAlertUpdater");
+        string cachesDir = Path.Combine(ssRoot, "Caches");
+        string customDir = Path.Combine(ssRoot, "CustomUserHost");
+        foreach (string dir in new[] { wceDir, demoDir, updaterDir, cachesDir, customDir })
+            Directory.CreateDirectory(dir);
+
+        byte[] core = EmbeddedCoreFixture();
+        string coreHash = Hashing.Sha256Bytes(core);
+        RuleSet embeddedRules = new()
+        {
+            KnownHashes = [new() { Id = "STEAMALERT-CORE-20261203", Sha256 = coreHash, Malware = true, Severity = FindingSeverity.Critical }]
+        };
+
+        string wceExe = Path.Combine(wceDir, "host.exe");
+        string lnkSetup = Path.Combine(demoDir, "LnkSetup.exe");
+        string customExe = Path.Combine(customDir, "renamed.exe");
+        await System.IO.File.WriteAllBytesAsync(wceExe, EmbeddedHostFixture(core));
+        await System.IO.File.WriteAllTextAsync(lnkSetup, "inert LnkSetup family fixture; never executed");
+        await System.IO.File.WriteAllBytesAsync(customExe, EmbeddedHostFixture(core));
+
+        string wceExeHash = await Hashing.Sha256FileAsync(wceExe);
+        string customExeHash = await Hashing.Sha256FileAsync(customExe);
+        string lnkSetupFull = Path.GetFullPath(lnkSetup);
+        const string runKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
+        string wceCommand = $"\"{wceExe}\"";
+        string customCommand = $"\"{customExe}\"";
+
+        RemediationAction QuarantineAction(string path, string hash, string? proof = null) => new()
+        {
+            Type = RemediationActionType.QuarantineFile,
+            Target = path,
+            ExpectedSha256 = hash,
+            ContentEvidenceRuleId = proof
+        };
+        RemediationAction RunAction(string path, string hash, string valueName, string command, string hive = "HKCU", string view = "Default") => new()
+        {
+            Type = RemediationActionType.RemoveRegistryValue,
+            RegistryHive = hive,
+            RegistryView = view,
+            RegistryKey = runKey,
+            RegistryValueName = valueName,
+            ExpectedValueData = command,
+            RelatedFilePath = path,
+            RelatedFileSha256 = hash
+        };
+
+        BrokerEngine engine = new(new FixtureTrustStore(null), new FixtureIncidentStateSecurity(), new SteamProcessController(), new SteamLayout());
+        Func<string, string?> hashOverride = path => string.Equals(path, lnkSetupFull, StringComparison.OrdinalIgnoreCase)
+            ? SteamAlertWatchdog.LnkSetupHash : null;
+        Dictionary<string, string> folderOverrides = new(StringComparer.OrdinalIgnoreCase) { ["LOCALAPPDATA"] = ssRoot };
+        RuleSet builtInRules = RuleLoader.LoadEmbedded();
+
+        SteamAlertClosureTestEnvironment MakeEnv(
+            IReadOnlyList<SteamAlertClosureRunEntry> entries,
+            bool useDeclarativeFolders = true) => new()
+        {
+            ResidentDirectory = demoDir,
+            UpdaterDirectory = updaterDir,
+            CachesDirectory = cachesDir,
+            EmbeddedEvidenceRules = embeddedRules,
+            FamilyRules = useDeclarativeFolders ? builtInRules : null,
+            DeclarativeFolderOverrides = useDeclarativeFolders ? folderOverrides : null,
+            RunEntries = entries,
+            FileHashOverride = hashOverride,
+            SkipLiveProcessProbe = true
+        };
+
+        RemediationAction qWce = QuarantineAction(wceExe, wceExeHash, SteamAlertEmbeddedEvidence.RuleId);
+        RemediationAction qLnk = QuarantineAction(lnkSetup, SteamAlertWatchdog.LnkSetupHash);
+        RemediationAction removeWceRun = RunAction(wceExe, wceExeHash, "WceHost", wceCommand);
+        SteamAlertClosureRunEntry wceHkcuRun = new("HKCU", "Default", runKey, "WceHost", wceCommand);
+        SteamAlertClosureRunEntry wceHklmRun = new("HKLM", "Registry64", runKey, "WceHostMachine", wceCommand);
+        SteamAlertClosureRunEntry wceIndirectRun = new("HKCU", "Default", runKey, "WceHostEcho", $"cmd.exe /c echo {wceCommand}");
+
+        Check("SS-CN4K-24HJ: WceStudents 内嵌宿主 + HKCU\\Run + SteamAlertDemo\\LnkSetup.exe 完整计划通过闭合（含声明式目录与非固定目录两种场景）",
+            !RejectWithMessage(() => engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qWce, removeWceRun, qLnk] }, MakeEnv([wceHkcuRun], true))).Rejected &&
+            !RejectWithMessage(() => engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qWce, removeWceRun, qLnk] }, MakeEnv([wceHkcuRun], false))).Rejected);
+
+        var (missingRunRejected, missingRunMessage) = RejectWithMessage(() =>
+            engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qWce, qLnk] }, MakeEnv([wceHkcuRun], true)));
+        Check("SS-CN4K-24HJ: 遗漏 WceStudents 内嵌宿主的 HKCU\\Run 清除动作时阻断并返回 closure.run_entry_uncovered",
+            missingRunRejected && missingRunMessage.Contains("closure.run_entry_uncovered", StringComparison.Ordinal));
+
+        var (indirectRejected, indirectMessage) = RejectWithMessage(() =>
+            engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qWce, removeWceRun, qLnk] }, MakeEnv([wceHkcuRun, wceIndirectRun], true)));
+        Check("SS-CN4K-24HJ: WceStudents 内嵌宿主的 HKCU\\Run 间接包装命令阻断并返回 closure.run_entry_indirect_mention",
+            indirectRejected && indirectMessage.Contains("closure.run_entry_indirect_mention", StringComparison.Ordinal));
+
+        Check("SS-CN4K-24HJ: 非已知哈希内嵌宿主仅存在规划层不支持自动处置的 HKLM\\Run 项时不产生无解死锁",
+            !RejectWithMessage(() => engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qWce, qLnk] }, MakeEnv([wceHklmRun], true))).Rejected);
+
+        // 仅含非固定目录内嵌宿主（无 SteamAlertDemo / LnkSetup / 声明式目录）时也应校验其自身 HKCU\Run 闭合。
+        RemediationAction qCustom = QuarantineAction(customExe, customExeHash, SteamAlertEmbeddedEvidence.RuleId);
+        RemediationAction removeCustomRun = RunAction(customExe, customExeHash, "CustomHost", customCommand);
+        SteamAlertClosureRunEntry customHkcuRun = new("HKCU", "Default", runKey, "CustomHost", customCommand);
+        SteamAlertClosureRunEntry customHklmRun = new("HKLM", "Registry64", runKey, "CustomHostMachine", customCommand);
+        var (standaloneMissingRun, standaloneMissingMsg) = RejectWithMessage(() =>
+            engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qCustom] }, MakeEnv([customHkcuRun], false)));
+        Check("SS-CN4K-24HJ: 仅含非固定目录内嵌宿主（无 SteamAlertDemo）时仍强制校验自身 HKCU\\Run 闭合且 HKLM 不死锁",
+            standaloneMissingRun && standaloneMissingMsg.Contains("closure.run_entry_uncovered", StringComparison.Ordinal) &&
+            !RejectWithMessage(() => engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qCustom, removeCustomRun] }, MakeEnv([customHkcuRun], false))).Rejected &&
+            !RejectWithMessage(() => engine.ValidateSteamAlertClosureForTesting(new() { Actions = [qCustom] }, MakeEnv([customHklmRun], false))).Rejected);
     }
 }

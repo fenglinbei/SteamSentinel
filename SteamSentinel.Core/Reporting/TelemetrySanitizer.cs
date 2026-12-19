@@ -418,6 +418,8 @@ public sealed class TelemetryRemediationAction
     public string? RegistryValueName { get; init; }
     public string? TaskName { get; init; }
     public string? ConfigurationKind { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ContentEvidenceRuleId { get; init; }
     public string? TargetUserSid { get; init; }
 }
 
@@ -2205,6 +2207,7 @@ public static partial class TelemetrySanitizer
                     RegistryValueName = SanitizeNullableText(a.RegistryValueName),
                     TaskName = SanitizeNullableText(a.TaskName),
                     ConfigurationKind = SanitizeNullableText(a.ConfigurationKind),
+                    ContentEvidenceRuleId = SanitizeNullableText(a.ContentEvidenceRuleId),
                     TargetUserSid = MapSidOrNull(a.BoundCertificate?.TargetUserSid ?? a.BoundProxy?.TargetUserSid)
                 }).ToList()
             };

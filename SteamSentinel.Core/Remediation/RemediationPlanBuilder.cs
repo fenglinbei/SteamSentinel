@@ -278,19 +278,25 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
                     path.Length <= 4096 ? path : path[..2046] + " … " + path[^2046..]),
                 sourceText => new FileRemediationScopeException(sourceText));
         bool embeddedProof = !finding.UserSelectedRisk && finding.RuleId == SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.RuleId;
+        bool standaloneCoreProof = !finding.UserSelectedRisk && finding.RuleId == SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.StandaloneCoreRuleId;
         bool handoffProof = !finding.UserSelectedRisk && finding.RuleId == SteamAlertUpdateHandoff.RuleId;
         if (handoffProof && await SteamAlertUpdateHandoff.VerifyAsync(path, hash, cancellationToken) is null)
             throw MessageExceptions.Create(MessageText.Create("SteamAlert.Handoff.Unconfirmed", path), text => new InvalidDataException(text));
+        bool contentEvidence = embeddedProof || standaloneCoreProof || handoffProof;
         return new RemediationAction
         {
             Type = RemediationActionType.QuarantineFile,
             UserSelectedRisk = finding.UserSelectedRisk,
-            ContentEvidenceRuleId = embeddedProof ? SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.RuleId : handoffProof ? SteamAlertUpdateHandoff.RuleId : null,
+            ContentEvidenceRuleId = embeddedProof
+                ? SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.RuleId
+                : standaloneCoreProof
+                    ? SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.StandaloneCoreRuleId
+                    : handoffProof ? SteamAlertUpdateHandoff.RuleId : null,
             DisplayNameText = MessageText.Create("Backend.Core.RemediationPlanBuilder.CreateFileActionAsync.01"),
             Target = path,
             ExpectedSha256 = hash,
-            ExpectedFileIdentity = requestExplicitFileTargets || embeddedProof || handoffProof ? FileScopeSafety.CaptureIdentity(path) : null,
-            ExpectedParentIdentity = requestExplicitFileTargets || embeddedProof || handoffProof ? FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(path)!, true) : null,
+            ExpectedFileIdentity = requestExplicitFileTargets || contentEvidence ? FileScopeSafety.CaptureIdentity(path) : null,
+            ExpectedParentIdentity = requestExplicitFileTargets || contentEvidence ? FileScopeSafety.CaptureIdentity(Path.GetDirectoryName(path)!, true) : null,
             IsKnownMalware = finding.IsKnownMalware,
             ConfidenceScore = finding.Score
         };

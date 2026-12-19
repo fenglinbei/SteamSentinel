@@ -259,6 +259,7 @@ internal static partial class Program
         TestRemediationDependencyAttribution();
         TestPreExecutionBatchFailureDisplay();
         TestRemediationFailureDetailsLargeBatch();
+        TestPreparationNotesAttributionAndNotStartedContract();
     }
 
     private static void TestPreExecutionBatchFailureDisplay()
@@ -575,5 +576,94 @@ internal static partial class Program
                 details.Contains(expectedCauses[target.ActionIds.Single()], StringComparison.Ordinal)) &&
             JsonSerializer.Serialize(session.Plans, JsonFile.Options) == plansBefore &&
             JsonSerializer.Serialize(session.Results, JsonFile.Options) == resultsBefore);
+    }
+
+    private static void TestPreparationNotesAttributionAndNotStartedContract()
+    {
+        const string targetA = @"C:\Lab\Attribution\WceStudents\host.exe";
+        const string targetB = @"C:\Lab\Attribution\SteamAlertDemo\LnkSetup.exe";
+        const string targetC = @"C:\Lab\Attribution\Temp\rebuilt_core.tmp";
+        Finding findingA = new() { Id = "fa", Target = targetA, Category = FindingCategory.File };
+        Finding findingAAlt = new() { Id = "fa-dup", Target = targetA, Category = FindingCategory.File };
+        Finding findingB = new() { Id = "fb", Target = targetB, Category = FindingCategory.File };
+        Finding findingC = new() { Id = "fc", Target = targetC, Category = FindingCategory.File };
+        Finding shortTarget = new() { Id = "fs", Target = @"C:\", Category = FindingCategory.File };
+        Finding[] allFindings = [findingA, findingAAlt, findingB, findingC, shortTarget];
+
+        MessageText uiCompleteStats = MessageText.Create("Backend.Core.SteamSecurityScanner.ScanSteamUiAsync.15", 12, 1.5, 0);
+        Check("SS-CN4K-24HJ preparationNotes: ScanSteamUiAsync.15 正常完成统计与全局提示不广播匹配到任何目标",
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, uiCompleteStats.OriginalText).Count == 0 &&
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, "Operation timed out while inspecting host").Count == 0 &&
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, @"Path C:\ was checked").Count == 0);
+
+        Check("SS-CN4K-24HJ preparationNotes: 目标特定备注仅精确归属对应目标（支持句末标点、去重，拒绝 .bak 延伸）",
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, $"Unable to read {targetA}.").Select(f => f.Target).SequenceEqual([targetA]) &&
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, $"Unable to read {targetA.ToLowerInvariant()}").Select(f => f.Target).SequenceEqual([targetA]) &&
+            RemediationBatchPlanner.MatchPreparationNoteTargets(allFindings, $"Skipped {targetA}.bak").Count == 0);
+
+        RemediationAction readyAction = new() { Type = RemediationActionType.QuarantineFile, Target = targetC, ExpectedSha256 = new string('C', 64) };
+        RemediationBatchSession attributedSession = new()
+        {
+            Plans = [new() { Actions = [readyAction] }],
+            Targets =
+            [
+                new() { Key = "a", Target = targetA, RequiredActions = ["file|" + targetA] },
+                new() { Key = "b", Target = targetB, RequiredActions = ["file|" + targetB] },
+                new() { Key = "c", Target = targetC, RequiredActions = [RemediationBatchPlanner.ActionKey(readyAction)] }
+            ],
+            PreparationNotes =
+            [
+                // 即使历史/外部记录误将 targetA 的说明写入 targetB，MapOutcomes 也应过滤张冠李戴的说明，且 Ready 目标保持 PlanReady。
+                new(targetA, ReasonCodes.EvidenceUnavailable, $"Missing evidence for {targetA}"),
+                new(targetB, ReasonCodes.EvidenceUnavailable, $"Missing evidence for {targetA}"),
+                new(targetC, ReasonCodes.EvidenceUnavailable, $"Global note or stale note for {targetC}")
+            ]
+        };
+        RemediationBatchPlanner.MapOutcomes(attributedSession);
+        RemediationTargetOutcome outA = attributedSession.Targets.Single(t => t.Key == "a");
+        RemediationTargetOutcome outB = attributedSession.Targets.Single(t => t.Key == "b");
+        RemediationTargetOutcome outC = attributedSession.Targets.Single(t => t.Key == "c");
+        Check("SS-CN4K-24HJ preparationNotes: MapOutcomes 保留目标自身原因、过滤跨目标污染并保持 Ready 目标无详情",
+            outA.ReasonDetails is not null && outA.ReasonDetails.Contains(targetA, StringComparison.Ordinal) &&
+            (outB.ReasonDetails is null || !outB.ReasonDetails.Contains(targetA, StringComparison.Ordinal)) &&
+            outC.State == RemediationTargetState.Ready && outC.ReasonCode == ReasonCodes.PlanReady && outC.ReasonDetails is null);
+
+        // 验证 NotStarted 批次判定与诊断报告上下文保护契约。
+        RemediationBatchSession emptyBatch = new() { ExecutionFinished = true };
+        RemediationBatchSession notStartedBatch = new()
+        {
+            ExecutionFinished = true,
+            Results = [new() { PlanId = Guid.NewGuid(), Disposition = RemediationRunDisposition.NotStarted, Success = false }]
+        };
+        RemediationBatchSession completedBatch = new()
+        {
+            ExecutionFinished = true,
+            Results = [new() { PlanId = Guid.NewGuid(), Disposition = RemediationRunDisposition.Completed, Success = true }]
+        };
+        RemediationBatchSession startedActionBatch = new()
+        {
+            ExecutionFinished = true,
+            Results = [new() { PlanId = Guid.NewGuid(), Disposition = RemediationRunDisposition.NotStarted, Actions = [new() { Type = RemediationActionType.QuarantineFile, Target = targetA }] }]
+        };
+        Check("SS-CN4K-24HJ NotStarted 契约: HasAnyExecutionStarted 准确识别空/纯 NotStarted 与已执行批次",
+            !SteamSentinel.App.MainWindow.HasAnyExecutionStarted(emptyBatch) &&
+            !SteamSentinel.App.MainWindow.HasAnyExecutionStarted(notStartedBatch) &&
+            SteamSentinel.App.MainWindow.HasAnyExecutionStarted(completedBatch) &&
+            SteamSentinel.App.MainWindow.HasAnyExecutionStarted(startedActionBatch));
+
+        ScanReport originalFull = new() { Mode = ScanMode.Full };
+        ScanReport followUp = new() { Mode = ScanMode.Custom };
+        ScanReport unrelatedScan = new() { Mode = ScanMode.Full };
+        RemediationBatchSession failedBatch = new()
+        {
+            ExecutionFinished = true,
+            Targets = [new() { Key = "a", Target = targetA, State = RemediationTargetState.Failed }],
+            Results = [new() { PlanId = Guid.NewGuid(), Disposition = RemediationRunDisposition.NotStarted, Success = false }]
+        };
+        Check("SS-CN4K-24HJ 诊断上下文保护: 内容复查且批次失败/未完成时回退使用完整原始扫描报告",
+            ReferenceEquals(SteamSentinel.App.MainWindow.SelectDiagnosticScanReport(followUp, originalFull, followUp, failedBatch), originalFull) &&
+            ReferenceEquals(SteamSentinel.App.MainWindow.SelectDiagnosticScanReport(followUp, originalFull, followUp, completedBatch), followUp) &&
+            ReferenceEquals(SteamSentinel.App.MainWindow.SelectDiagnosticScanReport(unrelatedScan, originalFull, followUp, failedBatch), unrelatedScan) &&
+            ReferenceEquals(SteamSentinel.App.MainWindow.SelectDiagnosticScanReport(followUp, null, followUp, failedBatch), followUp));
     }
 }

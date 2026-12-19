@@ -19,7 +19,7 @@ internal sealed partial class BrokerEngine
         if (action.ContentEvidenceRuleId is null) return;
         if (action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId && action.Type == RemediationActionType.StopHostProcess)
         { SteamAlertHandoffStopper.ValidateRequest(action); return; }
-        if (action.ContentEvidenceRuleId is not (SteamAlertEmbeddedEvidence.RuleId or SteamAlertUpdateHandoff.RuleId) || action.Type != RemediationActionType.QuarantineFile ||
+        if (action.ContentEvidenceRuleId is not (SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId or SteamAlertUpdateHandoff.RuleId) || action.Type != RemediationActionType.QuarantineFile ||
             action.UserSelectedRisk || action.IsKnownMalware || action.ConfidenceScore != 100 || action.RelatedFilePath is not null ||
             !Validation.IsHexSha256(action.ExpectedSha256) || !FileScopeSafety.IsValidIdentity(action.ExpectedFileIdentity) ||
             !FileScopeSafety.IsValidIdentity(action.ExpectedParentIdentity) || !FileScopeSafety.EvaluatePath(action.Target).Allowed)
@@ -60,11 +60,13 @@ internal sealed partial class BrokerEngine
     private static string VerifyEmbeddedQuarantineBytes(RemediationAction action, byte[] bytes, CancellationToken token)
     {
         ValidateContentEvidenceActionShape(action);
-        if (action.ContentEvidenceRuleId != SteamAlertEmbeddedEvidence.RuleId ||
+        if (action.ContentEvidenceRuleId is not (SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId) ||
             !Convert.ToHexString(SHA256.HashData(bytes)).Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
             throw InvalidContentEvidence();
         using MemoryStream stream = new(bytes, writable: false);
-        SteamAlertEmbeddedProof? proof = SteamAlertEmbeddedEvidence.Inspect(stream, token: token);
+        SteamAlertEmbeddedProof? proof = action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.StandaloneCoreRuleId
+            ? SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, token: token)
+            : SteamAlertEmbeddedEvidence.Inspect(stream, token: token);
         if (proof?.RuleId != action.ContentEvidenceRuleId) throw InvalidContentEvidence();
         return proof.RuleId;
     }
@@ -72,7 +74,8 @@ internal sealed partial class BrokerEngine
     private static async Task VerifyEmbeddedQuarantineRecordAsync(QuarantineRecord record, CancellationToken token)
     {
         if (record.UserSelectedRisk || record.Type != RemediationActionType.QuarantineFile ||
-            record.VerifiedContentRuleId != SteamAlertEmbeddedEvidence.RuleId || !Validation.IsHexSha256(record.Sha256))
+            record.VerifiedContentRuleId is not (SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId) ||
+            !Validation.IsHexSha256(record.Sha256))
             throw InvalidContentEvidence();
         string? path = File.Exists(record.OriginalTarget) ? record.OriginalTarget : record.QuarantinedPath;
         if (path is null) throw InvalidContentEvidence();
@@ -82,7 +85,10 @@ internal sealed partial class BrokerEngine
         if (!Convert.ToHexString(SHA256.HashData(bytes)).Equals(record.Sha256, StringComparison.OrdinalIgnoreCase))
             throw InvalidContentEvidence();
         using MemoryStream stream = new(bytes, writable: false);
-        if (SteamAlertEmbeddedEvidence.Inspect(stream, token: token) is null) throw InvalidContentEvidence();
+        SteamAlertEmbeddedProof? proof = record.VerifiedContentRuleId == SteamAlertEmbeddedEvidence.StandaloneCoreRuleId
+            ? SteamAlertEmbeddedEvidence.InspectStandaloneCore(stream, token: token)
+            : SteamAlertEmbeddedEvidence.Inspect(stream, token: token);
+        if (proof?.RuleId != record.VerifiedContentRuleId) throw InvalidContentEvidence();
     }
 
     private static InvalidDataException InvalidContentEvidence() => MessageExceptions.Create(
