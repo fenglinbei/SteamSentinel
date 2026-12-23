@@ -188,7 +188,11 @@ public static class SteamAlertClosurePreflight
                 }
                 existedAsDirectory = true;
                 try { beforeIdentity = FileScopeSafety.CaptureIdentity(directory, directory: true); }
-                catch (Exception idEx) when (idEx is UnauthorizedAccessException or Win32Exception or IOException) { beforeIdentity = null; }
+                catch (Exception idEx) when (idEx is UnauthorizedAccessException or Win32Exception or IOException)
+                {
+                    RecordFailure(directory, idEx);
+                    return [];
+                }
                 string[] paths = Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly)
                     .Take(maximum + 1).ToArray();
                 // 枚举结束后复核父目录属性、重解析点与 FileId 身份，防止同名普通目录替换竞态。

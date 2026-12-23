@@ -346,7 +346,7 @@ internal static partial class Program
                 }
             },
             SteamLayout = layout,
-            UserNote = "mail=aa@example.org. bidi=\u202E cs_alpha beta.zip cs_alpha beta.dat, SecretCorp_helper.exe vs helper.exe",
+            UserNote = "mail=aa@example.org. bidi=\u202E cs_alpha beta.zip cs_alpha beta.dat, cs_gamma delta.dat. cs_eps zeta.downloads SecretCorp_helper.exe vs helper.exe",
             RecentErrorLogs = ["log mail nobody@example-private.org. cs_two words.7z SecretCorp_helper.exe"],
             ClosurePreflight = new ClosurePreflightSnapshot(
                 IsBlocked: true,
@@ -374,6 +374,8 @@ internal static partial class Program
             !regressionSan.Json.Contains("cs_alpha", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("beta.zip", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("beta.dat", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("delta.dat", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("zeta.downloads", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("words.7z", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("SecretCorp", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("98765", StringComparison.Ordinal) &&

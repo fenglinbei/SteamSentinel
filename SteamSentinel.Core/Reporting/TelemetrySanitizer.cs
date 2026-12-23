@@ -1337,7 +1337,7 @@ public static partial class TelemetrySanitizer
         [GeneratedRegex(@"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![A-Za-z0-9_%+-])", RegexOptions.CultureInvariant)]
         private static partial Regex GenericEmailRegex();
 
-        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\\/:*?""<>|\r\n,;；，。\]\)]+?\.[A-Za-z0-9]{1,8}(?=$|[\s""'<>|,;；，。！？\)）\]】])", RegexOptions.CultureInvariant)]
+        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\\/:*?""<>|\r\n,;；，。\]\)]+?\.[A-Za-z0-9]{1,16}(?=$|[\s""'<>|,.;；，。！？\)）\]】])", RegexOptions.CultureInvariant)]
         private static partial Regex SpacedCacheFileRegex();
 
         [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\s\\/:*?""<>|;，。；\]\)]+", RegexOptions.CultureInvariant)]

@@ -417,15 +417,30 @@ public sealed class ClosureWaitCoordinator
                     : []
             };
 
-            _store.Save(resolvedRecord);
-            TryUnregisterStartup();
+            try
+            {
+                _store.Save(resolvedRecord);
+                TryUnregisterStartup();
 
-            ConfirmedMalwarePaths = confirmedMalwarePaths;
-            Current = resolvedRecord;
-            State = ClosureWaitState.ReadyToContinue;
-            ResumesAfterRestart = false;
-            RaiseStateChanged();
-            return State;
+                ConfirmedMalwarePaths = confirmedMalwarePaths;
+                Current = resolvedRecord;
+                State = ClosureWaitState.ReadyToContinue;
+                ResumesAfterRestart = false;
+                RaiseStateChanged();
+                return State;
+            }
+            catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or SecurityException)
+            {
+                // 终态落盘失败时在内存推进退避时间，防止 UI 定时器每 5 秒无限重试。
+                AppErrorLog.Write("SaveResolvedClosureWait", ex);
+                Current = current with
+                {
+                    PollAttemptCount = nextAttemptCount,
+                    NextPollAtUtc = now + GetBackoffDelay(nextAttemptCount)
+                };
+                RaiseStateChanged();
+                return State;
+            }
         }
 
         PendingClosureWaitRecord nextWaitRecord = current with
@@ -436,7 +451,14 @@ public sealed class ClosureWaitCoordinator
             ResolvedRuleVersion = null
         };
 
-        _store.Save(nextWaitRecord);
+        try
+        {
+            _store.Save(nextWaitRecord);
+        }
+        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or SecurityException)
+        {
+            AppErrorLog.Write("SaveNextClosureWait", ex);
+        }
         Current = nextWaitRecord;
         State = ClosureWaitState.Waiting;
         RaiseStateChanged();
@@ -454,13 +476,19 @@ public sealed class ClosureWaitCoordinator
 
     private void ClearAndReset()
     {
-        _store.Clear();
-        TryUnregisterStartup();
-        ConfirmedMalwarePaths = [];
-        Current = null;
-        State = ClosureWaitState.None;
-        ResumesAfterRestart = false;
-        RaiseStateChanged();
+        try
+        {
+            _store.Clear();
+        }
+        finally
+        {
+            TryUnregisterStartup();
+            ConfirmedMalwarePaths = [];
+            Current = null;
+            State = ClosureWaitState.None;
+            ResumesAfterRestart = false;
+            RaiseStateChanged();
+        }
     }
 
     private static async Task<(bool AllDecided, ClosureWaitResolution Resolution, IReadOnlyList<string> ConfirmedMalwarePaths)> EvaluateBlockerPathsAsync(
@@ -544,6 +572,12 @@ public sealed class ClosureWaitCoordinator
         try
         {
             string full = Path.GetFullPath(localPath);
+            string? root = Path.GetPathRoot(full);
+            if (string.IsNullOrWhiteSpace(root) || new DriveInfo(root).DriveType == DriveType.Network)
+            {
+                return BlockerPresence.StillBlockedOrUnknown;
+            }
+
             if (CoreValidation.ContainsReparsePoint(full))
             {
                 return BlockerPresence.StillBlockedOrUnknown;
@@ -615,6 +649,12 @@ public sealed class ClosureWaitCoordinator
             }
 
             string full = Path.GetFullPath(localPath);
+            string? root = Path.GetPathRoot(full);
+            if (string.IsNullOrWhiteSpace(root) || new DriveInfo(root).DriveType == DriveType.Network)
+            {
+                return null;
+            }
+
             if (CoreValidation.ContainsReparsePoint(full))
             {
                 return null;

@@ -49,7 +49,7 @@ internal sealed class BrokerFileScopeAuthorization
             if (!hash.Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
                 throw BrokerScopeText.Invalid(BrokerScopeText.IdentityDifference(BrokerFileValidationStage.Prepare,
                     "ContentSha256", action.ExpectedSha256!, hash));
-            _ = await BrokerEngine.VerifyQuarantineContentEvidenceAsync(action, lease, token);
+            _ = await BrokerEngine.VerifyQuarantineContentEvidenceAsync(action, lease, token, rules);
             bool sensitive = FileScopeSafety.EvaluatePath(lease.FinalPath).Sensitive;
             bool requiresExplicit = action.UserSelectedRisk || sensitive || !FileRemediationScope.IsAllowed(lease.FinalPath, hash, rules, layout);
             BrokerFileMetadata? metadata = null;

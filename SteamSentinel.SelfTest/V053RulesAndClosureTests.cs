@@ -961,8 +961,9 @@ internal static partial class Program
             (_, _, _) => Task.CompletedTask,
             _ => Task.CompletedTask);
 
-        // 验证畸形 ConsoleDataBlock (20B) 与畸形 VolumeID (16B) 均拒写
+        // 验证畸形 ConsoleDataBlock (20B)、TrackerDataBlock (16B) 与畸形 VolumeID (16B) 均拒写
         byte[] badConsoleLnk = AppendExtraDataBlock(baseLnk, 0xA0000002u, 20);
+        byte[] badTrackerLnk = AppendExtraDataBlock(baseLnk, 0xA0000003u, 16);
         byte[] badVolumeLnk = (byte[])baseLnk.Clone();
         System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badVolumeLnk.AsSpan(76 + 36, 4), 16u);
 
@@ -1051,9 +1052,10 @@ internal static partial class Program
             (_, _, _) => Task.CompletedTask,
             _ => Task.CompletedTask);
 
-        Check("V053 畸形 IconEnvironment/Console/VolumeID 拒写、交错参数幂等与归档 ReviewOnly 不误锁",
+        Check("V053 畸形 IconEnvironment/Console/Tracker/VolumeID 拒写、交错参数幂等与归档 ReviewOnly 不误锁",
             !SteamConfigurationRepair.TryRepairShortcut(malformedLnk, layout, out _, out _) &&
             !SteamConfigurationRepair.TryRepairShortcut(badConsoleLnk, layout, out _, out _) &&
+            !SteamConfigurationRepair.TryRepairShortcut(badTrackerLnk, layout, out _, out _) &&
             !SteamConfigurationRepair.TryRepairShortcut(badVolumeLnk, layout, out _, out _) &&
             interleavedOk &&
             interleavedAfter.Arguments is not null &&

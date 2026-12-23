@@ -190,8 +190,9 @@ public static class SteamConfigurationRepair
                 // 仅放行纯外观展示或元数据块（Console/ConsoleFE/Tracker/IconEnvironment/PropertyStore），
                 // 继续严格拒绝 EnvironmentVariable/Darwin/Shim 等可重定向目标的块。
                 else if (signature is not (0xA0000002u or 0xA0000003u or 0xA0000004u or 0xA0000007u or 0xA0000009u)) return false;
-                // MS-SHLLINK 规范要求 Console/ConsoleFE/IconEnvironment 固定字节长度。
+                // MS-SHLLINK 规范要求 Console/Tracker/ConsoleFE/IconEnvironment 固定字节长度。
                 if (signature == 0xA0000002u && size != 0xCCu) return false;
+                if (signature == 0xA0000003u && (size != 0x60u || BinaryPrimitives.ReadUInt32LittleEndian(original.Slice(position + 8, 4)) != 0x58u)) return false;
                 if (signature == 0xA0000004u && size != 0x0Cu) return false;
                 if (signature == 0xA0000007u && size != 0x314u) return false;
                 position += checked((int)size);
@@ -306,13 +307,13 @@ public static class SteamConfigurationRepair
         {
             if (localUnicode < header || localUnicode >= info.Length) return false;
             basePath = LinkString(info, localUnicode, unicode: true);
-            if (basePath.Length > 0 && (baseAnsi.Length == 0 || !basePath.Equals(baseAnsi, StringComparison.OrdinalIgnoreCase))) return false;
+            if (basePath.Length == 0 || !basePath.Equals(baseAnsi, StringComparison.OrdinalIgnoreCase)) return false;
         }
         if (suffixUnicode > 0)
         {
             if (suffixUnicode < header || suffixUnicode >= info.Length) return false;
             tail = LinkString(info, suffixUnicode, unicode: true);
-            if (tail.Length > 0 && (tailAnsi.Length == 0 || !tail.Equals(tailAnsi, StringComparison.OrdinalIgnoreCase))) return false;
+            if (!tail.Equals(tailAnsi, StringComparison.OrdinalIgnoreCase)) return false;
         }
         if (basePath.Length == 0) return false;
         target = tail.Length == 0 || basePath.EndsWith(tail, StringComparison.OrdinalIgnoreCase)

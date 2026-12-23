@@ -104,7 +104,7 @@ internal sealed partial class BrokerEngine
                     ? RemediationVerificationStatus.Reappeared : state.Status;
                 outcome.VerificationSummaryText = state.MessageText.Limit(512);
             }
-            throw MessageExceptions.Create(MessageText.Create("Watchdog.PredecessorActive") + " " + state.MessageText,
+            throw MessageExceptions.Create(MessageText.Create("Watchdog.PredecessorActive") + " " + state.MessageText + " [closure.live_process_uncovered]",
                 text => new WatchdogPredecessorClosureException(text));
         }
     }

@@ -17,8 +17,8 @@ namespace SteamSentinel.App.Services;
 /// </summary>
 public sealed partial class PendingClosureWaitStore
 {
-    /// <summary>落盘 JSON 文件允许的最大字节上限（64 KiB）。</summary>
-    internal const int MaximumFileBytes = 64 * 1024;
+    /// <summary>落盘 JSON 文件允许的最大字节上限（128 KiB，预留长路径与确诊子集双存空间）。</summary>
+    internal const int MaximumFileBytes = 128 * 1024;
 
     private const int CurrentSchemaVersion = 1;
     private const int MaximumBlockerPaths = 256;
@@ -218,6 +218,7 @@ public sealed partial class PendingClosureWaitStore
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
         catch (UnauthorizedAccessException) { }
+        catch (System.ComponentModel.Win32Exception) { }
         catch (IOException) { }
     }
 
