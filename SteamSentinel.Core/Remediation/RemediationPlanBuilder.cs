@@ -95,7 +95,7 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
                      !SteamAlertUpdateHandoff.IsTrustedImagePath(finding.Target) ||
                      !SteamAlertUpdateHandoff.TryParseCommandLine(finding.ConfigurationSnapshot, out string? handoffPath) ||
                      !RelatedArtifactRelations.SamePath(handoffPath, finding.RelatedFilePath ?? string.Empty) ||
-                     await SteamAlertUpdateHandoff.VerifyAsync(handoffPath, finding.RelatedFileSha256!, cancellationToken) is null))
+                     await SteamAlertUpdateHandoff.VerifyAsync(handoffPath, finding.RelatedFileSha256!, cancellationToken, rules) is null))
                     throw MessageExceptions.Create(MessageText.Create("SteamAlert.Watchdog.InvalidHost"), text => new InvalidDataException(text));
             }
             shouldBlockDomains |= (finding.IsKnownMalware && finding.Category is FindingCategory.Process or FindingCategory.Persistence or FindingCategory.Steam) ||
@@ -282,7 +282,7 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
         bool embeddedProof = !finding.UserSelectedRisk && finding.RuleId == SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.RuleId;
         bool standaloneCoreProof = !finding.UserSelectedRisk && finding.RuleId == SteamSentinel.Core.Inspection.SteamAlertEmbeddedEvidence.StandaloneCoreRuleId;
         bool handoffProof = !finding.UserSelectedRisk && finding.RuleId == SteamAlertUpdateHandoff.RuleId;
-        if (handoffProof && await SteamAlertUpdateHandoff.VerifyAsync(path, hash, cancellationToken) is null)
+        if (handoffProof && await SteamAlertUpdateHandoff.VerifyAsync(path, hash, cancellationToken, rules) is null)
             throw MessageExceptions.Create(MessageText.Create("SteamAlert.Handoff.Unconfirmed", path), text => new InvalidDataException(text));
         bool contentEvidence = embeddedProof || standaloneCoreProof || handoffProof;
         return new RemediationAction

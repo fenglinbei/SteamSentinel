@@ -738,6 +738,30 @@ internal static partial class Program
             benignSystrayRunningSnap.IsBlocked &&
             benignSystrayRunningSnap.Blockers.Any(b => RelatedArtifactRelations.SamePath(b.LocalPath, declSystrayPath) && b.IsRunning));
 
+        // 3a-4. systray.exe 字节与 System32 不一致时，即使存在 BENIGN-CLEARED 规则也绝不可跳过三条件放行
+        byte[] mismatchSystray = (byte[])systrayBytes.Clone();
+        mismatchSystray[0] ^= 0x55;
+        await File.WriteAllBytesAsync(declSystrayPath, mismatchSystray);
+        string mismatchSha = Hashing.Sha256Bytes(mismatchSystray);
+        RuleSet rulesMismatchBenign = V053CloneRules(baseRules, extraHashes:
+        [
+            new HashRule
+            {
+                Id = SteamAlertClosurePreflight.BenignClearedRulePrefix + "SYSTRAY-MISMATCH",
+                Sha256 = mismatchSha,
+                Label = "Must not bypass systray System32 byte check",
+                Severity = FindingSeverity.Information,
+                Malware = false,
+                Remediable = false
+            }
+        ]);
+        ClosurePreflightSnapshot mismatchBenignSnap = SteamAlertClosurePreflight.Evaluate(
+            baseReport, rulesMismatchBenign, layout, MakePreflightEnv(processOverrides: [(declSystrayPath, false)]));
+        Check("V053 systray.exe 兜底移除回归：System32 不匹配时 BENIGN-CLEARED 不得放行",
+            mismatchBenignSnap.IsBlocked &&
+            mismatchBenignSnap.Blockers.Any(b => RelatedArtifactRelations.SamePath(b.LocalPath, declSystrayPath)));
+        await File.WriteAllBytesAsync(declSystrayPath, systrayBytes);
+
         // 3b. systray.exe 运行态必阻断
         ClosurePreflightSnapshot runningSystraySnap = SteamAlertClosurePreflight.Evaluate(
             baseReport, baseRules, layout, MakePreflightEnv(processOverrides: [(declSystrayPath, true)]));
@@ -937,8 +961,100 @@ internal static partial class Program
             (_, _, _) => Task.CompletedTask,
             _ => Task.CompletedTask);
 
-        Check("V053 畸形 IconEnvironment 拒写、交错调试参数单次净化幂等、归档 ReviewOnly 不误锁且执行中闭合阻断停整批",
+        // 验证畸形 ConsoleDataBlock (20B) 与畸形 VolumeID (16B) 均拒写
+        byte[] badConsoleLnk = AppendExtraDataBlock(baseLnk, 0xA0000002u, 20);
+        byte[] badVolumeLnk = (byte[])baseLnk.Clone();
+        System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(badVolumeLnk.AsSpan(76 + 36, 4), 16u);
+
+        // 验证 Broker 执行期 (duringExecution=true) 双隔离：已删脚本放行、已删脚本原路径重现必阻断
+        string dualResDir = Path.Combine(work, "dual-res");
+        string dualUpdDir = Path.Combine(work, "dual-upd");
+        string dualDeskDir = Path.Combine(work, "dual-desk");
+        string dualSys32Dir = Path.Combine(work, "dual-sys32");
+        Directory.CreateDirectory(dualResDir);
+        Directory.CreateDirectory(dualUpdDir);
+        Directory.CreateDirectory(dualDeskDir);
+        Directory.CreateDirectory(dualSys32Dir);
+        string dualScriptPath = Path.Combine(dualUpdDir, "dual-watch.ps1");
+        string dualHostPath = Path.Combine(dualDeskDir, "dual-host.exe");
+        await File.WriteAllTextAsync(dualScriptPath, "# inert dual watchdog fixture");
+        await File.WriteAllTextAsync(dualHostPath, "MZ-INERT-DUAL-HOST-FIXTURE");
+        string dualScriptHash = await Hashing.Sha256FileAsync(dualScriptPath);
+        string dualHostHash = await Hashing.Sha256FileAsync(dualHostPath);
+        RuleSet dualRules = V053CloneRules(BaseRulesForArchiveTest(), extraHashes:
+        [
+            new HashRule { Id = "STEAMALERT-WATCH-DUAL", Sha256 = dualScriptHash, Label = "dual watch", Severity = FindingSeverity.Critical, Malware = true },
+            new HashRule { Id = "STEAMALERT-RES-DUAL", Sha256 = dualHostHash, Label = "dual host", Severity = FindingSeverity.Critical, Malware = true }
+        ], extraFamilies:
+        [
+            new DeclarativeFamilyDefinition
+            {
+                FamilyId = "DUAL-TEST",
+                RoleMappings = new(StringComparer.OrdinalIgnoreCase)
+                {
+                    ["STEAMALERT-WATCH-DUAL"] = "WATCHDOG",
+                    ["STEAMALERT-RES-DUAL"] = "RESIDENT"
+                }
+            }
+        ]);
+        RemediationAction dualA = V053MakeQuarantineAction(dualScriptPath, dualScriptHash);
+        RemediationAction dualB = V053MakeQuarantineAction(dualHostPath, dualHostHash);
+        RemediationPlan dualPlan = new() { Actions = [dualA, dualB] };
+        BrokerEngine dualBroker = new();
+        RemediationRunResult dualRunResult = new()
+        {
+            PlanId = dualPlan.PlanId,
+            PlanIdentitySha256 = RemediationPlanIdentity.Fingerprint(dualPlan)
+        };
+        dualRunResult.Actions.Add(new RemediationActionResult
+        {
+            ActionId = dualA.ActionId,
+            Type = RemediationActionType.QuarantineFile,
+            Target = dualScriptPath,
+            Success = true,
+            ExecutionStatus = RemediationExecutionStatus.Succeeded
+        });
+        typeof(BrokerEngine).GetField("_result", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
+            .SetValue(dualBroker, dualRunResult);
+        SteamAlertClosureTestEnvironment dualEnv = new()
+        {
+            ResidentDirectory = dualResDir,
+            UpdaterDirectory = dualUpdDir,
+            DeskMateDirectory = dualDeskDir,
+            System32Directory = dualSys32Dir,
+            FamilyRules = dualRules,
+            SkipLiveProcessProbe = true
+        };
+        File.Delete(dualScriptPath);
+        bool dualAllowsDeletedA = !V053RejectsClosure(
+            () => dualBroker.ValidateSteamAlertClosureForTesting(dualPlan, dualEnv, duringExecution: true),
+            out _);
+        await File.WriteAllTextAsync(dualScriptPath, "# inert dual watchdog fixture");
+        bool dualBlocksResurrectedA = V053RejectsClosure(
+            () => dualBroker.ValidateSteamAlertClosureForTesting(dualPlan, dualEnv, duringExecution: true),
+            out Exception? dualEx) &&
+            ((dualEx as ClosureBlockedException)?.DiagnosticCode == "closure.file_changed" ||
+             dualEx?.Message.Contains("closure.file_changed", StringComparison.Ordinal) == true);
+
+        // 验证 WatchdogPredecessorClosureException 触发 BrokerActionSequencer 整批熔断
+        RemediationRunResult wdSeqResult = new();
+        int wdExecutedCount = 0;
+        await BrokerActionSequencer.RunLocalizedAsync(
+            seqPlan,
+            wdSeqResult,
+            new Dictionary<Guid, SteamSentinel.Core.Reporting.MessageText>(),
+            (_, _) =>
+            {
+                wdExecutedCount++;
+                throw new WatchdogPredecessorClosureException("Watchdog predecessor active");
+            },
+            (_, _, _) => Task.CompletedTask,
+            _ => Task.CompletedTask);
+
+        Check("V053 畸形 IconEnvironment/Console/VolumeID 拒写、交错参数幂等与归档 ReviewOnly 不误锁",
             !SteamConfigurationRepair.TryRepairShortcut(malformedLnk, layout, out _, out _) &&
+            !SteamConfigurationRepair.TryRepairShortcut(badConsoleLnk, layout, out _, out _) &&
+            !SteamConfigurationRepair.TryRepairShortcut(badVolumeLnk, layout, out _, out _) &&
             interleavedOk &&
             interleavedAfter.Arguments is not null &&
             !interleavedAfter.Arguments.Contains("--remote-debugging-port", StringComparison.OrdinalIgnoreCase) &&
@@ -946,11 +1062,16 @@ internal static partial class Program
             !interleavedAfter.Arguments.Contains("9222", StringComparison.Ordinal) &&
             interleavedAfter.Arguments.Contains("-silent", StringComparison.Ordinal) &&
             !SteamConfigurationRepair.TryRepairShortcut(interleavedRepaired, layout, out _, out _) &&
-            !archiveSnap.IsBlocked &&
+            !archiveSnap.IsBlocked);
+        Check("V053 BrokerActionSequencer 闭合阻断与看门狗前驱异常整批熔断",
             executedCount == 1 &&
             seqResult.Actions.Count == 2 &&
             seqResult.Actions[0].ExecutionStatus == RemediationExecutionStatus.Failed &&
-            seqResult.Actions[1].ExecutionStatus == RemediationExecutionStatus.SkippedDependency);
+            seqResult.Actions[1].ExecutionStatus == RemediationExecutionStatus.SkippedDependency &&
+            wdExecutedCount == 1 &&
+            wdSeqResult.Actions[1].ExecutionStatus == RemediationExecutionStatus.SkippedDependency);
+        Check("V053 duringExecution 双隔离：已删脚本放行、已删脚本原路径重现必阻断 closure.file_changed",
+            dualAllowsDeletedA && dualBlocksResurrectedA);
 
         static RuleSet BaseRulesForArchiveTest() => RuleLoader.LoadEmbedded();
 

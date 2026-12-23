@@ -190,7 +190,9 @@ public static class SteamConfigurationRepair
                 // 仅放行纯外观展示或元数据块（Console/ConsoleFE/Tracker/IconEnvironment/PropertyStore），
                 // 继续严格拒绝 EnvironmentVariable/Darwin/Shim 等可重定向目标的块。
                 else if (signature is not (0xA0000002u or 0xA0000003u or 0xA0000004u or 0xA0000007u or 0xA0000009u)) return false;
-                // MS-SHLLINK 规范要求 IconEnvironmentDataBlock (0xA0000007) 必须精确为 0x314 (788) 字节。
+                // MS-SHLLINK 规范要求 Console/ConsoleFE/IconEnvironment 固定字节长度。
+                if (signature == 0xA0000002u && size != 0xCCu) return false;
+                if (signature == 0xA0000004u && size != 0x0Cu) return false;
                 if (signature == 0xA0000007u && size != 0x314u) return false;
                 position += checked((int)size);
             }
@@ -272,11 +274,25 @@ public static class SteamConfigurationRepair
         int header = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(4, 4)));
         uint flags = BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(8, 4));
         if (header is not (28 or >= 36) || header > info.Length || flags is not (1 or 3)) return false;
-        // 严格校验 VolumeID 与各偏移边界（MS-SHLLINK LinkInfo）。
+        // 严格校验 VolumeID 结构与卷标偏移边界（MS-SHLLINK VolumeID >= 0x11 字节）。
         int volumeOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(12, 4)));
-        if (volumeOffset < header || volumeOffset > info.Length - 16) return false;
+        if (volumeOffset < header || volumeOffset > info.Length - 17) return false;
         int volumeSize = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(volumeOffset, 4)));
-        if (volumeSize < 16 || volumeOffset + volumeSize > info.Length) return false;
+        if (volumeSize < 17 || volumeOffset + volumeSize > info.Length) return false;
+        ReadOnlySpan<byte> volume = info.Slice(volumeOffset, volumeSize);
+        int volumeLabelOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(volume.Slice(12, 4)));
+        if (volumeLabelOffset == 0x14)
+        {
+            if (volumeSize < 22) return false;
+            int volumeLabelUnicodeOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(volume.Slice(16, 4)));
+            if (volumeLabelUnicodeOffset < 0x14 || volumeLabelUnicodeOffset >= volumeSize) return false;
+            _ = LinkString(volume, volumeLabelUnicodeOffset, unicode: true);
+        }
+        else if (volumeLabelOffset == 0x10)
+        {
+            _ = LinkString(volume, volumeLabelOffset, unicode: false);
+        }
+        else return false;
         int localAnsiOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(16, 4)));
         int suffixAnsiOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(24, 4)));
         if (localAnsiOffset < header || localAnsiOffset >= info.Length || suffixAnsiOffset < header || suffixAnsiOffset >= info.Length) return false;
@@ -290,13 +306,13 @@ public static class SteamConfigurationRepair
         {
             if (localUnicode < header || localUnicode >= info.Length) return false;
             basePath = LinkString(info, localUnicode, unicode: true);
-            if (baseAnsi.Length > 0 && !basePath.Equals(baseAnsi, StringComparison.OrdinalIgnoreCase)) return false;
+            if (basePath.Length > 0 && (baseAnsi.Length == 0 || !basePath.Equals(baseAnsi, StringComparison.OrdinalIgnoreCase))) return false;
         }
         if (suffixUnicode > 0)
         {
             if (suffixUnicode < header || suffixUnicode >= info.Length) return false;
             tail = LinkString(info, suffixUnicode, unicode: true);
-            if (tailAnsi.Length > 0 && !tail.Equals(tailAnsi, StringComparison.OrdinalIgnoreCase)) return false;
+            if (tail.Length > 0 && (tailAnsi.Length == 0 || !tail.Equals(tailAnsi, StringComparison.OrdinalIgnoreCase))) return false;
         }
         if (basePath.Length == 0) return false;
         target = tail.Length == 0 || basePath.EndsWith(tail, StringComparison.OrdinalIgnoreCase)

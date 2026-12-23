@@ -1237,7 +1237,8 @@ public static partial class TelemetrySanitizer
             "closure.claim_invalid", "closure.claim_missing", "closure.embedded_proof_failed",
             "closure.file_changed", "closure.handoff_invalid", "closure.handoff_uncovered",
             "closure.live_process_uncovered", "closure.live_process_unreadable", "closure.missing_quarantine",
-            "closure.missing_stop_host", "closure.plan_identity_mismatch", "closure.reparse_point_rejected",
+            "closure.missing_stop_host", "closure.plan_identity_mismatch", "closure.preflight_failed",
+            "closure.reparse_point_rejected",
             "closure.resident_unknown_payload", "closure.run_entry_indirect_mention", "closure.run_entry_uncovered",
             "closure.run_unreadable", "closure.scheduled_tasks_access_denied", "closure.script_host_unreadable",
             "closure.script_limit_or_path", "closure.shortcuts_unreadable", "closure.systray_system_copy"
@@ -1333,10 +1334,10 @@ public static partial class TelemetrySanitizer
             _blockerPaths.Count > 0 && path is not null && _blockerPaths.Contains(NormalizePathLookupKey(path)) ||
             hash is not null && _blockerHashes.Contains(hash);
 
-        [GeneratedRegex(@"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}(?![A-Za-z0-9._%+-])", RegexOptions.CultureInvariant)]
+        [GeneratedRegex(@"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,24}(?![A-Za-z0-9_%+-])", RegexOptions.CultureInvariant)]
         private static partial Regex GenericEmailRegex();
 
-        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\\/:*?""<>|\r\n;；，。\]\)]+?\.(?:dat|bin|dll|exe|tmp|cfg|ini|json|log|txt|ps1|bat|cmd|vbs|js|lnk|sys|asi|drv)(?=$|[\s""'<>|;；，。！？\)）\]】])", RegexOptions.CultureInvariant)]
+        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\\/:*?""<>|\r\n,;；，。\]\)]+?\.[A-Za-z0-9]{1,8}(?=$|[\s""'<>|,;；，。！？\)）\]】])", RegexOptions.CultureInvariant)]
         private static partial Regex SpacedCacheFileRegex();
 
         [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\s\\/:*?""<>|;，。；\]\)]+", RegexOptions.CultureInvariant)]
@@ -2316,7 +2317,7 @@ public static partial class TelemetrySanitizer
                         Detail = nodeBlocker ? string.Empty : SanitizeText(e.Detail),
                         AmsiDiagnostics = nodeBlocker ? null : e.AmsiDiagnostics
                     }).ToList(),
-                    VPetFamily = SanitizeVPetEvidence(node.VPetFamily),
+                    VPetFamily = nodeBlocker ? null : SanitizeVPetEvidence(node.VPetFamily),
                     Details = nodeBlocker ? [] : node.Details.Select(d => SanitizeText(d)).ToList()
                 });
             }

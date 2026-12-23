@@ -27,18 +27,18 @@ internal sealed partial class BrokerEngine
             throw InvalidContentEvidence();
     }
 
-    private static async Task VerifyContentEvidencePreparationAsync(RemediationPlan plan, CancellationToken token)
+    private static async Task VerifyContentEvidencePreparationAsync(RemediationPlan plan, CancellationToken token, RuleSet? rules = null)
     {
         foreach (RemediationAction action in plan.Actions.Where(a => a.ContentEvidenceRuleId is not null && a.Type == RemediationActionType.QuarantineFile))
         {
             using BrokerDirectoryLease parent = BrokerDirectoryLease.OpenParent(action.Target, action.ExpectedParentIdentity,
                 BrokerFileValidationStage.Prepare);
             await using SecureFileLease source = SecureFileLease.Open(action.Target);
-            _ = await VerifyQuarantineContentEvidenceAsync(action, source, token);
+            _ = await VerifyQuarantineContentEvidenceAsync(action, source, token, rules);
         }
     }
 
-    internal static async Task<string?> VerifyQuarantineContentEvidenceAsync(RemediationAction action, SecureFileLease source, CancellationToken token)
+    internal static async Task<string?> VerifyQuarantineContentEvidenceAsync(RemediationAction action, SecureFileLease source, CancellationToken token, RuleSet? rules = null)
     {
         ValidateContentEvidenceActionShape(action);
         if (action.ContentEvidenceRuleId is null) return null;
@@ -49,7 +49,7 @@ internal sealed partial class BrokerEngine
             throw InvalidContentEvidence();
         if (action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId)
         {
-            await using SteamAlertHandoffLease proof = await OpenHandoffProofLeaseAsync(action.Target, action.ExpectedSha256!, token, source);
+            await using SteamAlertHandoffLease proof = await OpenHandoffProofLeaseAsync(action.Target, action.ExpectedSha256!, token, source, rules);
             return SteamAlertUpdateHandoff.RuleId;
         }
         byte[] bytes = await source.ReadBytesAsync(checked((int)SteamAlertEmbeddedEvidence.MaximumBytes), token);

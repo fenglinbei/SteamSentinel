@@ -91,6 +91,6 @@ internal static class BrokerActionSequencer
     }
 
     private static bool IsClosureBlockedException(Exception ex) =>
-        ex is ClosureBlockedException ||
+        ex is ClosureBlockedException or WatchdogPredecessorClosureException ||
         (ex is InvalidOperationException && ex.Message.Contains("[closure.", StringComparison.OrdinalIgnoreCase));
 }

@@ -394,7 +394,7 @@ internal sealed partial class BrokerEngine
             string explicitDestination = Path.Combine(explicitItemRoot, SafeName(Path.GetFileName(source)) + ".quarantined");
             await QuarantineExplicitFileAsync(action, _confirmedFileTargets, explicitDestination,
                 async (record, token) => { _manifest.Records.Add(record); await PersistManifestAsync(token); },
-                ProtectPayloadFile, cancellationToken);
+                ProtectPayloadFile, cancellationToken, _rules);
             return MessageText.Create("Backend.Broker.BrokerEngine.QuarantineFileAsync.04", explicitDestination);
         }
         if (!File.Exists(source)) return MessageText.Create("Backend.Broker.BrokerEngine.QuarantineFileAsync.01");
@@ -406,9 +406,9 @@ internal sealed partial class BrokerEngine
         string currentHash = await lease.ComputeSha256Async(cancellationToken);
         if (!currentHash.Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase))
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.QuarantineFileAsync.03"), sourceText => new InvalidOperationException(sourceText));
-        string? contentProof = await VerifyQuarantineContentEvidenceAsync(action, lease, cancellationToken);
+        string? contentProof = await VerifyQuarantineContentEvidenceAsync(action, lease, cancellationToken, _rules);
         await using SteamAlertHandoffLease? handoffProof = action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId
-            ? await OpenHandoffProofLeaseAsync(source, action.ExpectedSha256!, cancellationToken, lease) : null;
+            ? await OpenHandoffProofLeaseAsync(source, action.ExpectedSha256!, cancellationToken, lease, _rules) : null;
 
         string itemRoot = Path.Combine(_incidentRoot, "items", action.ActionId.ToString("N"));
         PreparePayloadDirectory(itemRoot);

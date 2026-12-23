@@ -2,6 +2,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using SteamSentinel.Core.Inspection;
+using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
@@ -52,7 +53,7 @@ public static class BoundContentEvidence
         return false;
     }
 
-    public static async Task<string?> VerifyAsync(string path, string expectedSha256, CancellationToken token = default)
+    public static async Task<string?> VerifyAsync(string path, string expectedSha256, CancellationToken token = default, RuleSet? rules = null)
     {
         if (!Validation.IsHexSha256(expectedSha256) || Validation.ContainsReparsePoint(path)) return null;
         await using FileStream stream = new(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete,
@@ -86,7 +87,7 @@ public static class BoundContentEvidence
         }
         if (!Convert.ToHexString(hash.GetHashAndReset()).Equals(expectedSha256, StringComparison.OrdinalIgnoreCase)) return null;
         if (Path.GetExtension(path).Equals(".cmd", StringComparison.OrdinalIgnoreCase) &&
-            await SteamAlertUpdateHandoff.VerifyAsync(path, expectedSha256, token) is not null) return SteamAlertUpdateHandoff.RuleId;
+            await SteamAlertUpdateHandoff.VerifyAsync(path, expectedSha256, token, rules) is not null) return SteamAlertUpdateHandoff.RuleId;
         // Re-read the same hash-bound file stream. Report flags and resource names cannot authorize this proof.
         stream.Position = 0;
         if (SteamAlertEmbeddedEvidence.Inspect(stream, token: token) is not null) return SteamAlertEmbeddedEvidence.RuleId;

@@ -510,7 +510,8 @@ public partial class MainWindow
                 localPaths,
                 displayPaths,
                 intendedKeys,
-                baseRuleVersion);
+                baseRuleVersion,
+                preserveEmptySelection: intendedKeys.Count == 0);
 
             this.ClosureTriageCard?.ShowWaiting(record, coordinator.ResumesAfterRestart);
             ScheduleNextClosureWaitPoll();
@@ -532,10 +533,10 @@ public partial class MainWindow
 
         PendingClosureWaitRecord? resolvedRecord = _closureWaitCoordinator?.Current;
         IReadOnlyList<string> intendedKeys = resolvedRecord?.IntendedTargetKeys ?? [];
+        bool preserveEmptySelection = resolvedRecord?.PreserveEmptySelection == true;
+        // 严禁在重启后丢失 ConfirmedMalwarePaths 时回退到整组 BlockerLocalPaths，防止把良性/未确认项误勾回。
         IReadOnlyList<string> confirmedBlockerPaths = resolvedRecord?.Resolution == ClosureWaitResolution.ConfirmedMalware
-            ? (_closureWaitCoordinator?.ConfirmedMalwarePaths is { Count: > 0 } exactMalware
-                ? exactMalware
-                : resolvedRecord.BlockerLocalPaths)
+            ? (resolvedRecord.ConfirmedMalwarePaths ?? _closureWaitCoordinator?.ConfirmedMalwarePaths ?? [])
             : [];
 
         _closureWaitCoordinator?.CompleteWait();
@@ -568,9 +569,9 @@ public partial class MainWindow
             return;
         }
 
-        if (intendedKeys.Count > 0 || confirmedBlockerPaths.Count > 0)
+        if (intendedKeys.Count > 0 || preserveEmptySelection || confirmedBlockerPaths.Count > 0)
         {
-            IReadOnlyList<string> addedDisplayPaths = RestoreIntendedSelectionsAfterWait(intendedKeys, confirmedBlockerPaths);
+            IReadOnlyList<string> addedDisplayPaths = RestoreIntendedSelectionsAfterWait(intendedKeys, confirmedBlockerPaths, preserveEmptySelection);
             if (addedDisplayPaths.Count > 0 && FooterText is not null)
             {
                 FooterText.Text = DisplayText.Format(
@@ -582,9 +583,12 @@ public partial class MainWindow
 
     private void PresentClosureWaitReadyToContinue(PendingClosureWaitRecord record)
     {
-        IReadOnlyList<string>? addedItems = record.Resolution == ClosureWaitResolution.ConfirmedMalware
-            ? record.BlockerDisplayPaths
-            : null;
+        IReadOnlyList<string>? addedItems = null;
+        if (record.Resolution == ClosureWaitResolution.ConfirmedMalware)
+        {
+            IReadOnlyList<string> malwarePaths = record.ConfirmedMalwarePaths ?? _closureWaitCoordinator?.ConfirmedMalwarePaths ?? [];
+            addedItems = malwarePaths.Select(SteamAlertClosurePreflight.FormatMaskedDisplayPath).ToArray();
+        }
         this.ClosureTriageCard?.ShowReadyToContinue(record, addedItems);
         UpdateRemediationEligibility();
         UpdateCompactHeader();
@@ -723,7 +727,8 @@ public partial class MainWindow
 
     private IReadOnlyList<string> RestoreIntendedSelectionsAfterWait(
         IReadOnlyList<string> intendedKeys,
-        IReadOnlyList<string> confirmedBlockerPaths)
+        IReadOnlyList<string> confirmedBlockerPaths,
+        bool preserveEmptySelection = false)
     {
         HashSet<string> intendedSet = new(intendedKeys, StringComparer.OrdinalIgnoreCase);
         HashSet<string> confirmedBlockerSet = new(confirmedBlockerPaths, StringComparer.OrdinalIgnoreCase);
@@ -759,7 +764,7 @@ public partial class MainWindow
                     newlyAddedDisplayPaths.Add(masked);
                 }
             }
-            else if (intendedSet.Count > 0)
+            else if (intendedSet.Count > 0 || preserveEmptySelection)
             {
                 item.IsSelected = false;
             }

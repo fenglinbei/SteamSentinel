@@ -9,6 +9,8 @@ using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Broker;
 
+internal sealed class WatchdogPredecessorClosureException(string message) : UnauthorizedAccessException(message);
+
 internal sealed partial class BrokerEngine
 {
     private static bool IsScriptHostAction(RemediationAction action) =>
@@ -103,7 +105,7 @@ internal sealed partial class BrokerEngine
                 outcome.VerificationSummaryText = state.MessageText.Limit(512);
             }
             throw MessageExceptions.Create(MessageText.Create("Watchdog.PredecessorActive") + " " + state.MessageText,
-                text => new UnauthorizedAccessException(text));
+                text => new WatchdogPredecessorClosureException(text));
         }
     }
 

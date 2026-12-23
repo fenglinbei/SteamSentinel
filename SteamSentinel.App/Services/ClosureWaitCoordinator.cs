@@ -37,7 +37,9 @@ public sealed record PendingClosureWaitRecord(
     int PollAttemptCount,
     DateTimeOffset? NextPollAtUtc,
     ClosureWaitResolution Resolution,
-    string? ResolvedRuleVersion);
+    string? ResolvedRuleVersion,
+    IReadOnlyList<string>? ConfirmedMalwarePaths = null,
+    bool PreserveEmptySelection = false);
 
 /// <summary>跨重启一次性唤醒启动项登记契约（生产环境写入 HKCU RunOnce，测试可注入内存桩）。</summary>
 public interface IClosureWaitStartupRegistration
@@ -268,7 +270,8 @@ public sealed class ClosureWaitCoordinator
         IReadOnlyList<string> blockerLocalPaths,
         IReadOnlyList<string> blockerDisplayPaths,
         IReadOnlyList<string> intendedTargetKeys,
-        string baseRuleVersion)
+        string baseRuleVersion,
+        bool preserveEmptySelection = false)
     {
         string normalizedTicket = (ticketCode ?? string.Empty).Trim();
         if (!PendingClosureWaitStore.IsValidTicketCode(normalizedTicket))
@@ -312,7 +315,9 @@ public sealed class ClosureWaitCoordinator
             PollAttemptCount: 0,
             NextPollAtUtc: now + GetBackoffDelay(0),
             Resolution: ClosureWaitResolution.None,
-            ResolvedRuleVersion: null);
+            ResolvedRuleVersion: null,
+            ConfirmedMalwarePaths: null,
+            PreserveEmptySelection: preserveEmptySelection);
 
         _store.Save(record);
         bool registered = TryRegisterStartup();
@@ -339,6 +344,7 @@ public sealed class ClosureWaitCoordinator
         if (loaded.Resolution != ClosureWaitResolution.None)
         {
             TryUnregisterStartup();
+            ConfirmedMalwarePaths = loaded.ConfirmedMalwarePaths ?? [];
             Current = loaded;
             State = ClosureWaitState.ReadyToContinue;
             ResumesAfterRestart = false;
@@ -347,6 +353,7 @@ public sealed class ClosureWaitCoordinator
         }
 
         bool registered = TryRegisterStartup();
+        ConfirmedMalwarePaths = [];
         Current = loaded;
         State = ClosureWaitState.Waiting;
         ResumesAfterRestart = registered && _startupRegistration.IsRegistered;
@@ -404,7 +411,10 @@ public sealed class ClosureWaitCoordinator
                 PollAttemptCount = nextAttemptCount,
                 NextPollAtUtc = null,
                 Resolution = resolution,
-                ResolvedRuleVersion = resolvedRuleVersion
+                ResolvedRuleVersion = resolvedRuleVersion,
+                ConfirmedMalwarePaths = resolution == ClosureWaitResolution.ConfirmedMalware
+                    ? confirmedMalwarePaths.ToArray()
+                    : []
             };
 
             _store.Save(resolvedRecord);

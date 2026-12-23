@@ -204,7 +204,7 @@ internal sealed class ClosureReferenceProbe(ScanReport report, ClosurePreflightE
                         // 快捷方式解析不完整时必须记录未完成标记（fail-closed），绝不静默跳过潜在自启引用。
                         if (!link.Complete)
                         {
-                            incomplete.Add("closure.shortcut_unreadable");
+                            incomplete.Add(failure);
                             if (Encoding.Latin1.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
                                 Encoding.Unicode.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
                                 bytes.Length > 1 && Encoding.Unicode.GetString(bytes.AsSpan(1)).Contains("systray.exe", StringComparison.OrdinalIgnoreCase))

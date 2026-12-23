@@ -69,6 +69,7 @@ public sealed partial class PendingClosureWaitStore
             }
 
             using FileStream stream = new(FilePath, FileMode.Open, FileAccess.Read, FileShare.Read);
+            SteamSentinel.Core.Remediation.FileScopeSafety.ValidateHandlePath(stream.SafeFileHandle, Path.GetFullPath(FilePath));
             byte[] buffer = new byte[MaximumFileBytes + 1];
             int count = stream.ReadAtLeast(buffer, buffer.Length, throwOnEndOfStream: false);
             if (count <= 0 || count > MaximumFileBytes)
@@ -99,7 +100,9 @@ public sealed partial class PendingClosureWaitStore
                 PollAttemptCount: dto.PollAttemptCount,
                 NextPollAtUtc: dto.NextPollAtUtc,
                 Resolution: dto.Resolution,
-                ResolvedRuleVersion: dto.ResolvedRuleVersion);
+                ResolvedRuleVersion: dto.ResolvedRuleVersion,
+                ConfirmedMalwarePaths: dto.ConfirmedMalwarePaths is null ? null : dto.ConfirmedMalwarePaths.ToArray(),
+                PreserveEmptySelection: dto.PreserveEmptySelection);
 
             return TryValidateRecord(candidate, out _) ? candidate : null;
         }
@@ -137,7 +140,9 @@ public sealed partial class PendingClosureWaitStore
             PollAttemptCount = record.PollAttemptCount,
             NextPollAtUtc = record.NextPollAtUtc,
             Resolution = record.Resolution,
-            ResolvedRuleVersion = record.ResolvedRuleVersion
+            ResolvedRuleVersion = record.ResolvedRuleVersion,
+            ConfirmedMalwarePaths = record.ConfirmedMalwarePaths?.ToList(),
+            PreserveEmptySelection = record.PreserveEmptySelection
         };
 
         byte[] utf8Bytes = Utf8NoBom.GetBytes(JsonSerializer.Serialize(dto, JsonOptions));
@@ -149,23 +154,30 @@ public sealed partial class PendingClosureWaitStore
         string directory = Path.GetDirectoryName(effectivePath)
             ?? throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", effectivePath));
         EnsureSafeLocalDirectory(directory);
+        string parentIdentity = SteamSentinel.Core.Remediation.FileScopeSafety.CaptureIdentity(directory, directory: true);
 
         string temporary = effectivePath + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             using (FileStream stream = new(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
+                SteamSentinel.Core.Remediation.FileScopeSafety.ValidateHandlePath(stream.SafeFileHandle, temporary);
                 stream.Write(utf8Bytes);
                 stream.Flush(flushToDisk: true);
             }
 
-            // 覆盖改名前再次复核父目录与目标文件均非重解析点，防止按名检查与移动之间被替换为 junction。
-            if (!IsSafeLocalFilePath(effectivePath) || !IsSafeLocalDirectoryPath(directory))
+            // 覆盖改名前后复核父目录 FileId 身份与目标非重解析点，防止按名检查与移动之间目录被替换。
+            if (!IsSafeLocalFilePath(effectivePath) ||
+                !string.Equals(parentIdentity, SteamSentinel.Core.Remediation.FileScopeSafety.CaptureIdentity(directory, directory: true), StringComparison.OrdinalIgnoreCase))
             {
                 throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", effectivePath));
             }
 
             File.Move(temporary, effectivePath, overwrite: true);
+            if (!string.Equals(parentIdentity, SteamSentinel.Core.Remediation.FileScopeSafety.CaptureIdentity(directory, directory: true), StringComparison.OrdinalIgnoreCase))
+            {
+                throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", effectivePath));
+            }
         }
         finally
         {
@@ -188,13 +200,25 @@ public sealed partial class PendingClosureWaitStore
 
         try
         {
-            if (File.Exists(FilePath))
+            string full = Path.GetFullPath(FilePath);
+            string? directory = Path.GetDirectoryName(full);
+            if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory))
             {
-                File.Delete(FilePath);
+                return;
+            }
+
+            string parentIdentity = SteamSentinel.Core.Remediation.FileScopeSafety.CaptureIdentity(directory, directory: true);
+            if (IsSafeLocalFilePath(full) &&
+                string.Equals(parentIdentity, SteamSentinel.Core.Remediation.FileScopeSafety.CaptureIdentity(directory, directory: true), StringComparison.OrdinalIgnoreCase) &&
+                File.Exists(full))
+            {
+                File.Delete(full);
             }
         }
         catch (FileNotFoundException) { }
         catch (DirectoryNotFoundException) { }
+        catch (UnauthorizedAccessException) { }
+        catch (IOException) { }
     }
 
     /// <summary>校验诊断码是否严格匹配 SS-XXXX-XXXX（大写字母与数字）。</summary>
@@ -290,6 +314,21 @@ public sealed partial class PendingClosureWaitStore
             return false;
         }
 
+        if (record.ConfirmedMalwarePaths is { Count: > 0 })
+        {
+            HashSet<string> allowed = new(record.BlockerLocalPaths, StringComparer.OrdinalIgnoreCase);
+            foreach (string malwarePath in record.ConfirmedMalwarePaths)
+            {
+                if (!IsSafeEntryString(malwarePath, MaximumPathLength) ||
+                    !IsSafeBlockerPathSyntax(malwarePath) ||
+                    !allowed.Contains(malwarePath))
+                {
+                    error = "ConfirmedMalwarePaths must be a valid subset of BlockerLocalPaths.";
+                    return false;
+                }
+            }
+        }
+
         return true;
     }
 
@@ -298,7 +337,10 @@ public sealed partial class PendingClosureWaitStore
         value.Length <= maxLength &&
         !value.Any(char.IsControl);
 
-    /// <summary>拒绝 UNC、设备路径、相对路径及 NTFS 备用数据流 (ADS)，确保路径为安全的本地绝对路径。</summary>
+    /// <summary>
+    /// 纯字符串语法校验：拒绝 UNC、设备路径、相对路径、通配符、. / .. 段及 NTFS 备用数据流 (ADS)。
+    /// 注意：严禁在此查询实时文件系统状态，防止等待期间文件变为 junction 或拒访导致保存/恢复丢记录。
+    /// </summary>
     internal static bool IsSafeBlockerPathSyntax(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
@@ -308,27 +350,22 @@ public sealed partial class PendingClosureWaitStore
 
         string trimmed = path.Trim();
         if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
-            trimmed.StartsWith("//", StringComparison.Ordinal))
+            trimmed.StartsWith("//", StringComparison.Ordinal) ||
+            trimmed.Any(char.IsControl))
         {
             return false;
         }
 
         // 仅允许盘符根 X:\ 形式；盘符后出现冒号视为 NTFS 备用数据流 (ADS) 拒绝。
         if (trimmed.Length < 4 || !char.IsAsciiLetter(trimmed[0]) || trimmed[1] != ':' ||
-            (trimmed[2] != '\\' && trimmed[2] != '/') || trimmed.IndexOf(':', 2) >= 0)
+            (trimmed[2] != '\\' && trimmed[2] != '/') || trimmed.IndexOf(':', 2) >= 0 ||
+            trimmed.IndexOfAny(['*', '?', '"', '<', '>', '|']) >= 0)
         {
             return false;
         }
 
-        try
-        {
-            string full = Path.GetFullPath(trimmed);
-            return ContentDiscovery.IsLocalSafePath(full);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return false;
-        }
+        string[] segments = trimmed[3..].Split(['\\', '/'], StringSplitOptions.RemoveEmptyEntries);
+        return segments.Length > 0 && segments.All(segment => segment is not ("." or ".."));
     }
 
     private static bool IsSafeLocalDirectoryPath(string directoryPath)
@@ -458,5 +495,7 @@ public sealed partial class PendingClosureWaitStore
         public DateTimeOffset? NextPollAtUtc { get; init; }
         public ClosureWaitResolution Resolution { get; init; }
         public string? ResolvedRuleVersion { get; init; }
+        public List<string>? ConfirmedMalwarePaths { get; init; }
+        public bool PreserveEmptySelection { get; init; }
     }
 }

@@ -292,7 +292,7 @@ internal static partial class Program
         Check("V053 TelemetrySanitizer 用户名/机器名/SteamID/邮箱原文、UTF-16 与 Base64 导出命中 0 次",
             totalPiiHits == 0);
 
-        // 4. 回归：无别名裸邮箱、BiDi 控制符、带空格 cs_* 文件名、双重叠阻塞文件名、阻塞容器 Engines[].Length 归零与 ClosureFileFingerprint.Describe
+        // 4. 回归：自由文本（UserNote/RecentErrorLogs）中句末邮箱、BiDi、带空格 cs_*.zip/cs_*.dat,、双重叠文件名、阻塞容器 Engines/VPetFamily 清理
         var described = SteamSentinel.Core.Inspection.ClosureFileFingerprint.Describe(
             Encoding.ASCII.GetBytes("MZ-inert-DeskMate-marker"), ClosureBlockReason.UnknownPayload, 12345);
         string overlapShort = @"C:\Users\NoAliasUser\AppData\Local\DeskMate\helper.exe";
@@ -313,7 +313,7 @@ internal static partial class Program
                         Severity = FindingSeverity.Medium,
                         Score = 50,
                         Title = "Regression",
-                        Description = "mail=nobody@example-private.org\u202E bidi cs_alpha beta.dat and SecretCorp_helper.exe vs helper.exe",
+                        Description = "blocker item",
                         Target = overlapLong
                     }
                 ],
@@ -329,6 +329,7 @@ internal static partial class Program
                             Length = 98765,
                             Sha256 = blocker1Hash,
                             Overall = ContainerStageStatus.Failed,
+                            VPetFamily = new VPetFamilyEvidence { SourceSha256 = blocker1Hash, DerivedLength = 98765 },
                             Engines =
                             [
                                 new ContainerEngineObservation
@@ -345,6 +346,8 @@ internal static partial class Program
                 }
             },
             SteamLayout = layout,
+            UserNote = "mail=aa@example.org. bidi=\u202E cs_alpha beta.zip cs_alpha beta.dat, SecretCorp_helper.exe vs helper.exe",
+            RecentErrorLogs = ["log mail nobody@example-private.org. cs_two words.7z SecretCorp_helper.exe"],
             ClosurePreflight = new ClosurePreflightSnapshot(
                 IsBlocked: true,
                 SummaryErrorCode: "closure.resident_unknown_payload",
@@ -359,16 +362,23 @@ internal static partial class Program
                 IncompleteChecks: [],
                 CheckedAtUtc: DateTimeOffset.UtcNow)
         });
-        Check("V053 TelemetrySanitizer 回归：无别名邮箱/BiDi/带空格cs_*/双重叠文件名/Engines.Length归零及ClosureFileFingerprint.Describe",
+        using JsonDocument regDoc = JsonDocument.Parse(regressionSan.Json);
+        string noteOut = regDoc.RootElement.TryGetProperty("userNote", out JsonElement unEl) ? unEl.GetString() ?? "" : "";
+        Check("V053 TelemetrySanitizer 回归：UserNote/日志句末邮箱、BiDi、带空格cs_*.zip/dat,、双重叠文件名、Engines/VPetFamily清理与Describe",
             described.FamilyTokenIds.Contains("DeskMate", StringComparer.Ordinal) &&
             described.ReadStatus == "InvalidPE" &&
+            noteOut.Contains("[EMAIL_REDACTED].", StringComparison.Ordinal) &&
+            !regressionSan.Json.Contains("aa@example.org", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("nobody@example-private.org", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains('\u202E') &&
             !regressionSan.Json.Contains("cs_alpha", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("beta.zip", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("beta.dat", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("words.7z", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("SecretCorp", StringComparison.OrdinalIgnoreCase) &&
             !regressionSan.Json.Contains("98765", StringComparison.Ordinal) &&
-            regressionSan.Package.Scan.Containers?.AbnormalAncestorChains.All(n => n.Length == 0 && n.Engines.All(e => e.Length == 0)) == true);
+            regressionSan.Package.Scan.Containers?.AbnormalAncestorChains.All(n =>
+                n.Length == 0 && n.VPetFamily is null && n.Engines.All(e => e.Length == 0)) == true);
     }
 
     private static void TestV053UnknownCacheRedactionAndMalwareAllowlist()

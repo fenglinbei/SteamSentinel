@@ -176,6 +176,7 @@ public static class SteamAlertClosurePreflight
         public IReadOnlyList<string> Enumerate(string directory, string pattern, int maximum)
         {
             bool existedAsDirectory = false;
+            string? beforeIdentity = null;
             try
             {
                 if (!SafePath(directory)) return [];
@@ -186,15 +187,26 @@ public static class SteamAlertClosurePreflight
                     return [];
                 }
                 existedAsDirectory = true;
+                try { beforeIdentity = FileScopeSafety.CaptureIdentity(directory, directory: true); }
+                catch (Exception idEx) when (idEx is UnauthorizedAccessException or Win32Exception or IOException) { beforeIdentity = null; }
                 string[] paths = Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly)
                     .Take(maximum + 1).ToArray();
-                // 枚举结束后复核父目录属性与重解析点，防止检查与枚举之间目录被替换为链接或被删除。
+                // 枚举结束后复核父目录属性、重解析点与 FileId 身份，防止同名普通目录替换竞态。
                 if (!SafePath(directory)) return [];
                 FileAttributes afterAttrs = File.GetAttributes(directory);
                 if ((afterAttrs & FileAttributes.Directory) == 0)
                 {
                     Block(directory, ClosureBlockReason.FileChanged, "closure.file_changed");
                     return [];
+                }
+                if (beforeIdentity is not null)
+                {
+                    string afterIdentity = FileScopeSafety.CaptureIdentity(directory, directory: true);
+                    if (!string.Equals(beforeIdentity, afterIdentity, StringComparison.OrdinalIgnoreCase))
+                    {
+                        Block(directory, ClosureBlockReason.FileChanged, "closure.file_changed");
+                        return [];
+                    }
                 }
                 if (paths.Length > maximum) Block(directory, ClosureBlockReason.Other, "closure.script_limit_or_path");
                 return paths.Take(maximum).ToArray();
@@ -362,8 +374,6 @@ public static class SteamAlertClosurePreflight
                         Add(path, ClosureBlockReason.Other, _incomplete.First(), false, false, false, length, hash, content);
                     return null;
                 }
-                if (!requireEmbedded && isSystray && IsBenignClearedHash(actual, rules) && !state.Running && !state.Unreadable && !state.Autostart && _incomplete.Count == 0)
-                    return null;
 
                 bool signed = content is [0x4D, 0x5A, ..] && AuthenticodeVerifier.VerifyOffline(path, input.SafeFileHandle).Status == SignatureStatus.Valid;
                 Add(path, state.Unreadable ? ClosureBlockReason.LiveProcessUnreadable : ClosureBlockReason.UnknownPayload,

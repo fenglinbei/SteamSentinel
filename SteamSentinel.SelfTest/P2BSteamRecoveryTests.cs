@@ -90,7 +90,7 @@ internal static partial class Program
         // 3. .lnk 常见无害展示块 0xA0000002 / 0xA0000004 / 0xA0000007 放行，危险重定向块继续拦截
         byte[] lnkBenignBlocks = AppendExtraDataBlock(
             AppendExtraDataBlock(
-                AppendExtraDataBlock(lnkPortEquals, 0xA0000002u, 20),
+                AppendExtraDataBlock(lnkPortEquals, 0xA0000002u, 204),
                 0xA0000004u, 12),
             0xA0000007u, 0x314);
         byte[] lnkEnvRedirect = AppendExtraDataBlock(lnkPortEquals, 0xA0000001u, 16);

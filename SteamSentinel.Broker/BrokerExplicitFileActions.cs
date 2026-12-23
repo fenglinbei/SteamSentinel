@@ -17,7 +17,7 @@ internal sealed partial class BrokerEngine
         _confirmedFileTargets = null;
         BrokerFileScopeAuthorization? prepared = plan.ExplicitFileTargetsRequested
             ? await BrokerFileScopeAuthorization.PrepareAsync(plan, _rules, _steamLayout, token) : null;
-        if (!plan.ExplicitFileTargetsRequested) await VerifyContentEvidencePreparationAsync(plan, token);
+        if (!plan.ExplicitFileTargetsRequested) await VerifyContentEvidencePreparationAsync(plan, token, _rules);
         _preparingFileTargets = prepared;
         try { ValidateBeforeExecution(plan); }
         finally { _preparingFileTargets = null; }
@@ -69,15 +69,16 @@ internal sealed partial class BrokerEngine
 
     internal static async Task<QuarantineRecord> QuarantineExplicitFileAsync(RemediationAction action,
         BrokerFileScopeAuthorization authorization, string destination,
-        Func<QuarantineRecord, CancellationToken, Task> persistBeforeMutation, Action<string> protectPayload, CancellationToken token)
+        Func<QuarantineRecord, CancellationToken, Task> persistBeforeMutation, Action<string> protectPayload, CancellationToken token,
+        RuleSet? rules = null)
     {
         using BrokerDirectoryLease parent = BrokerDirectoryLease.OpenParent(action.Target, action.ExpectedParentIdentity);
         await using SecureFileLease source = authorization.NeedsFullMetadata(action)
             ? SecureFileLease.OpenWithSecurity(action.Target) : SecureFileLease.Open(action.Target);
         VerifiedBrokerFileTarget verified = await authorization.VerifyLockedAsync(action, source, parent, token);
-        string? contentProof = await VerifyQuarantineContentEvidenceAsync(action, source, token);
+        string? contentProof = await VerifyQuarantineContentEvidenceAsync(action, source, token, rules);
         await using SteamAlertHandoffLease? handoffProof = action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId
-            ? await OpenHandoffProofLeaseAsync(action.Target, action.ExpectedSha256!, token, source) : null;
+            ? await OpenHandoffProofLeaseAsync(action.Target, action.ExpectedSha256!, token, source, rules) : null;
         QuarantineRecord record = new()
         {
             ActionId = action.ActionId,

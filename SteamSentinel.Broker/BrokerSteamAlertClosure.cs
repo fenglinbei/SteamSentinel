@@ -90,6 +90,12 @@ internal sealed partial class BrokerEngine
             bool quarantined = WasQuarantined(path, expected);
             string? hash = collector.Inspect(path, ref bytes, expected, required: !quarantined,
                 requireEmbedded: embedded, hashOverride: hashOverride);
+            // 若本批已确认隔离删除该路径，而执行期复检发现磁盘上同路径重新存在（即便哈希相同），说明发生复活/重现，必须阻断。
+            if (quarantined && hash is not null)
+            {
+                collector.Block(path, ClosureBlockReason.FileChanged, "closure.file_changed");
+                continue;
+            }
             // Keep a completed quarantine as a historical installation seed. A rejected claim
             // can only widen read-only diagnostics: the entire plan stops before coverage.
             scopeSeeds[path] = expected;
@@ -104,11 +110,21 @@ internal sealed partial class BrokerEngine
             directory => collector.Enumerate(directory, "*", MaximumClosureFiles), collector);
         foreach (string path in scope.CandidateFiles)
         {
-            // 若首轮因“本批已隔离允许缺失”未写入 identities，而后续枚举再次发现磁盘文件，说明已重现，必须复核并阻断。
+            // 若首轮因“本批已隔离允许缺失”未写入 identities，仅在复核发现磁盘文件确实重新出现（或链接/拒访）时阻断，
+            // 确证 FileNotFound/DirectoryNotFound 的已隔离历史路径正常放行，避免多动作执行期误断。
             if (claims.ContainsKey(path))
             {
                 if (!identities.ContainsKey(path))
-                    collector.Block(path, ClosureBlockReason.FileChanged, "closure.file_changed");
+                {
+                    if (!collector.SafePath(path)) continue;
+                    try
+                    {
+                        _ = File.GetAttributes(path);
+                        collector.Block(path, ClosureBlockReason.FileChanged, "closure.file_changed");
+                    }
+                    catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { }
+                    catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException or Win32Exception or ArgumentException or InvalidOperationException or NotSupportedException or InvalidDataException) { collector.RecordFailure(path, ex); }
+                }
                 continue;
             }
             string? hash = collector.Inspect(path, ref bytes, hashOverride: hashOverride);

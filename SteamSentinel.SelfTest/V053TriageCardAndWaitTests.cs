@@ -389,6 +389,32 @@ internal static partial class Program
         coordDirWait.CancelWait();
         coordPartial.CancelWait();
 
+        // 回归：混合终态（A 恶意 + B 良性）落盘跨重启 Restore() 仅保留 A 且 PreserveEmptySelection 持久化
+        string secondBenignHash = await Hashing.Sha256FileAsync(secondUnknown);
+        V053MockStartupRegistration regMixed = new();
+        ClosureWaitCoordinator coordMixed = new(store, regMixed, () => now, FetchRulesAsync);
+        coordMixed.BeginWait("SS-MIXD-0008", [blockerPath, secondUnknown], [displayPath, @"%LOCALAPPDATA%\DeskMate\still-unknown.exe"], [], "2026.12.23.1", preserveEmptySelection: true);
+        nextRuleResult = new RuleSet
+        {
+            SchemaVersion = "3",
+            Version = "2026.12.24.5",
+            KnownHashes =
+            [
+                new HashRule { Id = "STEAMALERT-RESIDENT-MIXED", Sha256 = blockerHash, Label = "A malware", Severity = FindingSeverity.Critical, Malware = true },
+                new HashRule { Id = SteamAlertClosurePreflight.BenignClearedRulePrefix + "MIXED-B", Sha256 = secondBenignHash, Label = "B benign", Severity = FindingSeverity.Information, Malware = false }
+            ]
+        };
+        ClosureWaitState mixedResolved = await coordMixed.PollAsync();
+        ClosureWaitCoordinator coordRestoredMixed = new(store, new V053MockStartupRegistration(), () => now, FetchRulesAsync);
+        ClosureWaitState restoredMixedState = coordRestoredMixed.Restore();
+        Check("V053 ClosureWaitCoordinator 回归：混合终态跨重启仅保留 ConfirmedMalwarePaths 且 PreserveEmptySelection 持久化",
+            mixedResolved == ClosureWaitState.ReadyToContinue &&
+            restoredMixedState == ClosureWaitState.ReadyToContinue &&
+            coordRestoredMixed.Current is { PreserveEmptySelection: true } &&
+            coordRestoredMixed.ConfirmedMalwarePaths.Count == 1 &&
+            string.Equals(coordRestoredMixed.ConfirmedMalwarePaths[0], blockerPath, StringComparison.OrdinalIgnoreCase));
+        coordRestoredMixed.CompleteWait();
+
         // 退出条件 3：FileGone（即使拉取规则失败或返回 null 也应正确判 FileGone 并清除 RunOnce）
         V053MockStartupRegistration regGone = new();
         ClosureWaitCoordinator coordGone = new(store, regGone, () => now, FetchRulesAsync);
