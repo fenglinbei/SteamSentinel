@@ -84,7 +84,7 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
                 if (finding.ConfigurationKind == SteamAlertWatchdog.ScriptHostKind)
                 {
                     if (!finding.SuggestedActions.SequenceEqual([SuggestedActionKind.StopHostProcess]) || finding.IsKnownMalware ||
-                        !SteamAlertWatchdog.IsScriptHash(finding.RelatedFileSha256) ||
+                        !SteamAlertInstallation.IsScriptHash(finding.RelatedFileSha256, rules) ||
                         !PowerShellScriptHost.IsTrustedImagePath(finding.Target) ||
                         !PowerShellScriptHost.TryParse(finding.ConfigurationSnapshot, out var invocation) ||
                         !RelatedArtifactRelations.SamePath(invocation.ScriptPath, finding.RelatedFilePath ?? string.Empty))
@@ -230,7 +230,7 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
         foreach (RemediationAction file in plan.Actions.Where(a => a.UserSelectedRisk && a.Type == RemediationActionType.QuarantineFile).ToArray())
             plan.Actions.AddRange(UserRiskCompanions.Discover(file, cancellationToken));
         if (plan.Actions.Count > RemediationLimits.MaximumActionsPerPlan) throw MessageExceptions.Create(MessageText.Create("Backend.Core.RemediationPlanBuilder.BuildAsync.07"), sourceText => new InvalidDataException(sourceText));
-        OrderActionsForSafeExecution(plan.Actions);
+        OrderActionsForSafeExecution(plan.Actions, rules);
 
         return plan;
 
@@ -247,9 +247,11 @@ public sealed class RemediationPlanBuilder(RuleSet rules)
         }
     }
 
-    internal static void OrderActionsForSafeExecution(List<RemediationAction> actions)
+    internal static void OrderActionsForSafeExecution(List<RemediationAction> actions) => OrderActionsForSafeExecution(actions, null);
+
+    internal static void OrderActionsForSafeExecution(List<RemediationAction> actions, RuleSet? rules)
     {
-        RemediationDependencies.AssignAndOrder(actions);
+        RemediationDependencies.AssignAndOrder(actions, rules);
     }
 
     private static int ExecutionPhase(RemediationActionType type) => type switch

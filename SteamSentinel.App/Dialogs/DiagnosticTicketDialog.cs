@@ -5,6 +5,7 @@ using System.Windows.Controls;
 using System.Windows.Media;
 using SteamSentinel.App.Localization;
 using SteamSentinel.App.Services;
+using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Reporting;
 
 namespace SteamSentinel.App.Dialogs;
@@ -27,12 +28,15 @@ internal sealed class DiagnosticTicketDialog : Window
     private readonly Func<string?, TelemetrySanitizationInput> _buildInput;
     private readonly Action<string> _copyToClipboard;
     private readonly Func<string, string, Window?>? _previewWindowFactory;
+    private readonly ClosurePreflightSnapshot? _closurePreflight;
+    private readonly bool _allowBlockerIdentifierToggle;
 
     private readonly TextBlock _headingText;
     private readonly TextBlock _descriptionText;
     private readonly TextBlock _noteLabelText;
     private readonly TextBox _noteTextBox;
     private readonly TextBlock _noteCounterText;
+    private readonly CheckBox _includeBlockerIdentifiersCheckBox;
     private readonly TextBlock _previewSummaryText;
     private readonly Border _resultBanner;
     private readonly TextBlock _resultHeadingText;
@@ -53,6 +57,9 @@ internal sealed class DiagnosticTicketDialog : Window
     internal DiagnosticTicketPreview? LastPreview { get; private set; }
     internal TicketSubmissionReceipt? LastReceipt { get; private set; }
     internal string? LastPreviewJson => LastPreview?.PreviewJson;
+    internal bool IncludeBlockerIdentifiers =>
+        _includeBlockerIdentifiersCheckBox.Visibility == Visibility.Visible &&
+        _includeBlockerIdentifiersCheckBox.IsChecked == true;
 
     private enum StatusKind { None, Uploading, Success, Failed }
 
@@ -61,13 +68,20 @@ internal sealed class DiagnosticTicketDialog : Window
         Func<NetworkSettings> loadSettings,
         Func<string?, TelemetrySanitizationInput> buildInput,
         Action<string>? copyToClipboard = null,
-        Func<string, string, Window?>? previewWindowFactory = null)
+        Func<string, string, Window?>? previewWindowFactory = null,
+        ClosurePreflightSnapshot? closurePreflight = null,
+        bool includeBlockerIdentifiers = false,
+        bool allowBlockerIdentifierToggle = true)
     {
         _telemetryClient = telemetryClient ?? throw new ArgumentNullException(nameof(telemetryClient));
         _loadSettings = loadSettings ?? throw new ArgumentNullException(nameof(loadSettings));
         _buildInput = buildInput ?? throw new ArgumentNullException(nameof(buildInput));
         _copyToClipboard = copyToClipboard ?? (text => Clipboard.SetText(text));
         _previewWindowFactory = previewWindowFactory;
+        _closurePreflight = closurePreflight;
+        _allowBlockerIdentifierToggle = allowBlockerIdentifierToggle &&
+            closurePreflight is { Blockers.Count: > 0 } &&
+            !closurePreflight.Blockers.All(b => b.Reason == ClosureBlockReason.ReparsePointRejected);
 
         Width = 660;
         Height = 450;
@@ -146,6 +160,25 @@ internal sealed class DiagnosticTicketDialog : Window
             LastPreview = null;
         };
         body.Children.Add(_noteTextBox);
+
+        _includeBlockerIdentifiersCheckBox = new CheckBox
+        {
+            Name = "TicketIncludeBlockerIdentifiersCheckBox",
+            IsChecked = _allowBlockerIdentifierToggle && includeBlockerIdentifiers,
+            Visibility = _allowBlockerIdentifierToggle ? Visibility.Visible : Visibility.Collapsed,
+            Foreground = new SolidColorBrush(Color.FromRgb(0x0F, 0x17, 0x2A)),
+            FontSize = 11.5,
+            Margin = new Thickness(0, 8, 0, 0)
+        };
+        _includeBlockerIdentifiersCheckBox.Checked += (_, _) =>
+        {
+            if (!_submitting) BuildCurrentPreview();
+        };
+        _includeBlockerIdentifiersCheckBox.Unchecked += (_, _) =>
+        {
+            if (!_submitting) BuildCurrentPreview();
+        };
+        body.Children.Add(_includeBlockerIdentifiersCheckBox);
 
         _previewSummaryText = new TextBlock
         {
@@ -288,7 +321,7 @@ internal sealed class DiagnosticTicketDialog : Window
         foreach (FrameworkElement named in new FrameworkElement[]
         {
             layout, scroll, _headingText, _descriptionText, _noteLabelText, _noteTextBox,
-            _noteCounterText, _previewSummaryText, _resultBanner, _resultHeadingText, _ticketCodeBox,
+            _noteCounterText, _includeBlockerIdentifiersCheckBox, _previewSummaryText, _resultBanner, _resultHeadingText, _ticketCodeBox,
             _copyAgainButton, _archivePathText, _statusText, actions, _previewButton, _submitButton, _closeButton
         })
         {
@@ -318,7 +351,25 @@ internal sealed class DiagnosticTicketDialog : Window
             note = note[..MaximumNoteCharacters];
         }
 
-        DiagnosticTicketPreview preview = _telemetryClient.BuildTicketPreview(_buildInput(note));
+        TelemetrySanitizationInput baseInput = _buildInput(note);
+        TelemetrySanitizationInput effectiveInput = _closurePreflight is null
+            ? baseInput
+            : new TelemetrySanitizationInput
+            {
+                ScanReport = baseInput.ScanReport,
+                BatchSession = baseInput.BatchSession,
+                Plan = baseInput.Plan,
+                RunResult = baseInput.RunResult,
+                CaseRecord = baseInput.CaseRecord,
+                SteamLayout = baseInput.SteamLayout,
+                UserNote = baseInput.UserNote,
+                RecentErrorLogs = baseInput.RecentErrorLogs,
+                EnvironmentOverrides = baseInput.EnvironmentOverrides,
+                ClosurePreflight = baseInput.ClosurePreflight ?? _closurePreflight,
+                IncludeBlockerIdentifiers = IncludeBlockerIdentifiers
+            };
+
+        DiagnosticTicketPreview preview = _telemetryClient.BuildTicketPreview(effectiveInput);
         LastPreview = preview;
         _previewSummaryText.Text = preview.SummaryText;
         return preview;
@@ -404,6 +455,11 @@ internal sealed class DiagnosticTicketDialog : Window
         AutomationProperties.SetName(_noteTextBox, noteLabel);
         UpdateNoteCounter();
 
+        string switchLabel = DisplayText.Get("V053.DiagnosticSwitch.Label");
+        _includeBlockerIdentifiersCheckBox.Content = switchLabel;
+        _includeBlockerIdentifiersCheckBox.ToolTip = DisplayText.Get("V053.DiagnosticSwitch.PreviewSummary");
+        AutomationProperties.SetName(_includeBlockerIdentifiersCheckBox, switchLabel);
+
         if (LastPreview is not null)
         {
             BuildCurrentPreview();
@@ -468,6 +524,7 @@ internal sealed class DiagnosticTicketDialog : Window
         _previewButton.IsEnabled = !busy;
         _submitButton.IsEnabled = !busy;
         _noteTextBox.IsReadOnly = busy;
+        _includeBlockerIdentifiersCheckBox.IsEnabled = !busy;
     }
 
     private void UpdateNoteCounter()

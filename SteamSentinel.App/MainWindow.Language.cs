@@ -48,6 +48,7 @@ public partial class MainWindow
         RefreshSteamRecoveryButtonsLocalizedText();
         RefreshCloudSyncLocalizedUi();
         RefreshGuardLocalizedUi();
+        this.ClosureTriageCard?.RefreshLocalizedTexts();
 
         if (_busy)
         {

@@ -46,7 +46,7 @@ internal sealed partial class BrokerEngine
         _userRiskFiles.Clear();
         ValidateUserRiskRequestShape(plan);
         RemediationAction[] files = plan.Actions.Where(a => a.UserSelectedRisk && a.Type == RemediationActionType.QuarantineFile).ToArray();
-        var dependencies = RemediationDependencies.Build(plan.Actions);
+        var dependencies = RemediationDependencies.Build(plan.Actions, _rules);
         foreach (RemediationAction action in plan.Actions.Where(a => a.UserSelectedRisk))
         {
             string path = action.Type == RemediationActionType.RemoveRegistryValue ? action.RelatedFilePath! : action.Target;

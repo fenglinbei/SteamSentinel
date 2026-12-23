@@ -58,6 +58,17 @@ public partial class MainWindow
         Action<string, string>? onAlertShown = null)
     {
         if (_busy || _lastReport is null) return;
+        if (executePlanRunner is null && IsClosureRemediationLocked)
+        {
+            if (ResultTabs is not null) ResultTabs.SelectedIndex = 0;
+            if (_activeClosurePreflight is { IsBlocked: true } lockedSnapshot &&
+                this.ClosureTriageCard is { State: ClosureWaitState.None })
+            {
+                this.ClosureTriageCard.ShowNeedsAction(lockedSnapshot, _closureRulesUpdateAvailable);
+            }
+            UpdateRemediationEligibility();
+            return;
+        }
         if (_reportNeedsRefresh)
         {
             ShowRemediationAlert(onAlertShown, DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.01"), DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.02"), MessageBoxImage.Information);
@@ -214,16 +225,24 @@ public partial class MainWindow
                 UpdateSteamRecoveryActions();
                 UpdateScanStageOverlayVisibility();
             }
+            bool convergedClosureBlock = await TryConvergeBrokerClosureReceiptAsync(batch, original);
+            bool scheduledTasksIncomplete = HasScheduledTasksIncompleteCheck(_activeClosurePreflight);
             string guidance = SteamRecoveryGuide.BuildGuidance(
                 _findingScopeLayout,
                 batch,
                 _caseFollowUp ?? original,
                 _verifySteamExecutableSignature is null ? null : VerifyExecutableSignatureForGuide);
-            bool incompleteBatch = batch.InterruptionReasonCode is not null || batch.Targets.Any(t => t.State != RemediationTargetState.Completed);
+            bool incompleteBatch = batch.InterruptionReasonCode is not null ||
+                                   batch.Targets.Any(t => t.State != RemediationTargetState.Completed) ||
+                                   convergedClosureBlock ||
+                                   scheduledTasksIncomplete;
             bool remainingHighRisk = HasRemainingRiskAfterBatch();
-            HeaderStatusText.Text = incompleteBatch ? DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.14") : DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.15");
-            HeaderDetailText.Text = batch.Summary;
-            UpdateHeaderStatusTone(incompleteBatch ? HeaderStatusTone.Warning : HeaderStatusTone.Success);
+            if (!convergedClosureBlock)
+            {
+                HeaderStatusText.Text = incompleteBatch ? DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.14") : DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.15");
+                HeaderDetailText.Text = batch.Summary;
+                UpdateHeaderStatusTone(incompleteBatch ? HeaderStatusTone.Warning : HeaderStatusTone.Success);
+            }
             string details = HeaderDetailText.Text + "\n" + batch.InterruptionText.Display + "\n" + BatchFollowUpText.Text +
                 FormatIncompleteTargetDetails(batch) + guidance;
             if (batch.Results.SelectMany(r => r.Actions).Any(a => a.Success &&
@@ -236,6 +255,10 @@ public partial class MainWindow
             if (onDetailsPresented is not null)
             {
                 onDetailsPresented(HeaderStatusText.Text, details);
+            }
+            else if (convergedClosureBlock)
+            {
+                // 已收敛至顶部 ClosureTriageCard，不再弹出旧版多行 TextDetailsWindow。
             }
             else if (incompleteBatch || remainingHighRisk)
             {
@@ -253,6 +276,11 @@ public partial class MainWindow
         {
             HeaderStatusText.Text = DisplayText.Get("Remediation.ExecuteSelectedRemediationAsync.19");
             UpdateHeaderStatusTone(HeaderStatusTone.Warning);
+        }
+        catch (ClosureBlockedException closureEx)
+        {
+            AppErrorLog.Write("BatchRemediationClosureBlocked", closureEx);
+            ConvergeClosureBlockedException(closureEx);
         }
         catch (Exception ex)
         {
@@ -335,7 +363,8 @@ public partial class MainWindow
         bool incomplete = _caseBatch.InterruptionReasonCode is not null ||
                           _caseBatch.Targets.Any(t => t.State != RemediationTargetState.Completed);
         bool remainingHighRisk = HasRemainingRiskAfterBatch();
-        bool isSuccess = !incomplete && !remainingHighRisk;
+        bool scheduledTasksIncomplete = HasScheduledTasksIncompleteCheck(_activeClosurePreflight);
+        bool isSuccess = !incomplete && !remainingHighRisk && !scheduledTasksIncomplete;
         if (BatchOutcomeDiagnosticButton is not null)
         {
             BatchOutcomeDiagnosticButton.Visibility = isSuccess ? Visibility.Collapsed : Visibility.Visible;
@@ -353,6 +382,10 @@ public partial class MainWindow
             BatchOutcomeDetailText.Text = DisplayText.Get(ShouldShowLaunchSteamSelfCheck()
                 ? "Ui.BatchOutcome.SuccessSteamSelfCheckDetail"
                 : "Ui.BatchOutcome.SuccessDetail");
+        }
+        else if (!incomplete && !remainingHighRisk && scheduledTasksIncomplete)
+        {
+            BatchOutcomeDetailText.Text = DisplayText.Get("V053.ClosureCard.ScheduledTasksDowngradeBanner");
         }
         else
         {

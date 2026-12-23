@@ -172,7 +172,7 @@ internal sealed partial class BrokerEngine
                     actionResult.Occupancy = FileOccupancy.Inspect(action.Target, action.Type == RemediationActionType.QuarantineDirectory);
                     actionResult.MessageText = FileOccupancy.AppendTo(actionResult.MessageText, actionResult.Occupancy);
                 }
-            }, cancellationToken);
+            }, cancellationToken, _rules);
 
         await _verification.CompleteAsync(plan, _result, cancellationToken);
         _result.CompletedAtUtc = DateTimeOffset.UtcNow;
@@ -216,7 +216,7 @@ internal sealed partial class BrokerEngine
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidatePlan.09"), sourceText => new InvalidDataException(sourceText));
         ValidateUserRiskRequestShape(plan);
         ValidateContentEvidenceRequestShape(plan);
-        _ = RemediationDependencies.Build(plan.Actions);
+        _ = RemediationDependencies.Build(plan.Actions, _rules);
     }
 
     private void ValidateAction(RemediationAction action)

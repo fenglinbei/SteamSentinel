@@ -71,7 +71,7 @@ internal sealed partial class BrokerEngine
         if (configurations.Length > 16 || configurations.Select(a => a.Target).Distinct(StringComparer.Ordinal).Count() != configurations.Length)
             throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerBoundConfigurationActions.ValidateConfigurationPlan.01"), sourceText => new InvalidDataException(sourceText));
         RequireConfigurationSid(plan.RequestedBySid);
-        var dependencies = RemediationDependencies.Build(plan.Actions);
+        var dependencies = RemediationDependencies.Build(plan.Actions, _rules);
         foreach (RemediationAction action in configurations)
         {
             ValidateConfigurationAction(action);

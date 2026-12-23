@@ -112,8 +112,8 @@ internal static partial class Program
             "WMPVP Local CA", "ETALIEN Game Booster CA", "Watt Toolkit", "BeyondDimension", "NetEase UU",
             "Leigod", "DO_NOT_TRUST_FiddlerRoot", "Charles Proxy CA", "Huorong", "LiuKaiyuan (Odysseus.Yuan)"
         ];
-        Check("V051 内置规则升级为 Schema v3 且版本号保持 2026.12.13.1",
-            builtIn.SchemaVersion == "3" && builtIn.Version == "2026.12.13.1");
+        Check("V051 内置规则升级为 Schema v3 且版本号已升级为 2026.12.23.1",
+            builtIn.SchemaVersion == "3" && builtIn.Version == "2026.12.23.1");
         Check("V051 内置官方二进制白名单为空且不含禁用哈希",
             builtIn.VerifiedSteamBinaryHashes.Count == 0 &&
             !builtIn.VerifiedSteamBinaryHashes.Any(r => r.Sha256.Equals(V051ForbiddenVerifiedHash, StringComparison.OrdinalIgnoreCase)));

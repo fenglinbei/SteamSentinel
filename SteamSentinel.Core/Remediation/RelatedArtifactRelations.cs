@@ -58,16 +58,34 @@ public static class RelatedArtifactRelations
         (finding.ContentPath is null || SamePath(finding.ContentPath, finding.Target)) &&
         SteamAlertInstallation.IsEmbeddedBoundTargetPath(finding.Target);
 
+    // A previously offered resident that is absent from the selection is not a new discovery.
+    // A Run/process row referring to it cannot grant consent to quarantine it.
+    internal static HashSet<string> UnselectedResidents(IEnumerable<Finding> selected, IEnumerable<Finding> original, RuleSet rules)
+    {
+        static bool IsFileChoice(Finding finding) => finding.RelatedFilePath is null &&
+            finding.CanRemediate && finding.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile) &&
+            ContentDiscovery.IsLocalSafePath(finding.Target);
+
+        HashSet<string> paths = original.Where(f => (f.RuleId == SteamAlertEmbeddedEvidence.RuleId ||
+            SteamAlertInstallation.FamilyRole(f.RuleId, rules) == SteamAlertInstallation.ResidentRule ||
+            SteamAlertInstallation.RoleForHash(FileHash(f), rules) == SteamAlertWatchdog.PayloadRole) && IsFileChoice(f))
+            .Select(f => Path.GetFullPath(f.Target)).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        paths.ExceptWith(selected.Where(IsFileChoice).Select(f => Path.GetFullPath(f.Target)));
+        return paths;
+    }
+
     /// <summary>Close only existing report edges. Live discovery and coverage notes belong to ExpandAsync.</summary>
     public static IReadOnlyList<Finding> SelectForPlan(IEnumerable<Finding> selected, IEnumerable<Finding> allFindings, RuleSet rules)
     {
         Finding[] chosen = selected.Take(257).ToArray(), all = allFindings.Take(20001).ToArray();
         if (chosen.Length > 256 || all.Length > 20000) throw MessageExceptions.Create(MessageText.Create("Backend.Core.RelatedArtifactRelations.SelectForPlan.01"), sourceText => new InvalidDataException(sourceText));
         HashSet<string> known = rules.KnownHashes.Where(r => r.Malware).Select(r => r.Sha256).ToHashSet(StringComparer.OrdinalIgnoreCase);
+        HashSet<string> excluded = UnselectedResidents(chosen, all, rules);
         List<Finding> result = [.. chosen];
         Dictionary<string, string> identities = new(StringComparer.OrdinalIgnoreCase);
         void AddIdentity(string path, string hash)
         {
+            if (excluded.Contains(path)) return;
             if (identities.TryGetValue(path, out string? prior) && !prior.Equals(hash, StringComparison.OrdinalIgnoreCase))
                 throw MessageExceptions.Create(MessageText.Create("Backend.Core.RelatedArtifactRelations.SelectForPlan.02") + path, sourceText => new InvalidDataException(sourceText));
             identities[path] = hash;

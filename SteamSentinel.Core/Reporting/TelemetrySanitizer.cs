@@ -8,6 +8,8 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
+using SteamSentinel.Core.Remediation;
+using SteamSentinel.Core.Rules;
 using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Telemetry;
 using SteamSentinel.Core.Utilities;
@@ -47,6 +49,8 @@ public sealed class TelemetrySanitizationInput
     public string? UserNote { get; init; }
     public IReadOnlyList<string>? RecentErrorLogs { get; init; }
     public TelemetryEnvironmentOverrides? EnvironmentOverrides { get; init; }
+    public ClosurePreflightSnapshot? ClosurePreflight { get; init; }
+    public bool IncludeBlockerIdentifiers { get; init; }
 }
 
 /// <summary>遥测脱敏打包输出结果，包含结构化对象、UTF-8 JSON 与 Brotli 体积指标。</summary>
@@ -74,6 +78,38 @@ public sealed class TelemetrySanitizedPackage
     public TelemetryScanSection Scan { get; init; } = new();
     public TelemetryRemediationSection? Remediation { get; init; }
     public List<string> RecentErrorLogs { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public TelemetryClosureBlockSection? ClosureBlock { get; set; }
+}
+
+public sealed class TelemetryClosureBlockerEntry
+{
+    public string DirectoryToken { get; init; } = string.Empty;
+    public string FileToken { get; init; } = string.Empty;
+    public string Reason { get; init; } = string.Empty;
+    public string ErrorCode { get; init; } = string.Empty;
+    public bool IsRunning { get; init; }
+    public bool HasAutostartReference { get; init; }
+    public bool IsSigned { get; init; }
+    public string SizeBucket { get; init; } = string.Empty;
+    public string ReadStatus { get; init; } = string.Empty;
+    public bool IsManagedPe { get; init; }
+    public int ManifestResourceCount { get; init; }
+    public List<string> PInvokeHits { get; init; } = [];
+    public bool LoadsSiblingAssembly { get; init; }
+    public List<string> FamilyTokenIds { get; init; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? Sha256 { get; init; }
+}
+
+public sealed class TelemetryClosureBlockSection
+{
+    public bool IsBlocked { get; init; }
+    public string? SummaryErrorCode { get; init; }
+    public bool IdentifiersIncluded { get; init; }
+    public List<TelemetryClosureBlockerEntry> Blockers { get; init; } = [];
+    public List<string> PlaceholderNotes { get; init; } = [];
+    public List<string> IncompleteChecks { get; init; } = [];
 }
 
 /// <summary>脱敏后的应用版本、规则版本与系统平台元数据。</summary>
@@ -1102,6 +1138,7 @@ public static partial class TelemetrySanitizer
         public SanitizationContext(TelemetrySanitizationInput input)
         {
             _input = input;
+            IndexBlockerIdentifiers();
             // 单次打包生成 128-bit 临时随机盐，严禁跨包复用或写入输出。
             _ephemeralSalt = RandomNumberGenerator.GetBytes(16);
 
@@ -1152,7 +1189,8 @@ public static partial class TelemetrySanitizer
                 UserNote = sanitizedNote,
                 Scan = BuildScanSection(report),
                 Remediation = BuildRemediationSection(),
-                RecentErrorLogs = BuildRecentErrorLogs()
+                RecentErrorLogs = BuildRecentErrorLogs(),
+                ClosureBlock = BuildClosureBlock()
             };
 
             return package;
@@ -1164,6 +1202,8 @@ public static partial class TelemetrySanitizer
             {
                 foreach (string key in obj.Select(pair => pair.Key).ToArray())
                 {
+                    // This subtree is projected entirely from constants and validated primitives.
+                    if (key == "closureBlock" && obj[key] is JsonObject) continue;
                     if (obj[key] is JsonValue value && value.TryGetValue(out string? text) && text is not null)
                     {
                         // 此时结构化字段与路径分类脱敏已完成，仅作兜底密文/用户名/SID/账号擦洗，避免把已确认恶意文件名二次改写。
@@ -1189,6 +1229,119 @@ public static partial class TelemetrySanitizer
                     }
                 }
             }
+        }
+
+        private static readonly HashSet<string> ClosureCodes = new(StringComparer.Ordinal)
+        {
+            "closure.access_denied", "closure.autostart_limit", "closure.claim_hash_mismatch",
+            "closure.claim_invalid", "closure.claim_missing", "closure.embedded_proof_failed",
+            "closure.file_changed", "closure.handoff_invalid", "closure.handoff_uncovered",
+            "closure.live_process_uncovered", "closure.live_process_unreadable", "closure.missing_quarantine",
+            "closure.missing_stop_host", "closure.plan_identity_mismatch", "closure.reparse_point_rejected",
+            "closure.resident_unknown_payload", "closure.run_entry_indirect_mention", "closure.run_entry_uncovered",
+            "closure.run_unreadable", "closure.scheduled_tasks_access_denied", "closure.script_host_unreadable",
+            "closure.script_limit_or_path", "closure.shortcuts_unreadable", "closure.systray_system_copy"
+        };
+
+        private static readonly string[] RegisteredDirectories =
+            ["SteamAlertDemo", "DeskMateHost", "DeskMate", "WceStudents", "SteamAlertUpdater", "Updater", "cache", "Caches"];
+        private static readonly Lazy<HashSet<string>> RegisteredFiles = new(() =>
+        {
+            // Only compiled names and the embedded rule catalogue qualify. Report flags are not an allowlist.
+            var names = RuleLoader.LoadEmbedded().KnownProcessNames.ToHashSet(StringComparer.OrdinalIgnoreCase);
+            names.UnionWith(["systray.exe", "Application Frame Host.exe", "361.exe", "SteamAlertResident.exe",
+                "DeskMateResident.exe", "DeskMate.exe", "SteamIfeoLoader.exe", "SA_Setup.exe", "LnkSetup.exe",
+                "sa_watch.ps1", "watchdog.ps1", "sa_updater.ps1", "update.ps1", "sa_launch.ps1", "new.exe",
+                "SteamAlertCore.dll", "steamwrap.exe", "DuskHaven.dll", "PWLoader.dll"]);
+            return names;
+        });
+
+        private static string? SafeCode(string? code) => code is null ? null : ClosureCodes.Contains(code) ? code : "closure.other";
+        private static string FileToken(string name) => RegisteredFiles.Value.TryGetValue(name, out string? known) ? known : "[UNKNOWN_FILE]";
+        private static string Leaf(string path) => path[(path.LastIndexOfAny(['\\', '/']) + 1)..];
+
+        private TelemetryClosureBlockSection? BuildClosureBlock()
+        {
+            if (_input.ClosurePreflight is not { } snapshot) return null;
+            return new()
+            {
+                IsBlocked = snapshot.IsBlocked,
+                SummaryErrorCode = SafeCode(snapshot.SummaryErrorCode),
+                IdentifiersIncluded = _input.IncludeBlockerIdentifiers,
+                PlaceholderNotes = snapshot.PlaceholderNotes.Select(n => SafeCode(n)!).Distinct().ToList(),
+                IncompleteChecks = snapshot.IncompleteChecks.Select(n => SafeCode(n)!).Distinct().ToList(),
+                Blockers = snapshot.Blockers.Select(item =>
+                {
+                    string path = item.LocalPath.Replace('/', '\\');
+                    int index = path.LastIndexOf('\\');
+                    string parent = index >= 0 ? Leaf(path[..index]) : "";
+                    var fp = item.Fingerprint;
+                    return new TelemetryClosureBlockerEntry
+                    {
+                        DirectoryToken = RegisteredDirectories.FirstOrDefault(d => d.Equals(parent, StringComparison.OrdinalIgnoreCase)) ?? "[UNKNOWN_DIR]",
+                        FileToken = FileToken(item.FileName),
+                        Reason = Enum.IsDefined(item.Reason) ? item.Reason.ToString() : nameof(ClosureBlockReason.Other),
+                        ErrorCode = SafeCode(item.ErrorCode)!,
+                        IsRunning = item.IsRunning,
+                        HasAutostartReference = item.HasAutostartReference,
+                        IsSigned = item.IsSigned,
+                        SizeBucket = SteamAlertClosurePreflight.BucketFileSize(item.FileSizeBytes),
+                        ReadStatus = fp.ReadStatus is "Complete" or "NotPE" or "NativePE" or "InvalidPE" or "TooLarge" or
+                            "AccessDenied" or "FileChanged" or "ReparsePointRejected" or "LiveProcessUnreadable" or "Unreadable"
+                            ? fp.ReadStatus : "Other",
+                        IsManagedPe = fp.IsManagedPe,
+                        ManifestResourceCount = Math.Max(0, fp.ManifestResourceCount),
+                        PInvokeHits = ClosureFileFingerprint.ImportNames.Intersect(fp.PInvokeHits, StringComparer.Ordinal).ToList(),
+                        LoadsSiblingAssembly = fp.LoadsSiblingAssembly,
+                        FamilyTokenIds = ClosureFileFingerprint.FamilyTokens.Intersect(fp.FamilyTokenIds, StringComparer.Ordinal).ToList(),
+                        Sha256 = _input.IncludeBlockerIdentifiers && item.Reason != ClosureBlockReason.ReparsePointRejected &&
+                            Validation.IsHexSha256(item.Sha256) ? item.Sha256 : null
+                    };
+                }).ToList()
+            };
+        }
+
+        // A blocker can also occur in an existing finding, a preparation note or a log.
+        // The opt-in covers its dedicated digest field only.
+        private readonly HashSet<string> _blockerPaths = new(StringComparer.OrdinalIgnoreCase);
+        private readonly HashSet<string> _blockerHashes = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Dictionary<string, string> _blockerReplacements = new(StringComparer.OrdinalIgnoreCase);
+
+        private void IndexBlockerIdentifiers()
+        {
+            if (_input.ClosurePreflight is not { } snapshot) return;
+            foreach (var item in snapshot.Blockers)
+            {
+                foreach (string path in new[] { item.LocalPath, item.DisplayPath }.Where(p => !string.IsNullOrWhiteSpace(p)))
+                {
+                    _blockerPaths.Add(NormalizePathLookupKey(path));
+                    _blockerReplacements[path] = "[BLOCKER_PATH]";
+                    _blockerReplacements[path.Replace('\\', '/')] = "[BLOCKER_PATH]";
+                }
+                if (Validation.IsHexSha256(item.Sha256))
+                {
+                    _blockerHashes.Add(item.Sha256!);
+                    _blockerReplacements[item.Sha256!] = "[REDACTED]";
+                }
+                foreach (string leaf in new[] { item.FileName, Leaf(item.LocalPath) })
+                    if (leaf.Length > 0 && !RegisteredFiles.Value.Contains(leaf))
+                        _blockerReplacements[leaf] = leaf.StartsWith("cs_", StringComparison.OrdinalIgnoreCase) ? "cs_[REDACTED]" : "[UNKNOWN_FILE]";
+            }
+        }
+
+        private bool MatchesBlocker(string? path, string? hash = null) =>
+            _blockerPaths.Count > 0 && path is not null && _blockerPaths.Contains(NormalizePathLookupKey(path)) ||
+            hash is not null && _blockerHashes.Contains(hash);
+
+        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\s\\/:*?""<>|;，。；\]\)]+", RegexOptions.CultureInvariant)]
+        private static partial Regex CacheFileRegex();
+
+        private string ScrubBlockerText(string text)
+        {
+            foreach (var pair in _blockerReplacements)
+                text = text.Replace(pair.Key, pair.Value, StringComparison.OrdinalIgnoreCase);
+            return CacheFileRegex().Replace(text, match =>
+                RegisteredFiles.Value.Contains(match.Value) ? match.Value : "cs_[REDACTED]");
         }
 
         private void InitializeEnvironmentAndRoots()
@@ -1578,6 +1731,9 @@ public static partial class TelemetrySanitizer
                     continue;
                 }
 
+                bool blocker = MatchesBlocker(finding.Target, finding.TargetSha256) ||
+                    MatchesBlocker(finding.ContentPath, finding.Sha256) ||
+                    MatchesBlocker(finding.RelatedFilePath, finding.RelatedFileSha256);
                 retainedFindings.Add(new TelemetryFinding
                 {
                     Id = SanitizeText(finding.Id),
@@ -1586,18 +1742,18 @@ public static partial class TelemetrySanitizer
                     Severity = finding.Severity,
                     Score = finding.Score,
                     Title = SanitizeText(finding.Title),
-                    Description = SanitizeText(finding.Description, finding.IsKnownMalware),
+                    Description = blocker ? string.Empty : SanitizeText(finding.Description, finding.IsKnownMalware),
                     Target = SanitizePath(finding.Target, finding.IsKnownMalware, treatLeafAsFile: true),
-                    Evidence = SanitizeText(finding.Evidence, finding.IsKnownMalware),
+                    Evidence = blocker ? string.Empty : SanitizeText(finding.Evidence, finding.IsKnownMalware),
                     ReasonCode = SanitizeNullableText(finding.ReasonCode),
-                    Sha256 = finding.Sha256,
+                    Sha256 = blocker ? null : finding.Sha256,
                     ContentPath = SanitizeNullablePath(finding.ContentPath, finding.IsKnownMalware, treatLeafAsFile: true),
-                    TargetSha256 = finding.TargetSha256,
+                    TargetSha256 = blocker ? null : finding.TargetSha256,
                     ProcessId = finding.ProcessId,
                     RelatedFilePath = SanitizeNullablePath(finding.RelatedFilePath, finding.IsKnownMalware, treatLeafAsFile: true),
-                    RelatedFileSha256 = finding.RelatedFileSha256,
+                    RelatedFileSha256 = blocker ? null : finding.RelatedFileSha256,
                     ConfigurationKind = SanitizeNullableText(finding.ConfigurationKind),
-                    ConfigurationSnapshot = SanitizeNullableText(finding.ConfigurationSnapshot),
+                    ConfigurationSnapshot = blocker ? null : SanitizeNullableText(finding.ConfigurationSnapshot),
                     RegistryHive = SanitizeNullableText(finding.RegistryHive),
                     RegistryView = SanitizeNullableText(finding.RegistryView),
                     RegistryKey = SanitizeNullableText(finding.RegistryKey),
@@ -1605,21 +1761,21 @@ public static partial class TelemetrySanitizer
                     WorkshopId = finding.WorkshopId,
                     AppId = finding.AppId,
                     SourceKind = SanitizeNullableText(finding.SourceKind),
-                    SteamUiEvidence = SanitizeSteamUiEvidence(finding.SteamUiEvidence),
+                    SteamUiEvidence = blocker ? null : SanitizeSteamUiEvidence(finding.SteamUiEvidence),
                     IsKnownMalware = finding.IsKnownMalware,
                     CanRemediate = finding.CanRemediate,
                     HandlingReason = finding.HandlingReason,
-                    HandlingDetails = SanitizeNullableText(finding.HandlingDetails, finding.IsKnownMalware),
+                    HandlingDetails = blocker ? null : SanitizeNullableText(finding.HandlingDetails, finding.IsKnownMalware),
                     DiagnosticObservationIds = finding.DiagnosticObservationIds.Select(s => SanitizeText(s)).ToList(),
                     AssociationObservationIds = finding.AssociationObservationIds.Select(s => SanitizeText(s)).ToList(),
                     AssociationEvidenceTier = finding.AssociationEvidenceTier,
                     SuggestedActions = finding.SuggestedActions.ToArray(),
                     DetectedAtUtc = finding.DetectedAtUtc,
-                    FileSize = finding.FileSize is >= 0 ? finding.FileSize : null,
-                    FileLastWriteTimeUtc = finding.FileLastWriteTimeUtc?.ToUniversalTime(),
-                    PeFileVersion = SanitizePeMetadataText(finding.PeFileVersion),
-                    PeProductName = SanitizePeMetadataText(finding.PeProductName),
-                    PeCompanyName = SanitizePeMetadataText(finding.PeCompanyName),
+                    FileSize = !blocker && finding.FileSize is >= 0 ? finding.FileSize : null,
+                    FileLastWriteTimeUtc = blocker ? null : finding.FileLastWriteTimeUtc?.ToUniversalTime(),
+                    PeFileVersion = blocker ? null : SanitizePeMetadataText(finding.PeFileVersion),
+                    PeProductName = blocker ? null : SanitizePeMetadataText(finding.PeProductName),
+                    PeCompanyName = blocker ? null : SanitizePeMetadataText(finding.PeCompanyName),
                     SignatureStatusName = SanitizeSignatureStatusName(finding.SignatureStatusName),
                     WinTrustErrorHex = SanitizeWinTrustErrorHex(finding.WinTrustErrorHex),
                     ConfigKeyNames = SanitizeConfigKeyNames(finding.ConfigKeyNames)
@@ -1989,7 +2145,7 @@ public static partial class TelemetrySanitizer
                     ImagePath = SanitizePath(h.ImagePath, isKnownMalware: false, treatLeafAsFile: true),
                     CommandLine = SanitizeNullableText(h.CommandLine),
                     WorkingDirectory = SanitizeNullablePath(h.WorkingDirectory, isKnownMalware: false, treatLeafAsFile: false),
-                    ImageSha256 = h.ImageSha256,
+                    ImageSha256 = MatchesBlocker(h.ImagePath, h.ImageSha256) ? null : h.ImageSha256,
                     SignatureStatus = SanitizeText(h.SignatureStatus),
                     SignatureDetail = SanitizeText(h.SignatureDetail),
                     Status = h.Status,
@@ -2008,8 +2164,8 @@ public static partial class TelemetrySanitizer
                     Reason = SanitizeText(c.Reason),
                     Status = c.Status,
                     Detail = SanitizeText(c.Detail),
-                    Sha256 = c.Sha256,
-                    Length = c.Length,
+                    Sha256 = MatchesBlocker(c.Path, c.Sha256) ? null : c.Sha256,
+                    Length = MatchesBlocker(c.Path, c.Sha256) ? 0 : c.Length,
                     VerifiedAtUtc = c.VerifiedAtUtc,
                     ContentStatus = c.ContentStatus,
                     ContentDetail = SanitizeText(c.ContentDetail),
@@ -2103,11 +2259,11 @@ public static partial class TelemetrySanitizer
                     Kind = node.Kind,
                     DisplayPath = SanitizePath(node.DisplayPath, isKnownMalware: false, treatLeafAsFile: true),
                     OriginalTarget = SanitizePath(node.OriginalTarget, isKnownMalware: false, treatLeafAsFile: true),
-                    OriginalTargetSha256 = node.OriginalTargetSha256,
+                    OriginalTargetSha256 = MatchesBlocker(node.OriginalTarget, node.OriginalTargetSha256) ? null : node.OriginalTargetSha256,
                     Format = SanitizeText(node.Format),
                     Depth = node.Depth,
-                    Length = node.Length,
-                    Sha256 = node.Sha256,
+                    Length = MatchesBlocker(node.DisplayPath, node.Sha256) ? 0 : node.Length,
+                    Sha256 = MatchesBlocker(node.DisplayPath, node.Sha256) ? null : node.Sha256,
                     Recognition = node.Recognition,
                     DirectoryRead = node.DirectoryRead,
                     Decryption = node.Decryption,
@@ -2195,12 +2351,12 @@ public static partial class TelemetrySanitizer
                     Type = a.Type,
                     DisplayName = SanitizeText(a.DisplayName, a.IsKnownMalware),
                     Target = SanitizePath(a.Target, a.IsKnownMalware, treatLeafAsFile: true),
-                    ExpectedSha256 = a.ExpectedSha256,
-                    RepairedSha256 = a.RepairedSha256,
+                    ExpectedSha256 = MatchesBlocker(a.Target, a.ExpectedSha256) ? null : a.ExpectedSha256,
+                    RepairedSha256 = MatchesBlocker(a.Target, a.RepairedSha256) ? null : a.RepairedSha256,
                     IsKnownMalware = a.IsKnownMalware,
                     ConfidenceScore = a.ConfidenceScore,
                     RelatedFilePath = SanitizeNullablePath(a.RelatedFilePath, a.IsKnownMalware, treatLeafAsFile: true),
-                    RelatedFileSha256 = a.RelatedFileSha256,
+                    RelatedFileSha256 = MatchesBlocker(a.RelatedFilePath, a.RelatedFileSha256) ? null : a.RelatedFileSha256,
                     RegistryHive = SanitizeNullableText(a.RegistryHive),
                     RegistryView = SanitizeNullableText(a.RegistryView),
                     RegistryKey = SanitizeNullableText(a.RegistryKey),
@@ -2502,6 +2658,10 @@ public static partial class TelemetrySanitizer
             ExtractUsernameFromPath(outerPart);
 
             string normalizedOuter = outerPart.Replace('/', '\\');
+            if (MatchesBlocker(normalizedOuter)) return "[BLOCKER_PATH]";
+            string leaf = Leaf(normalizedOuter);
+            if (leaf.StartsWith("cs_", StringComparison.OrdinalIgnoreCase) && !RegisteredFiles.Value.Contains(leaf))
+                normalizedOuter = normalizedOuter[..^leaf.Length] + "cs_[REDACTED]";
             bool effectiveIsMalware = isKnownMalware || IsConfirmedMalwarePath(normalizedOuter);
             string sanitizedOuter;
 
@@ -2681,7 +2841,7 @@ public static partial class TelemetrySanitizer
                 return string.Empty;
             }
 
-            string current = value;
+            string current = ScrubBlockerText(value);
 
             // 1. 先处理文本中内嵌的完整 Windows 文件路径（避免吞掉路径后的英文描述词）。
             current = EmbeddedWindowsFilePathRegex().Replace(current, match =>
@@ -2736,7 +2896,7 @@ public static partial class TelemetrySanitizer
                 return string.Empty;
             }
 
-            string current = text;
+            string current = ScrubBlockerText(text);
 
             // 1. 统一替换显式记录的用户 SID 与所有 S-1-5-21 / S-1-12-1 SID。
             foreach ((string rawSid, string mappedSid) in _explicitSidLookup)
@@ -2834,7 +2994,8 @@ public static partial class TelemetrySanitizer
             int lastSlash = sanitizedPath.LastIndexOf('\\');
             string parent = lastSlash >= 0 ? sanitizedPath[..(lastSlash + 1)] : string.Empty;
             string leaf = lastSlash >= 0 ? sanitizedPath[(lastSlash + 1)..] : sanitizedPath;
-            if (string.IsNullOrWhiteSpace(leaf) || leaf.StartsWith("[USER_FILE_#", StringComparison.Ordinal))
+            if (string.IsNullOrWhiteSpace(leaf) || leaf.StartsWith("[USER_FILE_#", StringComparison.Ordinal) ||
+                leaf == "cs_[REDACTED]" || RegisteredFiles.Value.Contains(leaf))
             {
                 return sanitizedPath;
             }

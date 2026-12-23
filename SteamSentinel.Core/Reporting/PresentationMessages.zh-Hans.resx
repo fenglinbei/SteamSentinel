@@ -12436,4 +12436,53 @@ DER SHA-256：{3}
   <data name="V051.Coverage.AdminTasksHint" xml:space="preserve"><value>当前为普通权限，计划任务未能查看；如需彻底排查请点「管理员窗口」重扫。</value></data>
   <data name="V051.SteamConfig.CryptCompanionPreviewAction" xml:space="preserve"><value>备份并移除旧版组件（Steam 将按需重建）</value></data>
   <data name="V051.SteamConfig.LegacyCefPreviewAction" xml:space="preserve"><value>备份并清理旧版 Steam 遗留文件</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261213.label" xml:space="preserve"><value>SteamAlert 假红信驻留宿主（2026-12-13 样本）</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261213.evidence" xml:space="preserve"><value>文件哈希与已核验的 DeskMate 驻留宿主完全一致。</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261213.label" xml:space="preserve"><value>SteamAlert 假红信核心载荷（2026-12-13 样本）</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261213.evidence" xml:space="preserve"><value>文件哈希与已核验的 SteamAlertCore 核心载荷完全一致。</value></data>
+  <data name="V053.DiagnosticSwitch.Label" xml:space="preserve"><value>附上这个文件的识别码（不会发送文件）</value></data>
+  <data name="V053.DiagnosticSwitch.PreviewButton" xml:space="preserve"><value>会发送什么？</value></data>
+  <data name="V053.DiagnosticSwitch.PreviewSummary" xml:space="preserve"><value>不含文件、用户名、完整路径和 Steam 账号，预览内容与实际发送完全一致。</value></data>
+  <data name="V053.ClosureCard.Action.UpdateRules" xml:space="preserve"><value>更新规则并重试</value></data>
+  <data name="V053.ClosureCard.Action.SubmitDiagnostic" xml:space="preserve"><value>提交诊断</value></data>
+  <data name="V053.ClosureCard.Action.RetryAsAdmin" xml:space="preserve"><value>以管理员重试</value></data>
+  <data name="V053.ClosureCard.Action.Rescan" xml:space="preserve"><value>重新扫描</value></data>
+  <data name="V053.ClosureCard.Action.CopyInfo" xml:space="preserve"><value>复制信息</value></data>
+  <data name="V053.ClosureCard.Action.CopyPath" xml:space="preserve"><value>复制路径</value></data>
+  <data name="V053.ClosureCard.Title.NeedsAction" xml:space="preserve"><value>已暂停清理，防止残留复原</value></data>
+  <data name="V053.ClosureCard.Title.Waiting" xml:space="preserve"><value>正在等待规则核验结果</value></data>
+  <data name="V053.ClosureCard.Title.ReadyToContinue" xml:space="preserve"><value>核验已完成，可继续清理</value></data>
+  <data name="V053.ClosureCard.Reason.UnknownPayload" xml:space="preserve"><value>相关目录中发现 {0} 个尚未收录的未知文件。为避免清理不彻底导致木马复原，已整批暂停，请先提交诊断核验。</value></data>
+  <data name="V053.ClosureCard.Reason.UnknownPayloadUpdateAvailable" xml:space="preserve"><value>相关目录中发现 {0} 个尚未识别的文件。检测到更新的签名规则包，建议先更新规则并重试。</value></data>
+  <data name="V053.ClosureCard.Reason.AccessDenied" xml:space="preserve"><value>当前权限无法读取 {0} 个相关文件。请切换到管理员窗口重试，以便完整核查整条链路。</value></data>
+  <data name="V053.ClosureCard.Reason.LiveProcessUnreadable" xml:space="preserve"><value>当前权限无法核验 {0} 个运行中进程映像。请切换到管理员窗口重试，确认是否属于同一恶意链路。</value></data>
+  <data name="V053.ClosureCard.Reason.FileChanged" xml:space="preserve"><value>检测期间有 {0} 个相关文件发生变动。请重新扫描以确认最新状态后再清理。</value></data>
+  <data name="V053.ClosureCard.Reason.ReparsePointRejected" xml:space="preserve"><value>相关目录中发现 {0} 个符号链接或目录联接。为保障安全已暂停整批清理，请提交诊断协助排查。</value></data>
+  <data name="V053.ClosureCard.Reason.Other" xml:space="preserve"><value>存在 {0} 项未通过闭合安全校验的阻塞项，已整批暂停清理，请提交诊断协助处理。</value></data>
+  <data name="V053.ClosureCard.Reason.NoDetails" xml:space="preserve"><value>闭合安全校验拦截了本次清理，但未返回具体条目明细。请重新扫描获取最新状态。</value></data>
+  <data name="V053.ClosureCard.AccountSafetyNotice" xml:space="preserve"><value>请先保护 Steam 账号：1）退出 Steam，清完前不要登录、扫码或修改密码；2）在手机 Steam App 中移除其他已授权设备。</value></data>
+  <data name="V053.ClosureCard.BlockerFlag.Running" xml:space="preserve"><value>运行中</value></data>
+  <data name="V053.ClosureCard.BlockerFlag.Autostart" xml:space="preserve"><value>自启引用</value></data>
+  <data name="V053.ClosureCard.Incomplete.ScheduledTasksDenied" xml:space="preserve"><value>当前无权限检查计划任务，暂不能判定为已彻底清理；如需彻底核查请以管理员身份复查。</value></data>
+  <data name="V053.ClosureCard.Incomplete.LiveProcessUnreadable" xml:space="preserve"><value>当前权限下有部分运行中进程未能核验。</value></data>
+  <data name="V053.ClosureCard.Incomplete.RunUnreadable" xml:space="preserve"><value>部分开机自启注册表项未能读取。</value></data>
+  <data name="V053.ClosureCard.Incomplete.ShortcutsUnreadable" xml:space="preserve"><value>部分 Steam 快捷方式未能读取。</value></data>
+  <data name="V053.ClosureCard.Incomplete.AutostartLimit" xml:space="preserve"><value>自启条目数量超出上限，部分条目未能核查。</value></data>
+  <data name="V053.ClosureCard.Incomplete.Generic" xml:space="preserve"><value>部分后台安全核查未能完整完成。</value></data>
+  <data name="V053.ClosureCard.CopyInfo.SummaryHeader" xml:space="preserve"><value>闭合预检摘要 [{0}] — 共 {1} 个阻塞项</value></data>
+  <data name="V053.ClosureCard.CopiedNotice" xml:space="preserve"><value>已复制</value></data>
+  <data name="V053.ClosureCard.LockAvailabilityNotice" xml:space="preserve"><value>整批清理已锁定，请先处理上方卡片中的阻塞项。</value></data>
+  <data name="V053.ClosureCard.ScheduledTasksDowngradeBanner" xml:space="preserve"><value>当前无权限检查计划任务，暂不能判定为已清理干净；请使用管理员窗口复查。</value></data>
+  <data name="V053.ClosureWait.Action.StopWaiting" xml:space="preserve"><value>不再等待</value></data>
+  <data name="V053.ClosureWait.Action.Continue" xml:space="preserve"><value>继续清理</value></data>
+  <data name="V053.ClosureWait.InvalidRecord" xml:space="preserve"><value>跨重启等待记录格式或字段无效。</value></data>
+  <data name="V053.ClosureWait.TicketCode" xml:space="preserve"><value>诊断码：{0}</value></data>
+  <data name="V053.ClosureWait.Reason.Waiting" xml:space="preserve"><value>已提交 {0} 个阻塞项的诊断信息，正在自动轮询最新签名规则并保留你的原勾选意向。</value></data>
+  <data name="V053.ClosureWait.Hint.AutoResume" xml:space="preserve"><value>可放心关闭软件或重启电脑，下次开机后会自动继续等待并在就绪时提醒你。</value></data>
+  <data name="V053.ClosureWait.Hint.SessionOnly" xml:space="preserve"><value>保持 SteamSentinel 开启将继续后台轮询规则，或稍后重新打开以继续检查。</value></data>
+  <data name="V053.ClosureWait.Resolution.ConfirmedMalware" xml:space="preserve"><value>规则 {0} 已确认该阻塞文件属于恶意链路。将保留你的原勾选意向，并在重扫后一并纳入新增确认项。</value></data>
+  <data name="V053.ClosureWait.Resolution.ConfirmedBenign" xml:space="preserve"><value>规则 {0} 已核验该文件为正常程序。后续清理会自动跳过它并放行其余已勾选项。</value></data>
+  <data name="V053.ClosureWait.Resolution.FileGone" xml:space="preserve"><value>该阻塞文件已不存在。点击「继续清理」将重新扫描并继续处理剩余项。</value></data>
+  <data name="V053.ClosureWait.AddedItemsHeader" xml:space="preserve"><value>本次新增纳入清理的确认项：{0}</value></data>
+  <data name="V053.ClosureWait.ReadyHint" xml:space="preserve"><value>点击「继续清理」将按最新规则重新扫描并保留原有勾选意向。</value></data>
 </root>

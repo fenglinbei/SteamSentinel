@@ -691,6 +691,7 @@ public partial class MainWindow
         Localization.Localizer.Instance.LanguageChanged -= OnLanguageChanged;
         _scanCancellation?.Cancel();
         HideActivity();
+        DisposeClosureTriageIntegration();
         DisposeCloudServices();
     }
 }

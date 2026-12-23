@@ -13,7 +13,7 @@ public partial class MainWindow
     {
         Ready, Busy, RestartRequired, RecoveryUnavailable, PreviousExecutionUnresolved,
         RescanRequired, EndedUnknownRescanRequired, ScanRequired, NoActionableFindings, ReviewRequired,
-        InstallationUnavailable, EndedUnknown, EndedUnknownNoActionableFindings
+        InstallationUnavailable, EndedUnknown, EndedUnknownNoActionableFindings, ClosureBlocked
     }
 
     internal enum RemediationAvailabilityAction { None, CheckRecovery, Rescan, CheckInstallation, ViewRecords }
@@ -35,6 +35,8 @@ public partial class MainWindow
             ? new(RemediationAvailabilityState.ScanRequired, RemediationAvailabilityAction.None, false)
             : new(_hasEndedUnknownExecution ? RemediationAvailabilityState.EndedUnknownRescanRequired : RemediationAvailabilityState.RescanRequired,
                 RemediationAvailabilityAction.Rescan, false);
+        if (IsClosureRemediationLocked)
+            return new(RemediationAvailabilityState.ClosureBlocked, RemediationAvailabilityAction.None, false);
         if (counts.SelectableCount == 0)
         {
             if (_hasEndedUnknownExecution) return new(RemediationAvailabilityState.EndedUnknownNoActionableFindings, RemediationAvailabilityAction.ViewRecords, false);
@@ -63,6 +65,7 @@ public partial class MainWindow
         RemediationAvailabilityState.InstallationUnavailable => DisplayText.Get("Ui.RemediationAvailability.InstallationUnavailable"),
         RemediationAvailabilityState.EndedUnknown => DisplayText.Get("Ui.RemediationAvailability.EndedUnknown"),
         RemediationAvailabilityState.EndedUnknownNoActionableFindings => DisplayText.Get("Ui.RemediationAvailability.EndedUnknownNoActionableFindings"),
+        RemediationAvailabilityState.ClosureBlocked => DisplayText.Get("V053.ClosureCard.LockAvailabilityNotice"),
         _ => DisplayText.Get("Ui.RemediationAvailability.Ready")
     };
 

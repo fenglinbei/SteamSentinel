@@ -13,6 +13,7 @@ public static class SteamAlertInstallation
     public const string ResidentRule = "STEAMALERT-RESIDENT";
     public const string UpdatedResidentRule = "STEAMALERT-RESIDENT-20261117";
     public const string DeskMateResidentRule = "STEAMALERT-RESIDENT-20261201";
+    public const string DeskMateResident20261213Rule = "STEAMALERT-RESIDENT-20261213";
     public const string DeskMateWatchdogRule = "STEAMALERT-WATCHDOG-20261201";
     public const string DeskMateWatchdogNoBomRule = "STEAMALERT-WATCHDOG-20261201-NOBOM";
     public const string DeskMateWatchdog20261213Rule = "STEAMALERT-WATCHDOG-20261213";
@@ -52,7 +53,7 @@ public static class SteamAlertInstallation
     internal static string? FamilyRole(string ruleId) => ruleId switch
     {
         LoaderRule or RimWorldLoaderRule => LoaderRule,
-        ResidentRule or UpdatedResidentRule or DeskMateResidentRule or ApplicationFrameHostRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
+        ResidentRule or UpdatedResidentRule or DeskMateResidentRule or DeskMateResident20261213Rule or ApplicationFrameHostRule or LnkSetupRule or IfeoSetupRule or IfeoLoaderRule or SteamAlertEmbeddedEvidence.RuleId => ResidentRule,
         SteamAlertWatchdog.WatchdogRole or "STEAMALERT-WATCHDOG-NOBOM" or DeskMateWatchdogRule or DeskMateWatchdogNoBomRule or DeskMateWatchdog20261213Rule or DeskMateWatchdog20261213NoBomRule => SteamAlertWatchdog.WatchdogRole,
         SteamAlertWatchdog.UpdaterRole or "STEAMALERT-UPDATER-NOBOM" => SteamAlertWatchdog.UpdaterRole,
         SteamAlertWatchdog.LauncherRole or "STEAMALERT-LAUNCHER-NOBOM" => SteamAlertWatchdog.LauncherRole,
@@ -354,9 +355,9 @@ public static class SteamAlertInstallation
     }
 
     // Match a physical file, never the identity of a member inside an archive.
-    internal static bool IsFamilyFile(Finding finding, IReadOnlyDictionary<string, HashRule> known)
+    internal static bool IsFamilyFile(Finding finding, IReadOnlyDictionary<string, HashRule> known, RuleSet? rules = null)
     {
-        bool knownFamily = FamilyRole(finding.RuleId) is not null && finding.Sha256 is { } knownHash &&
+        bool knownFamily = FamilyRole(finding.RuleId, rules) is not null && finding.Sha256 is { } knownHash &&
             known.TryGetValue(knownHash, out HashRule? rule) && rule.Malware && rule.Id == finding.RuleId;
         bool embedded = finding.RuleId == SteamAlertEmbeddedEvidence.RuleId && finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode &&
             Validation.IsHexSha256(finding.Sha256);
@@ -370,8 +371,8 @@ public static class SteamAlertInstallation
 
     internal static IEnumerable<Finding> InstalledPeers(IEnumerable<Finding> findings, IReadOnlyDictionary<string, HashRule> known,
         SteamLayout layout, string residentDirectory, string? updaterDirectory = null, string? deskMateDirectory = null,
-        string? cachesDirectory = null, RuleSet? rules = null) =>
-        findings.Where(f => IsFamilyFile(f, known) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory, rules));
+        string? cachesDirectory = null, RuleSet? rules = null, IReadOnlyDictionary<string, string>? folderOverrides = null) =>
+        findings.Where(f => IsFamilyFile(f, known, rules) && IsInstalled(f.RuleId, f.Target, layout, residentDirectory, updaterDirectory, deskMateDirectory, cachesDirectory, rules, folderOverrides));
 
     // The system-only phase may finish before Workshop scanning. These paths are probes:
     // only a verified family component identity can add an action to the preview.
@@ -433,19 +434,19 @@ public static class SteamAlertInstallation
         }
     }
 
-    internal static string? InstalledSeedRole(Finding finding, IReadOnlyDictionary<string, HashRule> known)
+    internal static string? InstalledSeedRole(Finding finding, IReadOnlyDictionary<string, HashRule> known, RuleSet? rules = null)
     {
-        if (IsFamilyFile(finding, known)) return FamilyRole(finding.RuleId);
+        if (IsFamilyFile(finding, known, rules)) return FamilyRole(finding.RuleId, rules);
         if (finding.Category is not (FindingCategory.Persistence or FindingCategory.Process) ||
             !RemediationEvidencePolicy.CanRemediate(finding)) return null;
-        bool directProcess = finding.Category == FindingCategory.Process && FamilyRole(finding.RuleId) is not null &&
+        bool directProcess = finding.Category == FindingCategory.Process && FamilyRole(finding.RuleId, rules) is not null &&
             finding.ProcessId is not null && finding.RelatedFilePath is null;
         string? hash = directProcess ? finding.Sha256 : finding.RelatedFileSha256;
         string? path = directProcess ? finding.Target : finding.RelatedFilePath;
         if (finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode && path is not null && Validation.IsHexSha256(hash) &&
             ContentDiscovery.IsLocalSafePath(path)) return ResidentRule;
         return path is not null && hash is not null && known.TryGetValue(hash, out HashRule? rule) &&
-            rule.Malware && ContentDiscovery.IsLocalSafePath(path) ? FamilyRole(rule.Id) : null;
+            rule.Malware && ContentDiscovery.IsLocalSafePath(path) ? FamilyRole(rule.Id, rules) : null;
     }
 
     /// <summary>
@@ -464,7 +465,7 @@ public static class SteamAlertInstallation
           IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory)
         : FamilyRole(ruleId, rules) switch
         {
-            ResidentRule => IsInstalledResidentPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), rules, folderOverrides) ||
+            ResidentRule => IsInstalledResidentPayloadPath(path, residentDirectory, ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory), updaterDirectory, rules, folderOverrides) ||
                 IsResurrectionCachePath(path, residentDirectory, updaterDirectory, cachesDirectory) ||
                 ProbePaths(ResidentRule, layout, residentDirectory, updaterDirectory, deskMateDirectory).Any(probe => RelatedArtifactRelations.SamePath(path, probe)),
             SteamAlertWatchdog.WatchdogRole or SteamAlertWatchdog.UpdaterRole or SteamAlertWatchdog.LauncherRole =>
@@ -525,6 +526,10 @@ public static class SteamAlertInstallation
 
     private static readonly string[] ResidentPayloadSuffixes = [".exe", ".exe.bak", ".exe.old", ".new.exe"];
 
+    internal static bool IsResidentPayloadName(string name, RuleSet? rules) =>
+        ResidentPayloadSuffixes.Concat(DeclarativeBackupExtensions(rules))
+            .Any(suffix => name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase));
+
     /// <summary>
     /// 判定路径是否为驻留目录（SteamAlertDemo/DeskMateHost）顶层的宿主载荷或其更新/回滚副本
     /// （*.exe、*.exe.bak、*.exe.old、*.new.exe），或任一更新器目录下的 cache\new.exe。
@@ -544,11 +549,7 @@ public static class SteamAlertInstallation
         string? parent = Path.GetDirectoryName(full);
         if (string.IsNullOrEmpty(parent)) return false;
         string name = Path.GetFileName(full);
-        IReadOnlyList<string> declarativeBackupExts = DeclarativeBackupExtensions(rules);
-        bool matchesPayloadSuffix =
-            ResidentPayloadSuffixes.Any(suffix => name.Length > suffix.Length && name.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)) ||
-            declarativeBackupExts.Any(ext => name.Length > ext.Length && name.EndsWith(ext, StringComparison.OrdinalIgnoreCase));
-        if (matchesPayloadSuffix)
+        if (IsResidentPayloadName(name, rules))
         {
             string? deskMate = ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory);
             if (SameDirectory(parent, residentDirectory) ||

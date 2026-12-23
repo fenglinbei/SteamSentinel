@@ -148,6 +148,7 @@ public partial class MainWindow : Window
         UpdateHeaderStatusTone(HeaderStatusTone.Neutral);
         InitializeCloudAndSettingsIntegration();
         InitializeGuardIntegration();
+        InitializeClosureTriageIntegration();
         Localizer.Instance.LanguageChanged += OnLanguageChanged;
         Loaded += MainWindow_Loaded;
         Closing += MainWindow_Closing;
@@ -193,6 +194,7 @@ public partial class MainWindow : Window
                 _ = Dispatcher.BeginInvoke(new Func<Task>(RunInteractiveStartupCloudTasksAsync));
             }
             _ = Dispatcher.BeginInvoke(new Func<Task>(RunPendingGuardStartupActionsAsync));
+            _ = Dispatcher.BeginInvoke(new Func<Task>(RestorePendingClosureWaitOnStartupAsync));
         }
     }
 
@@ -318,6 +320,7 @@ public partial class MainWindow : Window
         if (_busy) return;
         _hasScanVerdict = false;
         ScanVerdictBanner.Visibility = Visibility.Collapsed;
+        ClearTransientClosurePreflightForNewScan();
         SetBusy(true);
         ShowActivity(ActivityPhase.Scanning);
         Findings.Clear();
@@ -451,6 +454,7 @@ public partial class MainWindow : Window
                 _lastFullSystemAndContentScanId = _lastReport.ScanId;
             PopulateFindings(_lastReport);
             UpdateSummary(_lastReport);
+            await EvaluatePostScanClosurePreflightAsync(_lastReport, token);
             _ = TryDispatchScanTelemetryPulsesAsync(_lastReport, scanFailure: null);
         }
         catch (OperationCanceledException ex)
@@ -725,6 +729,9 @@ public partial class MainWindow : Window
         if (report.Coverage == ScanCoverage.Partial &&
             (confirmed || suspicious || handling.AttentionCount > 0 || handling.Actionable > 0))
             HeaderDetailText.Text = DisplayText.Get(explicitContentUnchecked ? "Coverage.ExplicitRootsUnchecked.Detail" : "FindingPriority.Incomplete");
+        if (tone == HeaderStatusTone.Success &&
+            (HasScheduledTasksIncompleteCheck(_activeClosurePreflight) || _activeClosurePreflight is { IsBlocked: true }))
+            tone = HeaderStatusTone.Warning;
         UpdateHeaderStatusTone(tone);
         string scanName = report.Mode == ScanMode.Quick ? DisplayText.Get("Ui.xaml.UpdateSummary.21") : DisplayText.Get("Ui.xaml.UpdateSummary.22");
         ProgressStageText.Text = report.Coverage == ScanCoverage.Skipped ? DisplayText.Get("Ui.xaml.UpdateSummary.23") :
@@ -797,6 +804,14 @@ public partial class MainWindow : Window
             ScanVerdictBanner.BorderBrush = VerdictReviewBorder;
             ScanVerdictText.Foreground = VerdictReviewForeground;
             ScanVerdictText.Text = DisplayText.Format(reviewKey, count);
+        }
+        else if (HasScheduledTasksIncompleteCheck(_activeClosurePreflight))
+        {
+            ScanVerdictBanner.Background = VerdictReviewBackground;
+            ScanVerdictBanner.BorderBrush = VerdictReviewBorder;
+            ScanVerdictText.Foreground = VerdictReviewForeground;
+            ScanVerdictText.Text = DisplayText.Get("V053.ClosureCard.ScheduledTasksDowngradeBanner");
+            showIncompleteDiagnosticButton = true;
         }
         else if (showIncompleteDiagnosticButton)
         {

@@ -694,15 +694,22 @@ public partial class MainWindow
     /// <summary>创建脱敏诊断工单输入并构造可独立测试的 DiagnosticTicketDialog。</summary>
     internal DiagnosticTicketDialog CreateDiagnosticTicketDialog(
         Action<string>? copyToClipboard = null,
-        Func<string, string, Window?>? previewWindowFactory = null)
+        Func<string, string, Window?>? previewWindowFactory = null,
+        ClosurePreflightSnapshot? closurePreflight = null,
+        bool includeBlockerIdentifiers = false,
+        bool allowBlockerIdentifierToggle = true)
     {
         CloudTelemetryClient telemetryClient = GetOrCreateCloudTelemetryClient();
+        ClosurePreflightSnapshot? effectiveClosure = closurePreflight ?? _activeClosurePreflight;
         return new DiagnosticTicketDialog(
             telemetryClient,
             () => NetworkSettingsStore.Read(_networkSettingsPath).Settings,
-            note => BuildDiagnosticTelemetryInput(note),
+            note => BuildDiagnosticTelemetryInput(note, effectiveClosure, includeBlockerIdentifiers),
             copyToClipboard,
-            previewWindowFactory);
+            previewWindowFactory,
+            effectiveClosure,
+            includeBlockerIdentifiers,
+            allowBlockerIdentifierToggle);
     }
 
     private void OpenDiagnosticTicketDialog()
@@ -742,7 +749,10 @@ public partial class MainWindow
         return lastReport;
     }
 
-    private TelemetrySanitizationInput BuildDiagnosticTelemetryInput(string? userNote)
+    private TelemetrySanitizationInput BuildDiagnosticTelemetryInput(
+        string? userNote,
+        ClosurePreflightSnapshot? closurePreflightOverride = null,
+        bool includeBlockerIdentifiers = false)
     {
         ScanReport report = SelectDiagnosticScanReport(_lastReport, _caseScan, _caseContentFollowUp, _caseBatch)
             ?? new ScanReport
@@ -766,7 +776,9 @@ public partial class MainWindow
             CaseRecord = _loadedCase ?? _persistedCase,
             SteamLayout = _findingScopeLayout,
             UserNote = userNote,
-            RecentErrorLogs = ReadRecentErrorLogsForDiagnostic()
+            RecentErrorLogs = ReadRecentErrorLogsForDiagnostic(),
+            ClosurePreflight = closurePreflightOverride ?? _activeClosurePreflight,
+            IncludeBlockerIdentifiers = includeBlockerIdentifiers
         };
     }
 

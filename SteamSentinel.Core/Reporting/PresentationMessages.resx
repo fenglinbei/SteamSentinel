@@ -12436,4 +12436,53 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V051.Coverage.AdminTasksHint" xml:space="preserve"><value>Standard user mode cannot inspect scheduled tasks; click "Admin window" to rescan thoroughly.</value></data>
   <data name="V051.SteamConfig.CryptCompanionPreviewAction" xml:space="preserve"><value>Back up and remove legacy component (Steam rebuilds as needed)</value></data>
   <data name="V051.SteamConfig.LegacyCefPreviewAction" xml:space="preserve"><value>Back up and clean legacy Steam leftover file</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261213.label" xml:space="preserve"><value>SteamAlert fake red-alert resident host (2026-12-13 sample)</value></data>
+  <data name="Rule.STEAMALERT-RESIDENT-20261213.evidence" xml:space="preserve"><value>Exact SHA-256 match to the reviewed DeskMate resident host.</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261213.label" xml:space="preserve"><value>SteamAlert fake red-alert core payload (2026-12-13 sample)</value></data>
+  <data name="Rule.STEAMALERT-CORE-20261213.evidence" xml:space="preserve"><value>Exact SHA-256 match to the reviewed SteamAlertCore core payload.</value></data>
+  <data name="V053.DiagnosticSwitch.Label" xml:space="preserve"><value>Include this file's identifier (the file itself is not sent)</value></data>
+  <data name="V053.DiagnosticSwitch.PreviewButton" xml:space="preserve"><value>What will be sent?</value></data>
+  <data name="V053.DiagnosticSwitch.PreviewSummary" xml:space="preserve"><value>Does not send files, your username, full paths, or Steam account info. Preview matches what is sent.</value></data>
+  <data name="V053.ClosureCard.Action.UpdateRules" xml:space="preserve"><value>Update rules and retry</value></data>
+  <data name="V053.ClosureCard.Action.SubmitDiagnostic" xml:space="preserve"><value>Submit diagnostics</value></data>
+  <data name="V053.ClosureCard.Action.RetryAsAdmin" xml:space="preserve"><value>Retry as administrator</value></data>
+  <data name="V053.ClosureCard.Action.Rescan" xml:space="preserve"><value>Rescan</value></data>
+  <data name="V053.ClosureCard.Action.CopyInfo" xml:space="preserve"><value>Copy info</value></data>
+  <data name="V053.ClosureCard.Action.CopyPath" xml:space="preserve"><value>Copy path</value></data>
+  <data name="V053.ClosureCard.Title.NeedsAction" xml:space="preserve"><value>Cleanup paused to avoid incomplete removal</value></data>
+  <data name="V053.ClosureCard.Title.Waiting" xml:space="preserve"><value>Waiting for rule verification</value></data>
+  <data name="V053.ClosureCard.Title.ReadyToContinue" xml:space="preserve"><value>Verification finished — ready to continue cleanup</value></data>
+  <data name="V053.ClosureCard.Reason.UnknownPayload" xml:space="preserve"><value>Found {0} unrecognized companion file(s) in the related directory. Cleanup is paused until the file is verified so nothing can restore the infection.</value></data>
+  <data name="V053.ClosureCard.Reason.UnknownPayloadUpdateAvailable" xml:space="preserve"><value>Found {0} unrecognized companion file(s) in the related directory. A newer signed rule package is available—update rules first and recheck.</value></data>
+  <data name="V053.ClosureCard.Reason.AccessDenied" xml:space="preserve"><value>Could not read {0} related file(s) due to insufficient permissions. Retry in an administrator window so the full chain can be inspected.</value></data>
+  <data name="V053.ClosureCard.Reason.LiveProcessUnreadable" xml:space="preserve"><value>Could not inspect {0} running process image(s) under standard permissions. Retry in an administrator window to verify whether the process belongs to this threat.</value></data>
+  <data name="V053.ClosureCard.Reason.FileChanged" xml:space="preserve"><value>{0} related file(s) changed during inspection. Rescan to confirm the latest state before cleanup.</value></data>
+  <data name="V053.ClosureCard.Reason.ReparsePointRejected" xml:space="preserve"><value>Detected {0} symbolic link or junction in the related directory. Cleanup is paused for safety; submit diagnostics for review.</value></data>
+  <data name="V053.ClosureCard.Reason.Other" xml:space="preserve"><value>Cleanup is paused due to {0} unresolved safety check(s). Submit diagnostics for assistance.</value></data>
+  <data name="V053.ClosureCard.Reason.NoDetails" xml:space="preserve"><value>Cleanup was blocked by a safety closure check without item details. Rescan to collect the latest state.</value></data>
+  <data name="V053.ClosureCard.AccountSafetyNotice" xml:space="preserve"><value>Protect your Steam account now: 1) Exit Steam and do not sign in, scan QR codes, or change your password until cleanup completes; 2) Deauthorize other devices in the Steam mobile app.</value></data>
+  <data name="V053.ClosureCard.BlockerFlag.Running" xml:space="preserve"><value>running</value></data>
+  <data name="V053.ClosureCard.BlockerFlag.Autostart" xml:space="preserve"><value>autostart</value></data>
+  <data name="V053.ClosureCard.Incomplete.ScheduledTasksDenied" xml:space="preserve"><value>Scheduled tasks could not be inspected without administrator permissions; cleanup cannot be marked fully clean until checked in an administrator window.</value></data>
+  <data name="V053.ClosureCard.Incomplete.LiveProcessUnreadable" xml:space="preserve"><value>Some running processes could not be inspected under current permissions.</value></data>
+  <data name="V053.ClosureCard.Incomplete.RunUnreadable" xml:space="preserve"><value>Some startup registry entries could not be read.</value></data>
+  <data name="V053.ClosureCard.Incomplete.ShortcutsUnreadable" xml:space="preserve"><value>Some Steam shortcuts could not be inspected.</value></data>
+  <data name="V053.ClosureCard.Incomplete.AutostartLimit" xml:space="preserve"><value>Startup entries exceeded the inspection limit; some entries were not checked.</value></data>
+  <data name="V053.ClosureCard.Incomplete.Generic" xml:space="preserve"><value>Some background safety checks could not be completed.</value></data>
+  <data name="V053.ClosureCard.CopyInfo.SummaryHeader" xml:space="preserve"><value>Closure preflight summary [{0}] — {1} blocking item(s)</value></data>
+  <data name="V053.ClosureCard.CopiedNotice" xml:space="preserve"><value>Copied</value></data>
+  <data name="V053.ClosureCard.LockAvailabilityNotice" xml:space="preserve"><value>Whole-batch cleanup is paused until the blocking check above is resolved.</value></data>
+  <data name="V053.ClosureCard.ScheduledTasksDowngradeBanner" xml:space="preserve"><value>Scheduled tasks could not be checked without administrator access; run an administrator scan before treating the machine as clean.</value></data>
+  <data name="V053.ClosureWait.Action.StopWaiting" xml:space="preserve"><value>Stop waiting</value></data>
+  <data name="V053.ClosureWait.Action.Continue" xml:space="preserve"><value>Continue cleanup</value></data>
+  <data name="V053.ClosureWait.InvalidRecord" xml:space="preserve"><value>Pending closure wait record is invalid.</value></data>
+  <data name="V053.ClosureWait.TicketCode" xml:space="preserve"><value>Diagnostic code: {0}</value></data>
+  <data name="V053.ClosureWait.Reason.Waiting" xml:space="preserve"><value>Diagnostics submitted for {0} blocking item(s). Checking automatically for updated signed rules while keeping your previous selections.</value></data>
+  <data name="V053.ClosureWait.Hint.AutoResume" xml:space="preserve"><value>You can close or restart your PC—SteamSentinel will resume checking automatically after restart and notify you when ready.</value></data>
+  <data name="V053.ClosureWait.Hint.SessionOnly" xml:space="preserve"><value>Keep SteamSentinel open to continue automatic background rule checks, or reopen it later to resume.</value></data>
+  <data name="V053.ClosureWait.Resolution.ConfirmedMalware" xml:space="preserve"><value>Confirmed malicious by rule {0}. Your original selections are preserved and newly confirmed item(s) will be included on rescan.</value></data>
+  <data name="V053.ClosureWait.Resolution.ConfirmedBenign" xml:space="preserve"><value>Verified benign by rule {0}. This file will be skipped safely while you continue cleaning the remaining items.</value></data>
+  <data name="V053.ClosureWait.Resolution.FileGone" xml:space="preserve"><value>The blocking file is no longer present. Continue cleanup to rescan and finish removing any remaining items.</value></data>
+  <data name="V053.ClosureWait.AddedItemsHeader" xml:space="preserve"><value>Newly included confirmed item(s): {0}</value></data>
+  <data name="V053.ClosureWait.ReadyHint" xml:space="preserve"><value>Click "Continue cleanup" to rescan with the latest rules and preserve your previous selections.</value></data>
 </root>
