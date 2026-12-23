@@ -1013,7 +1013,7 @@ public sealed partial class SystemScanner
             knownMalwareHash = hash is not null &&
                 _hashRules.TryGetValue(hash, out HashRule? matchedRule) &&
                 matchedRule.Malware &&
-                !SteamAlertWatchdog.IsScriptHash(hash);
+                !SteamAlertInstallation.IsScriptHash(hash, _rules);
         }
 
         if (!indicatorHit && !knownMalwareHash) return null;

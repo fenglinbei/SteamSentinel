@@ -4,6 +4,7 @@ using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Broker;
@@ -15,7 +16,7 @@ internal sealed partial class BrokerEngine
 
     private void ValidateScriptHostAction(RemediationAction action)
     {
-        SteamAlertScriptHostStopper.ValidateRequest(action);
+        SteamAlertScriptHostStopper.ValidateRequest(action, _rules);
         if (!HasKnownBinding(action) || !IsAllowedFileTarget(action.RelatedFilePath!, action.RelatedFileSha256))
             throw SteamAlertScriptHostStopper.Denied("Watchdog.InvalidBinding");
     }
@@ -36,7 +37,7 @@ internal sealed partial class BrokerEngine
         using Process process = Process.GetProcessById(action.ProcessId!.Value);
         _ = process.SafeHandle; // Pin the instance used for both native reads and Kill(false).
         FileScopeSafety.ValidateHandlePath(image.SafeFileHandle, action.Target);
-        await SteamAlertScriptHostStopper.StopAsync(action, new ScriptHostProcess(process), scriptHash, imageHash, token).ConfigureAwait(false);
+        await SteamAlertScriptHostStopper.StopAsync(action, new ScriptHostProcess(process), scriptHash, imageHash, token, _rules).ConfigureAwait(false);
         return MessageText.Create("Watchdog.Stopped", action.ProcessId);
     }
 
@@ -47,20 +48,20 @@ internal sealed partial class BrokerEngine
     /// </summary>
     private async Task RecheckWatchdogPredecessorsAsync(RemediationPlan plan, RemediationAction action, CancellationToken token)
     {
-        if (!RemediationDependencies.IsSteamAlertChainAction(action)) return;
+        if (!RemediationDependencies.IsSteamAlertChainAction(action, _rules)) return;
         token.ThrowIfCancellationRequested();
         // Re-discover bounded installed companions too: the resident may have written its
         // first temporary handoff after the preview, before any target was in this plan.
         RequireSteamAlertClosure(plan, duringExecution: true);
         token.ThrowIfCancellationRequested();
-        RemediationAction[] targets = plan.Actions.Select(WatchdogObservationTarget).OfType<RemediationAction>()
+        RemediationAction[] targets = plan.Actions.Select(a => WatchdogObservationTarget(a, _rules)).OfType<RemediationAction>()
             .DistinctBy(candidate => (candidate.RelatedFilePath ?? candidate.Target).ToUpperInvariant() + "|" +
                 (candidate.RelatedFileSha256 ?? candidate.ExpectedSha256)?.ToUpperInvariant()).ToArray();
         if (targets.Length == 0) return;
         RemediationAction[] pendingStops = plan.Actions.Where(candidate =>
             IsApprovedStopForTargets(candidate, targets) &&
             !_result.Actions.Any(result => result.ActionId == candidate.ActionId)).ToArray();
-        SteamAlertWatchdogStateProbe probe = new();
+        SteamAlertWatchdogStateProbe probe = new(rules: _rules);
         using CancellationTokenSource budget = CancellationTokenSource.CreateLinkedTokenSource(token);
         budget.CancelAfter(TimeSpan.FromSeconds(8));
         foreach (RemediationAction target in targets)
@@ -83,7 +84,7 @@ internal sealed partial class BrokerEngine
             string targetPath = target.RelatedFilePath ?? target.Target;
             foreach (RemediationAction stopped in plan.Actions.Where(candidate =>
                 candidate.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess &&
-                (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) &&
+                (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate, _rules) &&
                  PathsEquivalent(candidate.RelatedFilePath ?? candidate.Target, targetPath) ||
                  candidate.Type == RemediationActionType.StopProcess && !candidate.UserSelectedRisk &&
                  MatchesObservationStopTarget(candidate, target))))
@@ -99,9 +100,9 @@ internal sealed partial class BrokerEngine
         }
     }
 
-    private static bool IsApprovedStopForTargets(RemediationAction candidate, IReadOnlyList<RemediationAction> targets) =>
+    private bool IsApprovedStopForTargets(RemediationAction candidate, IReadOnlyList<RemediationAction> targets) =>
         candidate.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess &&
-        (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate) ||
+        (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(candidate, _rules) ||
          candidate.Type == RemediationActionType.StopProcess && !candidate.UserSelectedRisk &&
          targets.Any(target => MatchesObservationStopTarget(candidate, target)));
 
@@ -110,16 +111,16 @@ internal sealed partial class BrokerEngine
         string.Equals(target.RelatedFileSha256 ?? target.ExpectedSha256, candidate.ExpectedSha256, StringComparison.OrdinalIgnoreCase);
 
     // 仅创建只读观察目标，不扩展隔离或终止权限；支持经内嵌静态证明确认的 .exe 隔离目标。
-    internal static RemediationAction? WatchdogObservationTarget(RemediationAction action)
+    internal static RemediationAction? WatchdogObservationTarget(RemediationAction action, RuleSet? rules = null)
     {
-        if (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(action)) return action;
+        if (SteamAlertWatchdogStateProbe.IsFamilyTargetAction(action, rules)) return action;
         if (action.Type == RemediationActionType.QuarantineFile &&
             action.ContentEvidenceRuleId == SteamAlertEmbeddedEvidence.RuleId &&
             action.Target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
             FileScopeSafety.IsLocalFilePath(action.Target) &&
             Validation.IsHexSha256(action.ExpectedSha256))
             return action;
-        if (SteamAlertWatchdog.IsFamilyHash(action.RelatedFileSha256) &&
+        if (SteamAlertInstallation.IsFamilyHash(action.RelatedFileSha256, rules) &&
             FileScopeSafety.IsLocalFilePath(action.RelatedFilePath ?? string.Empty))
             return new() { Type = RemediationActionType.QuarantineFile, Target = action.RelatedFilePath!, ExpectedSha256 = action.RelatedFileSha256 };
         return null;
@@ -127,9 +128,9 @@ internal sealed partial class BrokerEngine
 
     private void ValidateWatchdogPersistenceAction(RemediationAction action)
     {
-        if (!SteamAlertWatchdog.IsScriptHash(action.RelatedFileSha256) &&
+        if (!SteamAlertInstallation.IsScriptHash(action.RelatedFileSha256, _rules) &&
             !string.Equals(action.RegistryValueName, "SteamAlertWatch", StringComparison.OrdinalIgnoreCase)) return;
-        if (!SteamAlertWatchdog.IsScriptHash(action.RelatedFileSha256) || !HasKnownBinding(action) ||
+        if (!SteamAlertInstallation.IsScriptHash(action.RelatedFileSha256, _rules) || !HasKnownBinding(action) ||
             !IsBoundWatchdogInvocation(action.ExpectedValueData, action.RelatedFilePath))
             throw SteamAlertScriptHostStopper.Denied("Watchdog.InvalidBinding");
     }
@@ -156,11 +157,11 @@ internal interface ISteamAlertScriptHostProcess
 /// <summary>Pure request/identity validation plus a narrow injected process capability for regression tests.</summary>
 internal static class SteamAlertScriptHostStopper
 {
-    internal static void ValidateRequest(RemediationAction action)
+    internal static void ValidateRequest(RemediationAction action, RuleSet? rules = null)
     {
         if (action.Type != RemediationActionType.StopHostProcess || action.ConfigurationKind != SteamAlertWatchdog.ScriptHostKind ||
             action.UserSelectedRisk || action.IsKnownMalware || action.ConfidenceScore != 100 || action.ProcessId is null or <= 4 || action.ProcessStartedAtUtc is null ||
-            !Validation.IsHexSha256(action.ExpectedSha256) || !SteamAlertWatchdog.IsScriptHash(action.RelatedFileSha256) ||
+            !Validation.IsHexSha256(action.ExpectedSha256) || !SteamAlertInstallation.IsScriptHash(action.RelatedFileSha256, rules) ||
             !PowerShellScriptHost.IsTrustedImagePath(action.Target) || !FileScopeSafety.IsLocalFilePath(action.RelatedFilePath ?? string.Empty) ||
             !PowerShellScriptHost.TryParse(action.ConfigurationSnapshot, out PowerShellScriptInvocation? invocation) ||
             !SamePath(invocation.ScriptPath, action.RelatedFilePath!))
@@ -168,9 +169,9 @@ internal static class SteamAlertScriptHostStopper
     }
 
     internal static async Task StopAsync(RemediationAction action, ISteamAlertScriptHostProcess process,
-        string observedScriptHash, string observedImageHash, CancellationToken token)
+        string observedScriptHash, string observedImageHash, CancellationToken token, RuleSet? rules = null)
     {
-        ValidateRequest(action);
+        ValidateRequest(action, rules);
         if (!observedScriptHash.Equals(action.RelatedFileSha256, StringComparison.OrdinalIgnoreCase))
             throw Denied("Watchdog.ScriptChanged");
         if (!observedImageHash.Equals(action.ExpectedSha256, StringComparison.OrdinalIgnoreCase))

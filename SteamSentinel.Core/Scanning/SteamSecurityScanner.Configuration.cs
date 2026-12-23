@@ -244,14 +244,16 @@ public sealed partial class SteamSecurityScanner
             { ConfigurationScanIncomplete(report, SteamConfigurationRepair.IfeoKeyPath); }
         }
         HashSet<string> visited = new(StringComparer.OrdinalIgnoreCase);
-        foreach (string root in new[]
+        foreach (string root in SteamConfigurationRepair.ShortcutDirectories().Distinct(StringComparer.OrdinalIgnoreCase))
         {
-            Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
-            Environment.GetFolderPath(Environment.SpecialFolder.StartMenu), Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu),
-            Environment.GetFolderPath(Environment.SpecialFolder.Startup), Environment.GetFolderPath(Environment.SpecialFolder.CommonStartup),
-            Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar")
-        }.Where(root => !string.IsNullOrWhiteSpace(root) && ContentDiscovery.IsLocalSafePath(root) && Directory.Exists(root)).Distinct(StringComparer.OrdinalIgnoreCase))
-        {
+            if (!ContentDiscovery.IsLocalSafePath(root)) { ConfigurationScanIncomplete(report, root); continue; }
+            try
+            {
+                if (!File.GetAttributes(root).HasFlag(FileAttributes.Directory)) { ConfigurationScanIncomplete(report, root); continue; }
+            }
+            catch (Exception ex) when (ex is DirectoryNotFoundException or FileNotFoundException) { continue; }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+            { ConfigurationScanIncomplete(report, root); continue; }
             List<string> notes = [];
             foreach (string path in ContentDiscovery.Files(root, notes, 4096, 12, token))
                 if (Path.GetExtension(path).Equals(".lnk", StringComparison.OrdinalIgnoreCase) && visited.Add(path))

@@ -150,9 +150,11 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                 }
             }
         verified.RemoveAll(f => scopeBlocked.Contains(f.Id));
+        // Only the original report was presented for selection. A second inspection may add new peers.
+        var excludedResidents = RelatedArtifactRelations.UnselectedResidents(selected, original.Findings, rules);
         List<Finding[]> batches = PackSelection(selected.Where(f => !f.UserSelectedRisk &&
             !f.SuggestedActions.Contains(SuggestedActionKind.RepairSteamConfiguration) &&
-            RemediationEvidencePolicy.CanRemediate(f) && !scopeBlocked.Contains(f.Id)).ToArray(), notes, session.PreparationNotes);
+            RemediationEvidencePolicy.CanRemediate(f) && !scopeBlocked.Contains(f.Id)).ToArray(), notes, session.PreparationNotes, rules);
         for (int index = 0; index < batches.Count; index++)
         {
             token.ThrowIfCancellationRequested();
@@ -162,7 +164,8 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             try
             {
                 RelatedArtifactExpansion expansion = await new RelatedArtifactScanner(rules, _liveProbeMode).ExpandLocalAsync(batches[index], original, timeout.Token,
-                    RelatedArtifactScanner.MaximumVerificationBytes, requestExplicitFileTargets, _steamLayout, _residentDirectory);
+                    RelatedArtifactScanner.MaximumVerificationBytes, requestExplicitFileTargets, _steamLayout, _residentDirectory,
+                    excludedResidents: excludedResidents);
                 bool candidateInspectionComplete = true;
                 if (inspectCandidates is not null && expansion.CandidatePaths.Count > 0)
                 {
@@ -171,10 +174,12 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                     RememberLiveAssociations(additional.Findings);
                     ScanReport combined = ScanReportMerger.Merge(original, additional);
                     expansion = await new RelatedArtifactScanner(rules, _liveProbeMode).ExpandLocalAsync(batches[index], combined, timeout.Token,
-                        RelatedArtifactScanner.MaximumVerificationBytes, requestExplicitFileTargets, _steamLayout, _residentDirectory);
+                        RelatedArtifactScanner.MaximumVerificationBytes, requestExplicitFileTargets, _steamLayout, _residentDirectory,
+                        excludedResidents: excludedResidents);
                     RecordAttributed(batches[index], additional.CoverageTexts, ReasonCodes.EvidenceUnavailable);
                 }
-                verified.AddRange(expansion.Findings);
+                verified.AddRange(expansion.Findings.Where(f =>
+                    RelatedArtifactRelations.FilePath(f) is not { } path || !excludedResidents.Contains(path)));
                 RememberLiveAssociations(expansion.Findings);
                 foreach (string path in expansion.ObservedProgramImages) RememberPath(path);
                 if (!expansion.LiveAssociationChecksComplete || !candidateInspectionComplete)
@@ -201,7 +206,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             Record([finding], [RemediationEvidencePolicy.ReviewOnlyMessage(finding)], ReasonCodes.ActionsNotIncluded);
         // Source groups precede Steam configuration/UI repairs. Completed earlier batches are
         // verified before the next runs, and the Broker rechecks live state for every repair.
-        foreach (Finding[] group in DependencyGroups(verified.Where(CanPrepare).ToArray())
+        foreach (Finding[] group in DependencyGroups(verified.Where(CanPrepare).ToArray(), rules)
             .OrderBy(group => group.Any(f => f.SuggestedActions.Contains(SuggestedActionKind.RepairSteamConfiguration))))
         {
             token.ThrowIfCancellationRequested();
@@ -242,7 +247,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                 ConfidenceScore = 100
             };
             if (session.Plans[0].Actions.Count == RemediationLimits.MaximumActionsPerPlan) session.Plans.Insert(0, new() { Actions = [block], Mode = remediationMode, ExplicitFileTargetsRequested = requestExplicitFileTargets });
-            else { session.Plans[0].Actions.Add(block); RemediationPlanBuilder.OrderActionsForSafeExecution(session.Plans[0].Actions); }
+            else { session.Plans[0].Actions.Add(block); RemediationPlanBuilder.OrderActionsForSafeExecution(session.Plans[0].Actions, rules); }
         }
         foreach (MessageText note in notes.Texts.DistinctBy(n => n.OriginalText).Take(4096)) session.AddNote(note);
         if (notes.Distinct().Skip(4096).Any()) session.AddNote(MessageText.Create("Backend.Core.RemediationBatchPlanner.PrepareAsync.09"));
@@ -314,10 +319,13 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
         }), StringComparer.Ordinal)
         .Select(g => g.OrderByDescending(f => f.Score).ThenByDescending(f => f.IsKnownMalware).First()).ToArray();
 
-    internal static List<Finding[]> PackSelection(Finding[] selected, List<string> notes, List<RemediationPreparationNote>? preparationNotes = null)
+    internal static List<Finding[]> PackSelection(Finding[] selected, List<string> notes, List<RemediationPreparationNote>? preparationNotes = null) =>
+        PackSelection(selected, notes, preparationNotes, null);
+
+    internal static List<Finding[]> PackSelection(Finding[] selected, List<string> notes, List<RemediationPreparationNote>? preparationNotes, RuleSet? rules)
     {
         List<Finding[]> batches = []; List<Finding> current = []; long size = 0; int paths = 0;
-        foreach (Finding[] rawGroup in DependencyGroups(selected))
+        foreach (Finding[] rawGroup in DependencyGroups(selected, rules))
         {
             Finding[] group = Coalesce(rawGroup);
             string[] files = group.SelectMany(FileKeys).Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
@@ -358,12 +366,14 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
 
         void CompletePlan()
         {
-            RemediationPlanBuilder.OrderActionsForSafeExecution(current.Actions);
+            RemediationPlanBuilder.OrderActionsForSafeExecution(current.Actions, rules);
             plans.Add(current);
         }
     }
 
-    internal static List<Finding[]> DependencyGroups(Finding[] findings)
+    internal static List<Finding[]> DependencyGroups(Finding[] findings) => DependencyGroups(findings, null);
+
+    internal static List<Finding[]> DependencyGroups(Finding[] findings, RuleSet? rules)
     {
         int[] parent = Enumerable.Range(0, findings.Length).ToArray();
         int Root(int x) { while (parent[x] != x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
@@ -376,7 +386,7 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
             Finding f = findings[i];
             IEnumerable<string> keys = FileKeys(f).Select(p => "file:" + p).Append("goal:" + GoalKey(f));
             // 重编译内嵌核心宿主（.exe/.exe.bak 等）及以其为证据的 Run/进程关联与已知家族组件同批准备，避免拆批遗漏守护链。
-            if (SteamAlertWatchdog.IsFamilyHash(RelatedArtifactRelations.FileHash(f)) || f.RuleId == SteamAlertUpdateHandoff.RuleId ||
+            if (SteamAlertInstallation.IsFamilyHash(RelatedArtifactRelations.FileHash(f), rules) || f.RuleId == SteamAlertUpdateHandoff.RuleId ||
                 f.ConfigurationKind == SteamAlertUpdateHandoff.ScriptHostKind ||
                 f.RuleId == SteamAlertEmbeddedEvidence.RuleId || f.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode)
                 keys = keys.Append("verified-family:SteamAlert");

@@ -24,11 +24,11 @@ internal static class BrokerActionSequencer
         Func<RemediationAction, RemediationActionResult, CancellationToken, Task> observe,
         Func<CancellationToken, Task> persist,
         Action<RemediationAction, RemediationActionResult, Exception>? describeFailure = null,
-        CancellationToken token = default)
+        CancellationToken token = default, RuleSet? rules = null)
     {
-        var dependencies = RemediationDependencies.Build(plan.Actions);
+        var dependencies = RemediationDependencies.Build(plan.Actions, rules);
         Dictionary<Guid, MessageText> blocks = [];
-        foreach (List<RemediationAction> group in RemediationDependencies.Groups(plan.Actions))
+        foreach (List<RemediationAction> group in RemediationDependencies.Groups(plan.Actions, rules))
         {
             MessageText[] failures = group.Where(a => preparationFailures.ContainsKey(a.ActionId)).Select(a => preparationFailures[a.ActionId]).ToArray();
             if (failures.Length > 0)

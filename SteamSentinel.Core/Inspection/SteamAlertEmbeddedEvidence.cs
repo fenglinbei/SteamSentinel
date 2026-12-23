@@ -1375,7 +1375,7 @@ public static class SteamAlertEmbeddedEvidence
         if (data[0] != (byte)'M' || data[1] != (byte)'Z') return null;
         string hash = Convert.ToHexString(SHA256.HashData(data));
         bool exactCoreMatch = rules.KnownHashes.Any(rule =>
-            rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" or "STEAMALERT-CORE-20261201" or "STEAMALERT-CORE-20261203" &&
+            rule.Id is "STEAMALERT-CORE" or "STEAMALERT-CORE-20261117" or "STEAMALERT-CORE-20261201" or "STEAMALERT-CORE-20261203" or "STEAMALERT-CORE-20261213" &&
             rule.Malware && rule.Sha256.Equals(hash, StringComparison.OrdinalIgnoreCase));
         try
         {

@@ -116,6 +116,20 @@ public static class SteamConfigurationRepair
         steamExecutable = Path.GetFullPath(executable); return true;
     }
 
+    internal static IEnumerable<string> ShortcutDirectories()
+    {
+        foreach (var folder in new[] { Environment.SpecialFolder.DesktopDirectory, Environment.SpecialFolder.CommonDesktopDirectory,
+            Environment.SpecialFolder.StartMenu, Environment.SpecialFolder.CommonStartMenu, Environment.SpecialFolder.Startup,
+            Environment.SpecialFolder.CommonStartup })
+        {
+            string root = Environment.GetFolderPath(folder);
+            if (!string.IsNullOrWhiteSpace(root)) yield return root;
+        }
+        string appData = Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData);
+        if (!string.IsNullOrWhiteSpace(appData))
+            yield return Path.Combine(appData, @"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    }
+
     public static bool TryRepairShortcut(ReadOnlySpan<byte> original, SteamLayout layout, out byte[] repaired, out string steamExecutable)
     {
         repaired = []; steamExecutable = "";
@@ -126,7 +140,9 @@ public static class SteamConfigurationRepair
                 !original.Slice(4, 16).SequenceEqual(new Guid("00021401-0000-0000-c000-000000000046").ToByteArray())) return false;
             uint flags = BinaryPrimitives.ReadUInt32LittleEndian(original.Slice(20, 4));
             // Require an absolute local LinkInfo or filesystem PIDL; reject environment and Darwin targets.
-            if ((flags & 3) == 0 || (flags & (0x200u | 0x1000u | 0x02000000u | 0x04000000u)) != 0) return false;
+            if ((flags & 3) == 0 || (flags & 32) == 0 ||
+                (flags & (0x200u | 0x1000u | 0x02000000u | 0x04000000u)) != 0 ||
+                (flags & 0x100u) != 0 && (flags & 1) == 0) return false; // ForceNoLinkInfo requires a verified PIDL.
             int position = 76;
             string? idTarget = null; byte[]? idList = null;
             if ((flags & 1) != 0)

@@ -1,8 +1,28 @@
 {
   "schemaVersion": "3",
-  "version": "2026.12.13.1",
-  "publishedAtUtc": "2026-12-03T00:00:00Z",
+  "version": "2026.12.23.1",
+  "publishedAtUtc": "2026-12-23T00:00:00Z",
   "knownHashes": [
+    {
+      "id": "STEAMALERT-RESIDENT-20261213",
+      "sha256": "11A80486B230171222159F4DC2F802F0AD839BE3CCD4F9692E227975E05960BD",
+      "label": "SteamAlert 假红信驻留宿主（2026-12-13 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "文件哈希与已核验的 DeskMate 驻留宿主完全一致。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261213.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-RESIDENT-20261213.evidence", "Arguments": [] }
+    },
+    {
+      "id": "STEAMALERT-CORE-20261213",
+      "sha256": "A574F8D299848F35FA44A716A8A053A92F67A3706C8A0F5940F1C2711473A04E",
+      "label": "SteamAlert 假红信核心载荷（2026-12-13 样本）",
+      "severity": "Critical",
+      "malware": true,
+      "evidence": "文件哈希与已核验的 SteamAlertCore 核心载荷完全一致。",
+      "labelMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261213.label", "Arguments": [] },
+      "evidenceMessage": { "MessageId": "Rule.STEAMALERT-CORE-20261213.evidence", "Arguments": [] }
+    },
     {
       "id": "STEAMALERT-MOD-LOADER-20261203",
       "sha256": "A75A6F906859059EED9E34B5CD3651483A983257C06D9DA1FF3B7D94BC25BF67",
@@ -1275,6 +1295,19 @@
     ".tgz"
   ],
   "families": [
+    {
+      "familyId": "STEAMALERT-DESKMATE-20261213",
+      "residentDirectoryTemplates": [
+        "%LOCALAPPDATA%\\DeskMate",
+        "%APPDATA%\\DeskMate"
+      ],
+      "updaterDirectoryTemplates": [],
+      "backupExtensions": [],
+      "watchdogRequiredTokens": [],
+      "roleMappings": {
+        "STEAMALERT-RESIDENT-20261213": "RESIDENT"
+      }
+    },
     {
       "familyId": "STEAMALERT-WCESTUDENTS",
       "residentDirectoryTemplates": [

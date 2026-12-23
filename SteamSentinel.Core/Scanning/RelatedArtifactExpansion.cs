@@ -52,6 +52,7 @@ public sealed partial class RelatedArtifactScanner
     private string? _deskMateDirectory = SteamAlertInstallation.DeskMateDirectory;
     private string? _cachesDirectory = SteamAlertInstallation.CachesDirectory;
     private bool _installedFamilyScope;
+    private IReadOnlyDictionary<string, string>? _folderOverrides;
     private readonly HashSet<string> _explicitFileTargets = new(StringComparer.OrdinalIgnoreCase);
 
     private bool MayReadExplicitFile(string path) => ContentDiscovery.IsLocalSafePath(path) &&
@@ -72,18 +73,22 @@ public sealed partial class RelatedArtifactScanner
 
     internal async Task<RelatedArtifactExpansion> ExpandLocalAsync(IEnumerable<Finding> selectedFindings, ScanReport report, CancellationToken token,
         long maximumVerificationBytes, bool requestExplicitFileTargets, SteamLayout? layout, string residentDirectory,
-        string? updaterDirectory = null, string? handoffDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null)
+        string? updaterDirectory = null, string? handoffDirectory = null, string? deskMateDirectory = null, string? cachesDirectory = null,
+        IReadOnlyDictionary<string, string>? folderOverrides = null, IReadOnlySet<string>? excludedResidents = null)
     {
         RelatedArtifactScanner session = new(rules, _liveProbeMode)
         {
             _verificationByteLimit = Math.Clamp(maximumVerificationBytes, 0, MaximumVerificationBytes),
             _residentDirectory = residentDirectory,
+            _folderOverrides = folderOverrides,
             _updaterDirectory = updaterDirectory ?? SteamAlertInstallation.UpdaterDirectory,
             _deskMateDirectory = SteamAlertInstallation.ResolveDeskMateDirectory(residentDirectory, updaterDirectory, deskMateDirectory),
             _cachesDirectory = SteamAlertInstallation.ResolveCachesDirectory(residentDirectory, updaterDirectory, cachesDirectory),
             _handoffDirectory = handoffDirectory ?? Path.GetTempPath()
         };
         Finding[] selected = selectedFindings.Take(257).ToArray();
+        session._blockedPaths.UnionWith(excludedResidents ??
+            RelatedArtifactRelations.UnselectedResidents(selected, report.Findings.Take(20000), rules));
         if (requestExplicitFileTargets)
             foreach (Finding finding in selected.Where(f => RemediationEvidencePolicy.CanRemediate(f) &&
                 f.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile) && ContentDiscovery.IsLocalSafePath(f.Target)))
@@ -224,7 +229,7 @@ public sealed partial class RelatedArtifactScanner
             }
             foreach (Finding seed in selected)
             {
-                string? role = SteamAlertInstallation.InstalledSeedRole(seed, _known);
+                string? role = SteamAlertInstallation.InstalledSeedRole(seed, _known, rules);
                 if (role is null) continue;
                 string seedPath = Path.GetFullPath(seed.RelatedFilePath ?? seed.Target);
                 if (_blockedPaths.Contains(seedPath) || !_lockedIdentities.TryGetValue(seedPath, out var identity) ||
@@ -234,7 +239,7 @@ public sealed partial class RelatedArtifactScanner
                 familyLayout ??= layout ?? SteamLocator.Discover();
                 // 已通过内嵌证据复核的宿主按内嵌规则界定安装范围，以覆盖驻留目录顶层 .exe.bak/.exe.old/.new.exe 与 cache\new.exe。
                 if (!SteamAlertInstallation.IsInstalled(embeddedSeed ? SteamAlertEmbeddedEvidence.RuleId : role, seedPath, familyLayout,
-                    residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)) continue;
+                    residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules, _folderOverrides)) continue;
                 _installedFamilyScope = true;
                 await AddInstalledFamilyPeersAsync(candidates, familyLayout, residentDirectory, report, token);
                 await AddInstalledScriptPeersAsync(candidates, report, token);
@@ -268,8 +273,8 @@ public sealed partial class RelatedArtifactScanner
         await CollectUpdateHandoffFilesAsync(candidates, report, token);
 
         if (familyLayout is not null && SteamSecurityScanner.IsCurrentUserReport(input) &&
-            _proofs.Values.Any(f => SteamAlertInstallation.IsFamilyFile(f, _known) &&
-                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)))
+            _proofs.Values.Any(f => SteamAlertInstallation.IsFamilyFile(f, _known, rules) &&
+                SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules, _folderOverrides)))
         {
             ScanReport scripts = new();
             foreach (string steamRoot in familyLayout.SteamRoots)
@@ -295,7 +300,7 @@ public sealed partial class RelatedArtifactScanner
         }
 
         if (familyLayout is not null && _proofs.Values.Any(f => SteamAlertInstallation.FamilyRole(f.RuleId, rules) == SteamAlertInstallation.ResidentRule &&
-            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules)))
+            SteamAlertInstallation.IsInstalled(f.RuleId, f.Target, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules, _folderOverrides)))
             foreach (string patch in _previous.Where(f => f.RuleId == "STEAM-UI-LOOPBACK-SCRIPT" && f.ReasonCode == "SteamAlertResidentCorrelated" &&
                 f.Category == FindingCategory.Steam && ContentDiscovery.IsLocalSafePath(f.Target) &&
                 familyLayout.SteamRoots.Any(root => ContentDiscovery.IsWithin(f.Target, Path.Combine(root, "steamui")) ||
@@ -324,6 +329,7 @@ public sealed partial class RelatedArtifactScanner
              finding.RuleId is "STEAM-UI-EXTERNAL-SCRIPT" or "STEAM-UI-SEMANTIC-TAMPERING" or "STEAM-UI-CSS-SUPPRESSION" or "STEAM-CLIENT-BINARY-TAMPERED") &&
             _blockedPaths.Contains(Path.GetFullPath(finding.Target)));
         report.AddScopeNote(MessageText.Create("Backend.Core.RelatedArtifactExpansion.ExpandCoreAsync.20"));
+        candidates.ExceptWith(_blockedPaths);
         return new(report.Findings.DistinctBy(f => f.Id).ToArray(), candidates.ToArray(), report.CoverageNotes.Distinct().ToArray())
         {
             VerificationBytesRead = _relatedBytesHashed,
@@ -410,14 +416,14 @@ public sealed partial class RelatedArtifactScanner
     private string? BoundReason(string path, string hash) => MatchesProof(path, hash) &&
         _proofs[Path.GetFullPath(path)].RuleId == SteamAlertEmbeddedEvidence.RuleId ? SteamAlertEmbeddedEvidence.ReasonCode : null;
     private bool CanCloseEntry(string path, string hash, string command, bool allowPatcher, bool allowEmbedded = false) =>
-        _known.ContainsKey(hash) && (!SteamAlertWatchdog.IsScriptHash(hash) || IsDirectScriptCommand(command, path)) ||
+        _known.ContainsKey(hash) && (!SteamAlertInstallation.IsScriptHash(hash, rules) || IsDirectScriptCommand(command, path)) ||
         allowPatcher && _proofs.TryGetValue(Path.GetFullPath(path), out Finding? proof) &&
         (RelatedArtifactRelations.SupportsHeuristicEntry(proof) || allowEmbedded && RelatedArtifactRelations.SupportsBoundEntry(proof, _residentDirectory, _deskMateDirectory)) &&
         BoundContentEvidence.IsDirectInvocation(Environment.ExpandEnvironmentVariables(command), path);
 
     /// <summary>仅在内置或声明式驻留目录顶层宿主载荷（含 .exe.bak/.exe.old/.new.exe）、更新器 cache\new.exe 或 Caches\cs_* 上尝试内嵌核心证据；位置只是前提，仍须通过逐字节复核。</summary>
     private bool IsEmbeddedProofCandidatePath(string path) =>
-        SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory, rules) ||
+        SteamAlertInstallation.IsInstalledResidentPayloadPath(path, _residentDirectory, _deskMateDirectory, _updaterDirectory, rules, _folderOverrides) ||
         SteamAlertInstallation.IsResurrectionCachePath(path, _residentDirectory, _updaterDirectory, _cachesDirectory);
 
     /// <summary>判定发现项是否以内嵌核心宿主证据作为家族种子（文件本身或其绑定的自启动/进程关联）。</summary>
@@ -439,7 +445,7 @@ public sealed partial class RelatedArtifactScanner
                     candidates.Add(peer);
             }
         // 重编译宿主可能改名：非递归复核内置与声明式驻留目录顶层 .exe/.exe.bak/.exe.old/.new.exe，仅已知哈希或独立内嵌证据通过者纳入，其余静默跳过。
-        foreach (string payloadPeer in SteamAlertInstallation.DiscoverResidentPayloadPaths(residentDirectory, _updaterDirectory, _deskMateDirectory, rules))
+        foreach (string payloadPeer in SteamAlertInstallation.DiscoverResidentPayloadPaths(residentDirectory, _updaterDirectory, _deskMateDirectory, rules, _folderOverrides))
         {
             token.ThrowIfCancellationRequested();
             if (candidates.Contains(payloadPeer) || _blockedPaths.Contains(payloadPeer) || !File.Exists(payloadPeer)) continue;
@@ -460,7 +466,7 @@ public sealed partial class RelatedArtifactScanner
             if (hash is not null && MatchesFamilyRole(peer, hash, SteamAlertInstallation.ResidentRule))
                 candidates.Add(peer);
         }
-        foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules))
+        foreach (Finding peer in SteamAlertInstallation.InstalledPeers(_previous, _known, familyLayout, residentDirectory, _updaterDirectory, _deskMateDirectory, _cachesDirectory, rules, _folderOverrides))
         {
             string peerPath = Path.GetFullPath(peer.Target);
             if (candidates.Count >= 64 && !candidates.Contains(peerPath))

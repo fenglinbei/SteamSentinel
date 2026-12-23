@@ -4,6 +4,7 @@ using System.Security.Cryptography;
 using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Core.Remediation;
@@ -26,14 +27,15 @@ public interface ISteamAlertWatchdogStateSource
 /// interpreter after its file has gone; file absence must never imply interpreter absence.
 /// This observer reports a replacement instance and never extends termination authority.
 /// </summary>
-public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource? source = null)
+public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource? source = null, RuleSet? rules = null)
 {
     private readonly ISteamAlertWatchdogStateSource _source = source ?? new WindowsWatchdogStateSource();
     public const int MaximumInstances = 256;
 
-    public static bool IsFamilyTargetAction(RemediationAction action) => TryTarget(action, out _, out _);
+    public static bool IsFamilyTargetAction(RemediationAction action) => IsFamilyTargetAction(action, null);
+    public static bool IsFamilyTargetAction(RemediationAction action, RuleSet? rules) => TryTarget(action, rules, out _, out _);
 
-    private static bool TryTarget(RemediationAction action, out string path, out string hash)
+    private static bool TryTarget(RemediationAction action, RuleSet? rules, out string path, out string hash)
     {
         path = hash = string.Empty;
         if (action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId &&
@@ -45,13 +47,13 @@ public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource?
         }
         else if (action.Type == RemediationActionType.StopHostProcess &&
             action.ConfigurationKind == SteamAlertWatchdog.ScriptHostKind &&
-            SteamAlertWatchdog.IsScriptHash(action.RelatedFileSha256))
+            SteamAlertInstallation.IsScriptHash(action.RelatedFileSha256, rules))
         {
             path = action.RelatedFilePath ?? string.Empty;
             hash = action.RelatedFileSha256!;
         }
         else if (action.Type is RemediationActionType.StopProcess or RemediationActionType.QuarantineFile &&
-                 SteamAlertWatchdog.IsFamilyHash(action.ExpectedSha256))
+                 SteamAlertInstallation.IsFamilyHash(action.ExpectedSha256, rules))
         {
             path = action.Target;
             hash = action.ExpectedSha256!;
@@ -82,12 +84,12 @@ public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource?
         IReadOnlyCollection<RemediationAction> pendingStops, CancellationToken token = default)
     {
         if (pendingStops.Count > 64) return State(RemediationVerificationStatus.Unknown, "Watchdog.ReadLimit");
-        if (!TryTarget(action, out string path, out string expectedHash))
+        if (!TryTarget(action, rules, out string path, out string expectedHash))
             return State(RemediationVerificationStatus.Unknown, "Watchdog.InvalidBinding");
         token.ThrowIfCancellationRequested();
         try
         {
-            return action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId || SteamAlertWatchdog.IsScriptHash(expectedHash)
+            return action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId || SteamAlertInstallation.IsScriptHash(expectedHash, rules)
                 ? await ObserveScriptAsync(action, path, expectedHash, token,
                     action.ContentEvidenceRuleId == SteamAlertUpdateHandoff.RuleId, pendingStops).ConfigureAwait(false)
                 : await ObserveImageAsync(action, path, expectedHash, token, pendingStops).ConfigureAwait(false);
@@ -199,7 +201,7 @@ public sealed class SteamAlertWatchdogStateProbe(ISteamAlertWatchdogStateSource?
     private static RemediationVerificationObservation State(RemediationVerificationStatus status, string key,
         params object?[] arguments) => new() { Status = status, MessageText = MessageText.Create(key, arguments) };
 
-    private sealed class WindowsWatchdogStateSource : ISteamAlertWatchdogStateSource
+    internal sealed class WindowsWatchdogStateSource : ISteamAlertWatchdogStateSource
     {
         public IReadOnlyList<PowerShellScriptHostSnapshot> ReadScriptHosts(CancellationToken token) =>
             PowerShellScriptHost.ReadAll(token);
