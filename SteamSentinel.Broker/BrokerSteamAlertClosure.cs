@@ -104,7 +104,13 @@ internal sealed partial class BrokerEngine
             directory => collector.Enumerate(directory, "*", MaximumClosureFiles), collector);
         foreach (string path in scope.CandidateFiles)
         {
-            if (claims.ContainsKey(path)) continue;
+            // 若首轮因“本批已隔离允许缺失”未写入 identities，而后续枚举再次发现磁盘文件，说明已重现，必须复核并阻断。
+            if (claims.ContainsKey(path))
+            {
+                if (!identities.ContainsKey(path))
+                    collector.Block(path, ClosureBlockReason.FileChanged, "closure.file_changed");
+                continue;
+            }
             string? hash = collector.Inspect(path, ref bytes, hashOverride: hashOverride);
             if (hash is null) continue;
             identities[path] = hash;
@@ -184,7 +190,7 @@ internal sealed partial class BrokerEngine
                 collector.Block(script, ClosureBlockReason.Other, "closure.script_limit_or_path");
                 continue;
             }
-            SteamAlertUpdateHandoffProof? proof = SteamAlertUpdateHandoff.VerifyAsync(script, current.Hash).GetAwaiter().GetResult();
+            SteamAlertUpdateHandoffProof? proof = SteamAlertUpdateHandoff.VerifyAsync(script, current.Hash, rules: familyRules).GetAwaiter().GetResult();
             if (proof is null || proof.Descriptor != descriptor || proof.Payloads.Any(payload =>
                 !identities.TryGetValue(payload.Path, out string? observed) || !observed.Equals(payload.Sha256, StringComparison.OrdinalIgnoreCase)))
             {
@@ -334,7 +340,12 @@ internal sealed partial class BrokerEngine
         foreach (string path in collector.Enumerate(cachesDirectory, "cs_*", MaximumClosureHandoffs))
         {
             string fullPath = Path.GetFullPath(path);
-            if (claims?.ContainsKey(fullPath) == true) continue;
+            if (claims?.ContainsKey(fullPath) == true)
+            {
+                if (!identities.ContainsKey(fullPath))
+                    collector.Block(fullPath, ClosureBlockReason.FileChanged, "closure.file_changed");
+                continue;
+            }
             string? hash = collector.Inspect(fullPath, ref bytes, required: true, cache: true, hashOverride: hashOverride);
             if (hash is null) continue;
             if (identities.TryGetValue(fullPath, out string? previous) && !previous.Equals(hash, StringComparison.OrdinalIgnoreCase))

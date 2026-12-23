@@ -380,7 +380,7 @@ public sealed class ClosureWaitCoordinator
             latestRules = null;
         }
 
-        (bool allDecided, ClosureWaitResolution resolution) =
+        (bool allDecided, ClosureWaitResolution resolution, IReadOnlyList<string> confirmedMalwarePaths) =
             await EvaluateBlockerPathsAsync(current.BlockerLocalPaths, latestRules, cancellationToken)
                 .ConfigureAwait(false);
 
@@ -410,6 +410,7 @@ public sealed class ClosureWaitCoordinator
             _store.Save(resolvedRecord);
             TryUnregisterStartup();
 
+            ConfirmedMalwarePaths = confirmedMalwarePaths;
             Current = resolvedRecord;
             State = ClosureWaitState.ReadyToContinue;
             ResumesAfterRestart = false;
@@ -438,22 +439,26 @@ public sealed class ClosureWaitCoordinator
     /// <summary>用户已触发「继续清理」：清除本地落盘状态、撤销 RunOnce 并回到 None。</summary>
     public void CompleteWait() => ClearAndReset();
 
+    /// <summary>最新一轮评估中确认为恶意规则命中的精确阻塞文件路径子集（禁止一恶意连坐整组）。</summary>
+    public IReadOnlyList<string> ConfirmedMalwarePaths { get; private set; } = [];
+
     private void ClearAndReset()
     {
         _store.Clear();
         TryUnregisterStartup();
+        ConfirmedMalwarePaths = [];
         Current = null;
         State = ClosureWaitState.None;
         ResumesAfterRestart = false;
         RaiseStateChanged();
     }
 
-    private static async Task<(bool AllDecided, ClosureWaitResolution Resolution)> EvaluateBlockerPathsAsync(
+    private static async Task<(bool AllDecided, ClosureWaitResolution Resolution, IReadOnlyList<string> ConfirmedMalwarePaths)> EvaluateBlockerPathsAsync(
         IReadOnlyList<string> blockerLocalPaths,
         RuleSet? latestRules,
         CancellationToken cancellationToken)
     {
-        bool anyMalware = false;
+        List<string> confirmedMalwarePaths = [];
         bool anyBenign = false;
         bool allGone = true;
 
@@ -461,26 +466,33 @@ public sealed class ClosureWaitCoordinator
         {
             cancellationToken.ThrowIfCancellationRequested();
 
-            if (!File.Exists(localPath))
+            BlockerPresence presence = ProbeBlockerPresence(localPath);
+            if (presence == BlockerPresence.DefinitelyMissing)
             {
                 continue;
+            }
+
+            if (presence != BlockerPresence.RegularFile)
+            {
+                // 目录、重解析点、拒绝访问或不安全路径一律视为仍阻塞，严禁误判 FileGone 或撤销 RunOnce。
+                return (false, ClosureWaitResolution.None, []);
             }
 
             allGone = false;
             if (latestRules is null)
             {
-                return (false, ClosureWaitResolution.None);
+                return (false, ClosureWaitResolution.None, []);
             }
 
             string? sha256 = await TryComputeLocalFileSha256Async(localPath, cancellationToken).ConfigureAwait(false);
             if (sha256 is null)
             {
-                return (false, ClosureWaitResolution.None);
+                return (false, ClosureWaitResolution.None, []);
             }
 
             if (IsConfirmedMalwareHash(sha256, latestRules))
             {
-                anyMalware = true;
+                confirmedMalwarePaths.Add(localPath);
             }
             else if (SteamAlertClosurePreflight.IsBenignClearedHash(sha256, latestRules))
             {
@@ -488,47 +500,134 @@ public sealed class ClosureWaitCoordinator
             }
             else
             {
-                return (false, ClosureWaitResolution.None);
+                return (false, ClosureWaitResolution.None, []);
             }
         }
 
-        if (anyMalware)
+        if (confirmedMalwarePaths.Count > 0)
         {
-            return (true, ClosureWaitResolution.ConfirmedMalware);
+            return (true, ClosureWaitResolution.ConfirmedMalware, confirmedMalwarePaths);
         }
 
         if (anyBenign)
         {
-            return (true, ClosureWaitResolution.ConfirmedBenign);
+            return (true, ClosureWaitResolution.ConfirmedBenign, []);
         }
 
         if (allGone)
         {
-            return (true, ClosureWaitResolution.FileGone);
+            return (true, ClosureWaitResolution.FileGone, []);
         }
 
-        return (false, ClosureWaitResolution.None);
+        return (false, ClosureWaitResolution.None, []);
+    }
+
+    private enum BlockerPresence { RegularFile, DefinitelyMissing, StillBlockedOrUnknown }
+
+    private static BlockerPresence ProbeBlockerPresence(string localPath)
+    {
+        if (!PendingClosureWaitStore.IsSafeBlockerPathSyntax(localPath))
+        {
+            return BlockerPresence.StillBlockedOrUnknown;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(localPath);
+            if (CoreValidation.ContainsReparsePoint(full))
+            {
+                return BlockerPresence.StillBlockedOrUnknown;
+            }
+
+            FileAttributes attrs = File.GetAttributes(full);
+            if ((attrs & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+            {
+                return BlockerPresence.StillBlockedOrUnknown;
+            }
+
+            return BlockerPresence.RegularFile;
+        }
+        catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+        {
+            // 仅在路径链上现存祖先均非重解析点且可读时，确认为真正不存在。
+            try
+            {
+                string? current = Path.GetDirectoryName(Path.GetFullPath(localPath));
+                while (!string.IsNullOrEmpty(current))
+                {
+                    if (CoreValidation.ContainsReparsePoint(current))
+                    {
+                        return BlockerPresence.StillBlockedOrUnknown;
+                    }
+
+                    try
+                    {
+                        FileAttributes parentAttrs = File.GetAttributes(current);
+                        if ((parentAttrs & FileAttributes.ReparsePoint) != 0)
+                        {
+                            return BlockerPresence.StillBlockedOrUnknown;
+                        }
+
+                        return BlockerPresence.DefinitelyMissing;
+                    }
+                    catch (Exception parentEx) when (parentEx is FileNotFoundException or DirectoryNotFoundException)
+                    {
+                        string? next = Path.GetDirectoryName(current);
+                        if (string.Equals(next, current, StringComparison.OrdinalIgnoreCase))
+                        {
+                            break;
+                        }
+
+                        current = next;
+                    }
+                }
+            }
+            catch (Exception ancestorEx) when (ancestorEx is IOException or UnauthorizedAccessException or SecurityException or ArgumentException)
+            {
+                return BlockerPresence.StillBlockedOrUnknown;
+            }
+
+            return BlockerPresence.StillBlockedOrUnknown;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or ArgumentException or NotSupportedException)
+        {
+            return BlockerPresence.StillBlockedOrUnknown;
+        }
     }
 
     private static async Task<string?> TryComputeLocalFileSha256Async(string localPath, CancellationToken cancellationToken)
     {
         try
         {
-            if (CoreValidation.ContainsReparsePoint(localPath))
+            if (!PendingClosureWaitStore.IsSafeBlockerPathSyntax(localPath))
             {
                 return null;
             }
 
-            return await Hashing.Sha256FileAsync(
-                localPath,
-                cancellationToken,
-                maximumBytes: MaximumBlockerHashBytes).ConfigureAwait(false);
+            string full = Path.GetFullPath(localPath);
+            if (CoreValidation.ContainsReparsePoint(full))
+            {
+                return null;
+            }
+
+            // 以 FileShare.Read 打开句柄并前后双检最终路径，避免并发写/删与时间窗替换竞态。
+            await using FileStream stream = new(full, FileMode.Open, FileAccess.Read, FileShare.Read,
+                64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
+            FileScopeSafety.ValidateHandlePath(stream.SafeFileHandle, full);
+            if (stream.Length < 0 || stream.Length > MaximumBlockerHashBytes)
+            {
+                return null;
+            }
+
+            string hash = await Hashing.Sha256StreamAsync(stream, cancellationToken, maximumBytes: MaximumBlockerHashBytes).ConfigureAwait(false);
+            FileScopeSafety.ValidateHandlePath(stream.SafeFileHandle, full);
+            return hash;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             throw;
         }
-        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or InvalidDataException)
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or SecurityException or InvalidDataException or ArgumentException)
         {
             return null;
         }

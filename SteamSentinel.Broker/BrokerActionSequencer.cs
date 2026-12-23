@@ -34,11 +34,19 @@ internal static class BrokerActionSequencer
             if (failures.Length > 0)
                 foreach (RemediationAction action in group) blocks[action.ActionId] = MessageText.List(failures);
         }
+        MessageText? closureBlockMessage = null;
         foreach (RemediationAction action in plan.Actions)
         {
             token.ThrowIfCancellationRequested();
             RemediationActionResult actionResult = new() { ActionId = action.ActionId, Type = action.Type, Target = action.Target };
-            if (blocks.TryGetValue(action.ActionId, out MessageText? preparationFailure))
+            if (closureBlockMessage is not null)
+            {
+                // 一旦执行中任一动作触发闭合阻断，整批立即暂停并持久化跳过全部剩余动作，严禁放行无关项。
+                actionResult.ExecutionStatus = RemediationExecutionStatus.SkippedDependency;
+                actionResult.MessageText = closureBlockMessage;
+                actionResult.VerificationSummaryText = MessageText.Create("Backend.Broker.RemediationPrerequisite");
+            }
+            else if (blocks.TryGetValue(action.ActionId, out MessageText? preparationFailure))
             {
                 actionResult.ExecutionStatus = preparationFailures.ContainsKey(action.ActionId)
                     ? RemediationExecutionStatus.Failed : RemediationExecutionStatus.SkippedDependency;
@@ -64,6 +72,8 @@ internal static class BrokerActionSequencer
                     actionResult.ExecutionStatus = ex is ConfigurationExecutionUncertainException
                         ? RemediationExecutionStatus.ExecutionUnknown : RemediationExecutionStatus.Failed;
                     actionResult.MessageText = MessageText.Create("Backend.Exception", ex.GetType().Name, MessageExceptions.Describe(ex)).Limit(700);
+                    if (IsClosureBlockedException(ex))
+                        closureBlockMessage = actionResult.MessageText;
                     describeFailure?.Invoke(action, actionResult, ex);
                 }
                 await observe(action, actionResult, token).ConfigureAwait(false);
@@ -79,4 +89,8 @@ internal static class BrokerActionSequencer
             await persist(token).ConfigureAwait(false);
         }
     }
+
+    private static bool IsClosureBlockedException(Exception ex) =>
+        ex is ClosureBlockedException ||
+        (ex is InvalidOperationException && ex.Message.Contains("[closure.", StringComparison.OrdinalIgnoreCase));
 }

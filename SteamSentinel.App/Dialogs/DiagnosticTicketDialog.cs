@@ -410,7 +410,8 @@ internal sealed class DiagnosticTicketDialog : Window
 
         try
         {
-            DiagnosticTicketPreview preview = BuildCurrentPreview();
+            // 直接上传用户当前已审阅的预览快照，避免提交瞬间重读磁盘日志造成预览与实际上传内容不一致。
+            DiagnosticTicketPreview preview = LastPreview ?? BuildCurrentPreview();
             NetworkSettings settings = _loadSettings();
             TicketSubmissionReceipt receipt = await _telemetryClient.SubmitDiagnosticTicketAsync(settings, preview, ct);
             LastReceipt = receipt;

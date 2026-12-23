@@ -92,7 +92,7 @@ internal static partial class Program
             AppendExtraDataBlock(
                 AppendExtraDataBlock(lnkPortEquals, 0xA0000002u, 20),
                 0xA0000004u, 12),
-            0xA0000007u, 16);
+            0xA0000007u, 0x314);
         byte[] lnkEnvRedirect = AppendExtraDataBlock(lnkPortEquals, 0xA0000001u, 16);
         byte[] lnkDarwinRedirect = AppendExtraDataBlock(lnkPortEquals, 0xA0000006u, 16);
         Check("P2-B .lnk放行0xA0000002/04/07无害展示块且继续拦截Environment/Darwin重定向块",

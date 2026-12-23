@@ -517,7 +517,7 @@ public sealed class ClosureTriageCard : UserControl
         _waitHintText.Visibility = Visibility.Collapsed;
 
         bool showIdentifierSwitch = snapshot.Blockers.Count > 0 &&
-                                    effectiveReason != ClosureBlockReason.ReparsePointRejected;
+                                    !snapshot.Blockers.All(b => b.Reason == ClosureBlockReason.ReparsePointRejected);
         _identifierSwitch.Content = DisplayText.Get("V053.DiagnosticSwitch.Label");
         AutomationProperties.SetName(_identifierSwitch, DisplayText.Get("V053.DiagnosticSwitch.Label"));
         _identifierSwitch.Visibility = showIdentifierSwitch ? Visibility.Visible : Visibility.Collapsed;

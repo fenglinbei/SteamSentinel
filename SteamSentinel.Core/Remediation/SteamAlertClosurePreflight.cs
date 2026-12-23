@@ -50,7 +50,12 @@ public static class SteamAlertClosurePreflight
             string? hash = RelatedArtifactRelations.FileHash(finding);
             if (!Validation.IsHexSha256(hash) || !FileScopeSafety.IsLocalFilePath(path)) continue;
             string? role = SteamAlertInstallation.RoleForHash(hash, rules);
-            bool proof = finding.RuleId == SteamAlertEmbeddedEvidence.RuleId || finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode;
+            bool rawProof = finding.RuleId == SteamAlertEmbeddedEvidence.RuleId || finding.ReasonCode == SteamAlertEmbeddedEvidence.ReasonCode;
+            // 仅把物理宿主本身视为需要宿主证明的闭合输入；归档容器内仅 ReviewOnly 的成员不得误锁外层压缩包。
+            bool proof = rawProof &&
+                finding.CanRemediate &&
+                (finding.ContentPath is null || RelatedArtifactRelations.SamePath(finding.ContentPath, finding.Target)) &&
+                (finding.TargetSha256 is null || finding.TargetSha256.Equals(hash, StringComparison.OrdinalIgnoreCase));
             bool inScope = SteamAlertInstallation.IsInstalled(role ?? SteamAlertEmbeddedEvidence.RuleId,
                 path, layout, resident, updater, deskMate, caches, rules, folders);
             if (!inScope && role is null && !proof) continue;
@@ -108,7 +113,7 @@ public static class SteamAlertClosurePreflight
             string root = Environment.GetFolderPath(folder).Replace('/', '\\').TrimEnd('\\');
             if (root.Length > 0 && (path.Equals(root, StringComparison.OrdinalIgnoreCase) ||
                 path.StartsWith(root + "\\", StringComparison.OrdinalIgnoreCase)))
-                return token + path[root.Length..];
+                return MaskUserNameSegments(token + path[root.Length..]);
         }
         // Also mask profiles from imported reports and other user sessions.
         int users = path.IndexOf(@"\Users\", StringComparison.OrdinalIgnoreCase);
@@ -118,12 +123,17 @@ public static class SteamAlertClosurePreflight
             string tail = end < 0 ? "" : path[end..];
             foreach (var (suffix, token) in new[] { (@"\AppData\Local", "%LOCALAPPDATA%"), (@"\AppData\Roaming", "%APPDATA%") })
                 if (tail.Equals(suffix, StringComparison.OrdinalIgnoreCase) || tail.StartsWith(suffix + "\\", StringComparison.OrdinalIgnoreCase))
-                    return token + tail[suffix.Length..];
-            return "%USERPROFILE%" + tail;
+                    return MaskUserNameSegments(token + tail[suffix.Length..]);
+            return MaskUserNameSegments("%USERPROFILE%" + tail);
         }
-        return string.Join('\\', path.Split('\\').Select(part =>
-            part.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase) ? "[USER]" : part));
+        return MaskUserNameSegments(path);
     }
+
+    private static string MaskUserNameSegments(string path) =>
+        string.IsNullOrWhiteSpace(Environment.UserName) || Environment.UserName.Length < 2
+            ? path
+            : string.Join('\\', path.Split('\\').Select(part =>
+                part.Equals(Environment.UserName, StringComparison.OrdinalIgnoreCase) ? "[USER]" : part));
 
     public static string BucketFileSize(long byteCount) => byteCount switch
     {
@@ -165,20 +175,35 @@ public static class SteamAlertClosurePreflight
 
         public IReadOnlyList<string> Enumerate(string directory, string pattern, int maximum)
         {
+            bool existedAsDirectory = false;
             try
             {
                 if (!SafePath(directory)) return [];
-                if ((File.GetAttributes(directory) & FileAttributes.Directory) == 0)
+                FileAttributes beforeAttrs = File.GetAttributes(directory);
+                if ((beforeAttrs & FileAttributes.Directory) == 0)
                 {
                     Block(directory, ClosureBlockReason.FileChanged, "closure.script_limit_or_path");
                     return [];
                 }
+                existedAsDirectory = true;
                 string[] paths = Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly)
                     .Take(maximum + 1).ToArray();
+                // 枚举结束后复核父目录属性与重解析点，防止检查与枚举之间目录被替换为链接或被删除。
+                if (!SafePath(directory)) return [];
+                FileAttributes afterAttrs = File.GetAttributes(directory);
+                if ((afterAttrs & FileAttributes.Directory) == 0)
+                {
+                    Block(directory, ClosureBlockReason.FileChanged, "closure.file_changed");
+                    return [];
+                }
                 if (paths.Length > maximum) Block(directory, ClosureBlockReason.Other, "closure.script_limit_or_path");
                 return paths.Take(maximum).ToArray();
             }
-            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException) { return []; }
+            catch (Exception ex) when (ex is FileNotFoundException or DirectoryNotFoundException)
+            {
+                if (existedAsDirectory) Block(directory, ClosureBlockReason.FileChanged, "closure.file_changed");
+                return [];
+            }
             catch (Exception ex) when (ReadFailure(ex)) { RecordFailure(directory, ex); return []; }
         }
 
@@ -310,17 +335,35 @@ public static class SteamAlertClosurePreflight
                     using MemoryStream stream = new(content, writable: false);
                     if (SteamAlertEmbeddedEvidence.Inspect(stream, testEnvironment?.EmbeddedEvidenceRules ?? rules) is not null) return hash;
                 }
-                if (!requireEmbedded && (cache || IsBenignClearedHash(actual, rules))) return null;
+                bool isSystray = !cache && Path.GetFileName(path).Equals("systray.exe", StringComparison.OrdinalIgnoreCase);
+                // 家族目录中的 systray.exe 必须优先执行占位三条件校验，严禁借通用 BENIGN-CLEARED 跳过运行/自启/System32 比对。
+                if (!requireEmbedded && !isSystray && (cache || IsBenignClearedHash(actual, rules))) return null;
 
                 var state = _references.Inspect(path, _incomplete);
-                if (!requireEmbedded && !state.Running && !state.Unreadable && !state.Autostart &&
-                    _incomplete.Count == 0 && Path.GetFileName(path).Equals("systray.exe", StringComparison.OrdinalIgnoreCase) &&
+                bool matchesSystemTray = !requireEmbedded && isSystray && !state.Running && !state.Unreadable && !state.Autostart &&
                     !rules.KnownHashes.Any(r => r.Malware && r.Sha256.Equals(actual, StringComparison.OrdinalIgnoreCase)) &&
-                    _references.MatchesSystemTray(actual))
+                    _references.MatchesSystemTray(actual);
+                if (matchesSystemTray)
                 {
-                    _placeholders.Add("closure.systray_system_copy");
+                    if (_incomplete.Count == 0)
+                    {
+                        _placeholders.Add("closure.systray_system_copy");
+                        return null;
+                    }
+                    // 普通权限下计划任务/Run 受限导致的未完成核查必须按 AccessDenied/Other 分流，绝不误标为 UnknownPayload。
+                    string? permCode = _incomplete.Contains("closure.scheduled_tasks_access_denied")
+                        ? "closure.scheduled_tasks_access_denied"
+                        : _incomplete.Contains("closure.run_unreadable")
+                            ? "closure.run_unreadable"
+                            : null;
+                    if (permCode is not null)
+                        Add(path, ClosureBlockReason.AccessDenied, permCode, false, false, false, length, hash, content);
+                    else
+                        Add(path, ClosureBlockReason.Other, _incomplete.First(), false, false, false, length, hash, content);
                     return null;
                 }
+                if (!requireEmbedded && isSystray && IsBenignClearedHash(actual, rules) && !state.Running && !state.Unreadable && !state.Autostart && _incomplete.Count == 0)
+                    return null;
 
                 bool signed = content is [0x4D, 0x5A, ..] && AuthenticodeVerifier.VerifyOffline(path, input.SafeFileHandle).Status == SignatureStatus.Valid;
                 Add(path, state.Unreadable ? ClosureBlockReason.LiveProcessUnreadable : ClosureBlockReason.UnknownPayload,

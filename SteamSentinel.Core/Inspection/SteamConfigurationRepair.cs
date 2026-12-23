@@ -190,6 +190,8 @@ public static class SteamConfigurationRepair
                 // 仅放行纯外观展示或元数据块（Console/ConsoleFE/Tracker/IconEnvironment/PropertyStore），
                 // 继续严格拒绝 EnvironmentVariable/Darwin/Shim 等可重定向目标的块。
                 else if (signature is not (0xA0000002u or 0xA0000003u or 0xA0000004u or 0xA0000007u or 0xA0000009u)) return false;
+                // MS-SHLLINK 规范要求 IconEnvironmentDataBlock (0xA0000007) 必须精确为 0x314 (788) 字节。
+                if (signature == 0xA0000007u && size != 0x314u) return false;
                 position += checked((int)size);
             }
             if (position + 4 != original.Length || profileSpecialAlias && !profileKnownAlias) return false;
@@ -270,12 +272,32 @@ public static class SteamConfigurationRepair
         int header = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(4, 4)));
         uint flags = BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(8, 4));
         if (header is not (28 or >= 36) || header > info.Length || flags is not (1 or 3)) return false;
+        // 严格校验 VolumeID 与各偏移边界（MS-SHLLINK LinkInfo）。
+        int volumeOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(12, 4)));
+        if (volumeOffset < header || volumeOffset > info.Length - 16) return false;
+        int volumeSize = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(volumeOffset, 4)));
+        if (volumeSize < 16 || volumeOffset + volumeSize > info.Length) return false;
+        int localAnsiOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(16, 4)));
+        int suffixAnsiOffset = checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(24, 4)));
+        if (localAnsiOffset < header || localAnsiOffset >= info.Length || suffixAnsiOffset < header || suffixAnsiOffset >= info.Length) return false;
+        string baseAnsi = LinkString(info, localAnsiOffset, unicode: false);
+        string tailAnsi = LinkString(info, suffixAnsiOffset, unicode: false);
         int localUnicode = header >= 36 ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(28, 4))) : 0;
         int suffixUnicode = header >= 36 ? checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(32, 4))) : 0;
-        int local = localUnicode > 0 ? localUnicode : checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(16, 4)));
-        int suffix = suffixUnicode > 0 ? suffixUnicode : checked((int)BinaryPrimitives.ReadUInt32LittleEndian(info.Slice(24, 4)));
-        if (local < header || suffix < header) return false;
-        string basePath = LinkString(info, local, localUnicode > 0), tail = LinkString(info, suffix, suffixUnicode > 0);
+        string basePath = baseAnsi;
+        string tail = tailAnsi;
+        if (localUnicode > 0)
+        {
+            if (localUnicode < header || localUnicode >= info.Length) return false;
+            basePath = LinkString(info, localUnicode, unicode: true);
+            if (baseAnsi.Length > 0 && !basePath.Equals(baseAnsi, StringComparison.OrdinalIgnoreCase)) return false;
+        }
+        if (suffixUnicode > 0)
+        {
+            if (suffixUnicode < header || suffixUnicode >= info.Length) return false;
+            tail = LinkString(info, suffixUnicode, unicode: true);
+            if (tailAnsi.Length > 0 && !tail.Equals(tailAnsi, StringComparison.OrdinalIgnoreCase)) return false;
+        }
         if (basePath.Length == 0) return false;
         target = tail.Length == 0 || basePath.EndsWith(tail, StringComparison.OrdinalIgnoreCase)
             ? basePath : basePath.TrimEnd('\\') + "\\" + tail.TrimStart('\\');
@@ -584,25 +606,46 @@ public static class SteamConfigurationRepair
 
     private static bool TryRemoveDebugArgument(string input, IReadOnlyList<(int Start, int End, string Value)> tokens, int startIndex, out string repaired)
     {
-        char[] chars = input.ToCharArray(); bool changed = false;
-        for (int i = startIndex; i < tokens.Count; i++)
+        string current = input;
+        var currentTokens = tokens;
+        // 迭代净化至稳态（最多 4 轮）并重分词复验，防止如 "--remote-debugging-port -cef-enable-debugging 9222" 交错参数需两次才收敛。
+        for (int pass = 0; pass < 4; pass++)
         {
-            var token = tokens[i];
-            if (token.Value.Equals(DebugArgument, StringComparison.OrdinalIgnoreCase) || IsDebugPortEqualsToken(token.Value))
+            char[] chars = current.ToCharArray();
+            bool changed = false;
+            for (int i = startIndex; i < currentTokens.Count; i++)
             {
-                Array.Fill(chars, ' ', token.Start, token.End - token.Start);
-                changed = true;
+                var token = currentTokens[i];
+                if (token.Value.Equals(DebugArgument, StringComparison.OrdinalIgnoreCase) || IsDebugPortEqualsToken(token.Value))
+                {
+                    Array.Fill(chars, ' ', token.Start, token.End - token.Start);
+                    changed = true;
+                }
+                else if (token.Value.Equals(DebugPortArgument, StringComparison.OrdinalIgnoreCase) &&
+                    i + 1 < currentTokens.Count && IsPortDigits(currentTokens[i + 1].Value))
+                {
+                    var portToken = currentTokens[++i];
+                    Array.Fill(chars, ' ', token.Start, token.End - token.Start);
+                    Array.Fill(chars, ' ', portToken.Start, portToken.End - portToken.Start);
+                    changed = true;
+                }
             }
-            else if (token.Value.Equals(DebugPortArgument, StringComparison.OrdinalIgnoreCase) &&
-                i + 1 < tokens.Count && IsPortDigits(tokens[i + 1].Value))
+            if (!changed) break;
+            current = new(chars);
+            if (!TryTokens(current, out List<(int Start, int End, string Value)> nextTokens))
             {
-                var portToken = tokens[++i];
-                Array.Fill(chars, ' ', token.Start, token.End - token.Start);
-                Array.Fill(chars, ' ', portToken.Start, portToken.End - portToken.Start);
-                changed = true;
+                repaired = input;
+                return false;
+            }
+            currentTokens = nextTokens;
+            if (!ContainsDebugArgument(currentTokens, startIndex))
+            {
+                repaired = current;
+                return true;
             }
         }
-        repaired = new(chars); return changed;
+        repaired = input;
+        return false;
     }
 
     private static bool TryTokens(string value, out List<(int Start, int End, string Value)> tokens)

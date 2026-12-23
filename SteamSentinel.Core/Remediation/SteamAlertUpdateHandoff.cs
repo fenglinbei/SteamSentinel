@@ -4,6 +4,8 @@ using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using SteamSentinel.Core.Models;
+using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Core.Remediation;
@@ -121,7 +123,7 @@ public static class SteamAlertUpdateHandoff
             stagedName.Equals(expectedNewName, StringComparison.OrdinalIgnoreCase);
     }
 
-    public static async Task<SteamAlertUpdateHandoffProof?> VerifyAsync(string path, string expectedHash, CancellationToken token = default)
+    public static async Task<SteamAlertUpdateHandoffProof?> VerifyAsync(string path, string expectedHash, CancellationToken token = default, RuleSet? rules = null)
     {
         if (!Validation.IsHexSha256(expectedHash) || !IsSafePath(path)) return null;
         try
@@ -140,7 +142,7 @@ public static class SteamAlertUpdateHandoff
                     byte[]? content = await ReadBoundedAsync(payload, MaximumPayloadBytes, token).ConfigureAwait(false);
                     if (content is null) continue;
                     string hash = Convert.ToHexString(SHA256.HashData(content));
-                    if (SteamAlertWatchdog.RoleForHash(hash) == SteamAlertWatchdog.PayloadRole) payloads.Add(new(payload, hash));
+                    if (SteamAlertInstallation.RoleForHash(hash, rules) == SteamAlertWatchdog.PayloadRole) payloads.Add(new(payload, hash));
                 }
                 catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException) { }
             }

@@ -3,6 +3,7 @@ using System.Security.Cryptography;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Broker;
@@ -17,7 +18,7 @@ internal sealed partial class BrokerEngine
     private async Task<MessageText> StopUpdateHandoffHostAsync(RemediationAction action, CancellationToken token)
     {
         ValidateUpdateHandoffHostAction(action);
-        await using SteamAlertHandoffLease bound = await OpenHandoffProofLeaseAsync(action.RelatedFilePath!, action.RelatedFileSha256!, token);
+        await using SteamAlertHandoffLease bound = await OpenHandoffProofLeaseAsync(action.RelatedFilePath!, action.RelatedFileSha256!, token, rules: _rules);
         await using FileStream image = new(action.Target, FileMode.Open, FileAccess.Read, FileShare.Read,
             64 * 1024, FileOptions.Asynchronous | FileOptions.SequentialScan);
         FileScopeSafety.ValidateHandlePath(image.SafeFileHandle, action.Target);
@@ -27,7 +28,7 @@ internal sealed partial class BrokerEngine
         using Process process = Process.GetProcessById(action.ProcessId!.Value);
         _ = process.SafeHandle;
         FileScopeSafety.ValidateHandlePath(image.SafeFileHandle, action.Target);
-        await SteamAlertHandoffStopper.StopAsync(action, new HandoffHostProcess(process), bound.Proof, imageHash, token);
+        await SteamAlertHandoffStopper.StopAsync(action, new HandoffHostProcess(process), bound.Proof, imageHash, token, _rules);
         return MessageText.Create("Watchdog.Stopped", action.ProcessId);
     }
 
@@ -36,7 +37,7 @@ internal sealed partial class BrokerEngine
     /// unless its caller already owns that lease. Callers must keep this alive through mutation.
     /// </summary>
     internal static async Task<SteamAlertHandoffLease> OpenHandoffProofLeaseAsync(string scriptPath, string expectedHash,
-        CancellationToken token, SecureFileLease? alreadyLockedScript = null)
+        CancellationToken token, SecureFileLease? alreadyLockedScript = null, RuleSet? rules = null)
     {
         SecureFileLease? ownedScript = null;
         List<FileStream> payloadLeases = [];
@@ -46,7 +47,7 @@ internal sealed partial class BrokerEngine
             if (!PathsEquivalent(script.FinalPath, scriptPath) ||
                 !(await script.ComputeSha256Async(token)).Equals(expectedHash, StringComparison.OrdinalIgnoreCase))
                 throw SteamAlertScriptHostStopper.Denied("Watchdog.ScriptChanged");
-            SteamAlertUpdateHandoffProof proof = await SteamAlertUpdateHandoff.VerifyAsync(scriptPath, expectedHash, token)
+            SteamAlertUpdateHandoffProof proof = await SteamAlertUpdateHandoff.VerifyAsync(scriptPath, expectedHash, token, rules)
                 ?? throw SteamAlertScriptHostStopper.Denied("Watchdog.HandoffProofInvalid");
             if (proof.Payloads.Count is < 1 or > 3) throw SteamAlertScriptHostStopper.Denied("Watchdog.HandoffProofInvalid");
             foreach (SteamAlertUpdatePayloadProof payload in proof.Payloads)
@@ -57,13 +58,13 @@ internal sealed partial class BrokerEngine
                 payloadLeases.Add(lease);
                 FileScopeSafety.ValidateHandlePath(lease.SafeFileHandle, payload.Path);
                 if (lease.Length is <= 0 or > 32 * 1024 * 1024 ||
-                    SteamAlertWatchdog.RoleForHash(payload.Sha256) != SteamAlertWatchdog.PayloadRole ||
+                    SteamAlertInstallation.RoleForHash(payload.Sha256, rules) != SteamAlertWatchdog.PayloadRole ||
                     !Convert.ToHexString(await SHA256.HashDataAsync(lease, token)).Equals(payload.Sha256, StringComparison.OrdinalIgnoreCase))
                     throw SteamAlertScriptHostStopper.Denied("Watchdog.HandoffProofInvalid");
             }
             // Re-read the entire fixed template and its referenced identities only after every
             // piece of byte evidence is locked. A newly appeared/disappeared payload changes proof.
-            SteamAlertUpdateHandoffProof? checkedProof = await SteamAlertUpdateHandoff.VerifyAsync(scriptPath, expectedHash, token);
+            SteamAlertUpdateHandoffProof? checkedProof = await SteamAlertUpdateHandoff.VerifyAsync(scriptPath, expectedHash, token, rules);
             if (!SameHandoffProof(proof, checkedProof)) throw SteamAlertScriptHostStopper.Denied("Watchdog.HandoffProofInvalid");
             for (int index = 0; index < proof.Payloads.Count; index++)
                 FileScopeSafety.ValidateHandlePath(payloadLeases[index].SafeFileHandle, proof.Payloads[index].Path);
@@ -117,13 +118,13 @@ internal static class SteamAlertHandoffStopper
     }
 
     internal static async Task StopAsync(RemediationAction action, ISteamAlertScriptHostProcess process,
-        SteamAlertUpdateHandoffProof proof, string observedImageHash, CancellationToken token)
+        SteamAlertUpdateHandoffProof proof, string observedImageHash, CancellationToken token, RuleSet? rules = null)
     {
         ValidateRequest(action);
         if (!string.Equals(proof.Descriptor.ScriptPath, action.RelatedFilePath, StringComparison.OrdinalIgnoreCase) ||
             !proof.ScriptSha256.Equals(action.RelatedFileSha256, StringComparison.OrdinalIgnoreCase) ||
             proof.Payloads.Count is < 1 or > 3 || proof.Payloads.Any(payload =>
-                SteamAlertWatchdog.RoleForHash(payload.Sha256) != SteamAlertWatchdog.PayloadRole ||
+                SteamAlertInstallation.RoleForHash(payload.Sha256, rules) != SteamAlertWatchdog.PayloadRole ||
                 !new[] { proof.Descriptor.TargetExe, proof.Descriptor.StagedExe, proof.Descriptor.BackupExe }
                     .Contains(payload.Path, StringComparer.OrdinalIgnoreCase)))
             throw SteamAlertScriptHostStopper.Denied("Watchdog.HandoffProofInvalid");

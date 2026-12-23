@@ -31,6 +31,8 @@ public partial class MainWindow
         if (_caseRecoveryUnavailable) return new(RemediationAvailabilityState.RecoveryUnavailable, RemediationAvailabilityAction.CheckRecovery, false);
         if (_remediationClient.HasUnresolvedExecution)
             return new(RemediationAvailabilityState.PreviousExecutionUnresolved, RemediationAvailabilityAction.CheckRecovery, false);
+        if (IsClosureRemediationLocked && !_hasEndedUnknownExecution)
+            return new(RemediationAvailabilityState.ClosureBlocked, RemediationAvailabilityAction.None, false);
         if (_reportNeedsRefresh) return _lastReport is null
             ? new(RemediationAvailabilityState.ScanRequired, RemediationAvailabilityAction.None, false)
             : new(_hasEndedUnknownExecution ? RemediationAvailabilityState.EndedUnknownRescanRequired : RemediationAvailabilityState.RescanRequired,

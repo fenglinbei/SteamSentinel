@@ -48,7 +48,14 @@ internal sealed partial class BrokerEngine
     /// </summary>
     private async Task RecheckWatchdogPredecessorsAsync(RemediationPlan plan, RemediationAction action, CancellationToken token)
     {
-        if (!RemediationDependencies.IsSteamAlertChainAction(action, _rules)) return;
+        bool planHasFamily = plan.Actions.Any(a => RemediationDependencies.IsSteamAlertChainAction(a, _rules));
+        if (!planHasFamily) return;
+        bool relatedToFamily = RemediationDependencies.IsSteamAlertChainAction(action, _rules) ||
+            action.Type is RemediationActionType.StopProcess or RemediationActionType.StopHostProcess ||
+            (!string.IsNullOrWhiteSpace(action.RelatedFilePath) && plan.Actions.Any(a =>
+                RemediationDependencies.IsSteamAlertChainAction(a, _rules) &&
+                PathsEquivalent(a.RelatedFilePath ?? a.Target, action.RelatedFilePath)));
+        if (!relatedToFamily) return;
         token.ThrowIfCancellationRequested();
         // Re-discover bounded installed companions too: the resident may have written its
         // first temporary handoff after the preview, before any target was in this plan.

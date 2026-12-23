@@ -62,7 +62,8 @@ public static class RelatedArtifactRelations
     // A Run/process row referring to it cannot grant consent to quarantine it.
     internal static HashSet<string> UnselectedResidents(IEnumerable<Finding> selected, IEnumerable<Finding> original, RuleSet rules)
     {
-        static bool IsFileChoice(Finding finding) => finding.RelatedFilePath is null &&
+        static bool IsFileChoice(Finding finding) => finding.Category == FindingCategory.File &&
+            finding.RelatedFilePath is null &&
             finding.CanRemediate && finding.SuggestedActions.Contains(SuggestedActionKind.QuarantineFile) &&
             ContentDiscovery.IsLocalSafePath(finding.Target);
 

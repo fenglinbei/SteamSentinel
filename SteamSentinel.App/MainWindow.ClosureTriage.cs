@@ -217,6 +217,10 @@ public partial class MainWindow
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppErrorLog.Write("EvaluatePostScanClosurePreflight", ex);
+            if (!_windowClosed)
+            {
+                ApplyClosurePreflightSnapshot(BuildFallbackClosureSnapshotFromCode("closure.preflight_failed"), rulesUpdateAvailable: false);
+            }
         }
     }
 
@@ -283,8 +287,9 @@ public partial class MainWindow
         ClosurePreflightSnapshot? refreshed = null;
         try
         {
+            ScanReport augmented = AugmentReportWithPlanSeeds(original, batch);
             refreshed = await Task.Run(
-                () => SteamAlertClosurePreflight.Evaluate(original, _coordinator.Rules, _findingScopeLayout));
+                () => SteamAlertClosurePreflight.Evaluate(augmented, _coordinator.Rules, _findingScopeLayout));
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -465,7 +470,8 @@ public partial class MainWindow
         dialog.ShowDialog();
 
         if (dialog.LastReceipt is { } receipt &&
-            _activeClosurePreflight is { Blockers.Count: > 0 } currentSnapshot)
+            _activeClosurePreflight is { Blockers.Count: > 0 } currentSnapshot &&
+            currentSnapshot.Blockers.All(b => b.Reason == ClosureBlockReason.UnknownPayload))
         {
             BeginClosureWaitFromReceipt(receipt.TicketCode, currentSnapshot);
         }
@@ -527,7 +533,9 @@ public partial class MainWindow
         PendingClosureWaitRecord? resolvedRecord = _closureWaitCoordinator?.Current;
         IReadOnlyList<string> intendedKeys = resolvedRecord?.IntendedTargetKeys ?? [];
         IReadOnlyList<string> confirmedBlockerPaths = resolvedRecord?.Resolution == ClosureWaitResolution.ConfirmedMalware
-            ? resolvedRecord.BlockerLocalPaths
+            ? (_closureWaitCoordinator?.ConfirmedMalwarePaths is { Count: > 0 } exactMalware
+                ? exactMalware
+                : resolvedRecord.BlockerLocalPaths)
             : [];
 
         _closureWaitCoordinator?.CompleteWait();
@@ -698,8 +706,13 @@ public partial class MainWindow
         return _loadActiveRules().Rules;
     }
 
-    internal static string BuildIntendedTargetKey(Finding finding) =>
-        "target|" + (finding.Target ?? string.Empty).Trim();
+    internal static string BuildIntendedTargetKey(Finding finding)
+    {
+        string normalized = (finding.Target ?? string.Empty).Trim().ToUpperInvariant();
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(normalized)));
+        string actions = string.Join(",", finding.SuggestedActions.OrderBy(a => (int)a).Select(a => ((int)a).ToString()));
+        return $"ak|{(int)finding.Category}|{actions}|{hash}";
+    }
 
     private IReadOnlyList<string> CaptureIntendedTargetKeys() =>
         Findings
@@ -716,7 +729,7 @@ public partial class MainWindow
         HashSet<string> confirmedBlockerSet = new(confirmedBlockerPaths, StringComparer.OrdinalIgnoreCase);
         List<string> newlyAddedDisplayPaths = [];
 
-        foreach (FindingItemViewModel item in PriorityFindings)
+        foreach (FindingItemViewModel item in Findings)
         {
             if (!item.CanSelect)
             {
@@ -725,7 +738,10 @@ public partial class MainWindow
 
             string key = BuildIntendedTargetKey(item.Finding);
             bool wasIntended = intendedSet.Contains(key);
-            bool isConfirmedBlocker = confirmedBlockerSet.Contains(item.Finding.Target);
+            // 仅将确诊恶意文件及其精确关联行纳入续清勾选，绝不因同路径进程行而静默勾回取消勾选的薄壳文件。
+            bool isConfirmedBlocker = confirmedBlockerSet.Contains(item.Finding.Target) ||
+                (!string.IsNullOrWhiteSpace(item.Finding.RelatedFilePath) &&
+                 confirmedBlockerSet.Contains(item.Finding.RelatedFilePath));
 
             if (wasIntended)
             {
@@ -734,7 +750,10 @@ public partial class MainWindow
             else if (isConfirmedBlocker)
             {
                 item.IsSelected = true;
-                string masked = SteamAlertClosurePreflight.FormatMaskedDisplayPath(item.Finding.Target);
+                string displaySource = string.IsNullOrWhiteSpace(item.Finding.RelatedFilePath)
+                    ? item.Finding.Target
+                    : item.Finding.RelatedFilePath;
+                string masked = SteamAlertClosurePreflight.FormatMaskedDisplayPath(displaySource);
                 if (!newlyAddedDisplayPaths.Contains(masked, StringComparer.OrdinalIgnoreCase))
                 {
                     newlyAddedDisplayPaths.Add(masked);
@@ -748,6 +767,56 @@ public partial class MainWindow
 
         UpdateRemediationEligibility();
         return newlyAddedDisplayPaths;
+    }
+
+    private static ScanReport AugmentReportWithPlanSeeds(ScanReport original, RemediationBatchSession batch)
+    {
+        List<Finding> merged = [.. original.Findings];
+        foreach (RemediationPlan plan in batch.Plans)
+        {
+            foreach (RemediationAction action in plan.Actions)
+            {
+                if (action.Type != RemediationActionType.QuarantineFile ||
+                    string.IsNullOrWhiteSpace(action.Target) ||
+                    string.IsNullOrWhiteSpace(action.ExpectedSha256))
+                {
+                    continue;
+                }
+
+                if (merged.Any(f => string.Equals(f.Target, action.Target, StringComparison.OrdinalIgnoreCase) &&
+                                    string.Equals(f.Sha256, action.ExpectedSha256, StringComparison.OrdinalIgnoreCase)))
+                {
+                    continue;
+                }
+
+                merged.Add(new Finding
+                {
+                    RuleId = action.ContentEvidenceRuleId ?? "BROKER-PLAN-SEED",
+                    Category = FindingCategory.File,
+                    Target = action.Target,
+                    Sha256 = action.ExpectedSha256,
+                    TargetSha256 = action.ExpectedSha256,
+                    ContentPath = action.Target,
+                    CanRemediate = true,
+                    SuggestedActions = [SuggestedActionKind.QuarantineFile]
+                });
+            }
+        }
+
+        return new ScanReport
+        {
+            ScanId = original.ScanId,
+            ProductVersion = original.ProductVersion,
+            BuildIdentity = original.BuildIdentity,
+            RuleSetVersion = original.RuleSetVersion,
+            Mode = original.Mode,
+            Coverage = original.Coverage,
+            StatusSchemaVersion = original.StatusSchemaVersion,
+            ExecutionState = original.ExecutionState,
+            CompletedAtUtc = original.CompletedAtUtc,
+            Roots = original.Roots,
+            Findings = merged
+        };
     }
 
     private static bool TryExtractClosureSubCode(RemediationBatchSession batch, out string? subCode)

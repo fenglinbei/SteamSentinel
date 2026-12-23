@@ -867,6 +867,7 @@ public partial class MainWindow
 
     private void LoadReportIntoMainTable(ScanReport report)
     {
+        ClearTransientClosurePreflightForNewScan();
         _lastReport = report;
         _reportNeedsRefresh = false;
         _lastPreparationFailedSteamPackage = false;

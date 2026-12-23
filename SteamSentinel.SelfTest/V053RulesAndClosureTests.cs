@@ -706,6 +706,38 @@ internal static partial class Program
             (await Hashing.Sha256FileAsync(declSystrayPath)).Equals(systraySha, StringComparison.OrdinalIgnoreCase) &&
             brokerAllowsCleanSystray);
 
+        // 3a-2. systray.exe 在计划任务目录无权限时必须归类为 AccessDenied（绝不误判为 UnknownPayload）
+        ClosurePreflightSnapshot deniedTasksSystraySnap = SteamAlertClosurePreflight.Evaluate(
+            baseReport,
+            baseRules,
+            layout,
+            MakePreflightEnv(processOverrides: [(declSystrayPath, false)], scheduledTasksDenied: true));
+        Check("V053 systray.exe 权限受限回归：ScheduledTasksAccessDenied 归类为 AccessDenied 而非 UnknownPayload",
+            deniedTasksSystraySnap.IsBlocked &&
+            deniedTasksSystraySnap.Blockers.Any(b =>
+                RelatedArtifactRelations.SamePath(b.LocalPath, declSystrayPath) &&
+                b.Reason == ClosureBlockReason.AccessDenied &&
+                b.ErrorCode == "closure.scheduled_tasks_access_denied"));
+
+        // 3a-3. BENIGN-CLEARED-* 同哈希 systray.exe 仍在运行时不可跳过三条件检查
+        RuleSet rulesSystrayBenign = V053CloneRules(baseRules, extraHashes:
+        [
+            new HashRule
+            {
+                Id = SteamAlertClosurePreflight.BenignClearedRulePrefix + "SYSTRAY-CHECK",
+                Sha256 = systraySha,
+                Label = "Test benign cleared systray",
+                Severity = FindingSeverity.Information,
+                Malware = false,
+                Remediable = false
+            }
+        ]);
+        ClosurePreflightSnapshot benignSystrayRunningSnap = SteamAlertClosurePreflight.Evaluate(
+            baseReport, rulesSystrayBenign, layout, MakePreflightEnv(processOverrides: [(declSystrayPath, true)]));
+        Check("V053 systray.exe 优先级回归：BENIGN-CLEARED 不可绕过运行态检查",
+            benignSystrayRunningSnap.IsBlocked &&
+            benignSystrayRunningSnap.Blockers.Any(b => RelatedArtifactRelations.SamePath(b.LocalPath, declSystrayPath) && b.IsRunning));
+
         // 3b. systray.exe 运行态必阻断
         ClosurePreflightSnapshot runningSystraySnap = SteamAlertClosurePreflight.Evaluate(
             baseReport, baseRules, layout, MakePreflightEnv(processOverrides: [(declSystrayPath, true)]));
@@ -826,11 +858,12 @@ internal static partial class Program
             workingDirectory: steamRoot,
             arguments: originalArgs,
             iconLocation: steamExe);
-        // 追加任务栏固定快捷方式常见的 PropertyStore (0xA0000009) 与 IconEnvironment (0xA0000007) 无害元数据块
+        // 追加任务栏固定快捷方式常见的 PropertyStore (0xA0000009) 与规范长度 IconEnvironment (0xA0000007, 0x314 字节) 无害元数据块
+        byte[] malformedLnk = AppendExtraDataBlock(baseLnk, 0xA0000007u, 16);
         byte[] originalLnk = AppendExtraDataBlock(
             AppendExtraDataBlock(baseLnk, 0xA0000009u, 24),
             0xA0000007u,
-            16);
+            0x314);
 
         string lnkPath = Path.Combine(taskBarDir, "Steam.lnk");
         await File.WriteAllBytesAsync(lnkPath, originalLnk);
@@ -849,11 +882,77 @@ internal static partial class Program
         }
 
         // 验证仅修改 Arguments 字符串区间：头 76 字节及末尾额外数据块完全逐字节一致
-        int tailLength = 24 + 16 + 4;
+        int tailLength = 24 + 0x314 + 4;
         bool headerAndTailIntact =
             repairedLnk.Length == originalLnk.Length &&
             repairedLnk.AsSpan(0, 76).SequenceEqual(originalLnk.AsSpan(0, 76)) &&
             repairedLnk.AsSpan(repairedLnk.Length - tailLength).SequenceEqual(originalLnk.AsSpan(originalLnk.Length - tailLength));
+
+        // 验证畸形 IconEnvironment 块拒写，以及交错调试参数单次迭代即达稳态
+        byte[] interleavedLnk = AppendExtraDataBlock(
+            V053BuildTaskBarShortcutBytes(steamExe, "Interleaved", steamRoot, "--remote-debugging-port -cef-enable-debugging 9222 -silent", steamExe),
+            0xA0000007u,
+            0x314);
+        bool interleavedOk = SteamConfigurationRepair.TryRepairShortcut(interleavedLnk, layout, out byte[] interleavedRepaired, out _);
+        ShortcutInspection interleavedAfter = ShortcutInspector.Inspect(interleavedRepaired);
+
+        // 验证归档内 ReviewOnly 的内嵌宿主发现不会误锁外层压缩包
+        ScanReport archiveOnlyReport = new()
+        {
+            ProductVersion = "0.5.3",
+            RuleSetVersion = "2026.12.23.1",
+            Findings =
+            [
+                new Finding
+                {
+                    RuleId = SteamAlertEmbeddedEvidence.RuleId,
+                    ReasonCode = SteamAlertEmbeddedEvidence.ReasonCode,
+                    Category = FindingCategory.File,
+                    Target = Path.Combine(work, "outer-archive.zip"),
+                    ContentPath = Path.Combine(work, "outer-archive.zip") + "!/inner.exe",
+                    Sha256 = new string('A', 64),
+                    TargetSha256 = new string('B', 64),
+                    CanRemediate = false,
+                    SuggestedActions = [SuggestedActionKind.ReviewOnly]
+                }
+            ]
+        };
+        ClosurePreflightSnapshot archiveSnap = SteamAlertClosurePreflight.Evaluate(archiveOnlyReport, BaseRulesForArchiveTest(), layout);
+
+        // 验证 BrokerActionSequencer 在执行中遇 [closure.*] 异常立即中止整批全部剩余动作
+        RemediationAction act1 = new() { ActionId = Guid.NewGuid(), Type = RemediationActionType.QuarantineFile, Target = Path.Combine(work, "a.exe") };
+        RemediationAction act2 = new() { ActionId = Guid.NewGuid(), Type = RemediationActionType.QuarantineFile, Target = Path.Combine(work, "unrelated.cfg") };
+        RemediationPlan seqPlan = new() { Actions = [act1, act2] };
+        RemediationRunResult seqResult = new();
+        int executedCount = 0;
+        await BrokerActionSequencer.RunLocalizedAsync(
+            seqPlan,
+            seqResult,
+            new Dictionary<Guid, SteamSentinel.Core.Reporting.MessageText>(),
+            (action, _) =>
+            {
+                executedCount++;
+                throw new InvalidOperationException("blocked [closure.resident_unknown_payload]");
+            },
+            (_, _, _) => Task.CompletedTask,
+            _ => Task.CompletedTask);
+
+        Check("V053 畸形 IconEnvironment 拒写、交错调试参数单次净化幂等、归档 ReviewOnly 不误锁且执行中闭合阻断停整批",
+            !SteamConfigurationRepair.TryRepairShortcut(malformedLnk, layout, out _, out _) &&
+            interleavedOk &&
+            interleavedAfter.Arguments is not null &&
+            !interleavedAfter.Arguments.Contains("--remote-debugging-port", StringComparison.OrdinalIgnoreCase) &&
+            !interleavedAfter.Arguments.Contains("-cef-enable-debugging", StringComparison.OrdinalIgnoreCase) &&
+            !interleavedAfter.Arguments.Contains("9222", StringComparison.Ordinal) &&
+            interleavedAfter.Arguments.Contains("-silent", StringComparison.Ordinal) &&
+            !SteamConfigurationRepair.TryRepairShortcut(interleavedRepaired, layout, out _, out _) &&
+            !archiveSnap.IsBlocked &&
+            executedCount == 1 &&
+            seqResult.Actions.Count == 2 &&
+            seqResult.Actions[0].ExecutionStatus == RemediationExecutionStatus.Failed &&
+            seqResult.Actions[1].ExecutionStatus == RemediationExecutionStatus.SkippedDependency);
+
+        static RuleSet BaseRulesForArchiveTest() => RuleLoader.LoadEmbedded();
 
         Check("V053 User Pinned\\TaskBar .lnk 离线解析与原地等长净化保留其他字段、不删文件且幂等",
             beforeInspect.Target is not null &&

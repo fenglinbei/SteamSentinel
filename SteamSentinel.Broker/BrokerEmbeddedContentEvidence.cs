@@ -3,6 +3,7 @@ using SteamSentinel.Core.Inspection;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Scanning;
 using SteamSentinel.Core.Utilities;
 
 namespace SteamSentinel.Broker;
@@ -94,7 +95,7 @@ internal sealed partial class BrokerEngine
     private static InvalidDataException InvalidContentEvidence() => MessageExceptions.Create(
         MessageText.Create("Remediation.ContentEvidence.Invalid"), text => new InvalidDataException(text));
 
-    private static async Task VerifyHandoffQuarantineRecordAsync(QuarantineRecord record, QuarantineManifest manifest, CancellationToken token)
+    private static async Task VerifyHandoffQuarantineRecordAsync(QuarantineRecord record, QuarantineManifest manifest, CancellationToken token, RuleSet? rules = null)
     {
         if (record.UserSelectedRisk || record.Type != RemediationActionType.QuarantineFile ||
             record.VerifiedContentRuleId != SteamAlertUpdateHandoff.RuleId || !Validation.IsHexSha256(record.Sha256)) throw InvalidContentEvidence();
@@ -107,12 +108,12 @@ internal sealed partial class BrokerEngine
         foreach (string original in new[] { descriptor.TargetExe, descriptor.StagedExe, descriptor.BackupExe })
         {
             QuarantineRecord? payloadRecord = manifest.Records.FirstOrDefault(item => item.Type == RemediationActionType.QuarantineFile &&
-                PathsEquivalent(item.OriginalTarget, original) && SteamAlertWatchdog.RoleForHash(item.Sha256) == SteamAlertWatchdog.PayloadRole);
+                PathsEquivalent(item.OriginalTarget, original) && SteamAlertInstallation.RoleForHash(item.Sha256, rules) == SteamAlertWatchdog.PayloadRole);
             string? payloadPath = File.Exists(original) ? original : payloadRecord?.QuarantinedPath;
             if (payloadPath is null || !File.Exists(payloadPath)) continue;
             await using SecureFileLease payload = SecureFileLease.Open(payloadPath);
             if (payload.Length > 32 * 1024 * 1024) continue;
-            if (SteamAlertWatchdog.RoleForHash(await payload.ComputeSha256Async(token)) == SteamAlertWatchdog.PayloadRole) return;
+            if (SteamAlertInstallation.RoleForHash(await payload.ComputeSha256Async(token), rules) == SteamAlertWatchdog.PayloadRole) return;
         }
         throw InvalidContentEvidence();
     }

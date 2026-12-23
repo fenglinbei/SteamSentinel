@@ -103,10 +103,10 @@ internal static partial class Program
                     Fingerprint: new ClosureBlockerFingerprint(
                         IsManagedPe: true,
                         ManifestResourceCount: 2,
-                        PInvokeHits: ["kernel32.dll!VirtualAlloc"],
+                        PInvokeHits: ["VirtualAlloc"],
                         LoadsSiblingAssembly: true,
-                        FamilyTokenIds: ["STEAMALERT-STR-DESKMATE-MUTEX"],
-                        ReadStatus: "Ok",
+                        FamilyTokenIds: ["DeskMate"],
+                        ReadStatus: "Complete",
                         SizeBucket: "64KB-256KB")),
                 new ClosureBlockerItem(
                     DisplayPath: $@"%LOCALAPPDATA%\{unknownDirName}\cs_usercanary_01234567.dat",
@@ -210,6 +210,9 @@ internal static partial class Program
             offBlock.Blockers[0].SizeBucket == "64KB-256KB" &&
             offBlock.Blockers[0].IsManagedPe &&
             offBlock.Blockers[0].ManifestResourceCount == 2 &&
+            offBlock.Blockers[0].PInvokeHits.SequenceEqual(["VirtualAlloc"], StringComparer.Ordinal) &&
+            offBlock.Blockers[0].FamilyTokenIds.SequenceEqual(["DeskMate"], StringComparer.Ordinal) &&
+            offBlock.Blockers[0].ReadStatus == "Complete" &&
             offBlock.Blockers[0].LoadsSiblingAssembly &&
             offBlock.Blockers[1].DirectoryToken == "[UNKNOWN_DIR]" &&
             offBlock.Blockers[1].FileToken == "[UNKNOWN_FILE]" &&
@@ -288,6 +291,84 @@ internal static partial class Program
         }
         Check("V053 TelemetrySanitizer 用户名/机器名/SteamID/邮箱原文、UTF-16 与 Base64 导出命中 0 次",
             totalPiiHits == 0);
+
+        // 4. 回归：无别名裸邮箱、BiDi 控制符、带空格 cs_* 文件名、双重叠阻塞文件名、阻塞容器 Engines[].Length 归零与 ClosureFileFingerprint.Describe
+        var described = SteamSentinel.Core.Inspection.ClosureFileFingerprint.Describe(
+            Encoding.ASCII.GetBytes("MZ-inert-DeskMate-marker"), ClosureBlockReason.UnknownPayload, 12345);
+        string overlapShort = @"C:\Users\NoAliasUser\AppData\Local\DeskMate\helper.exe";
+        string overlapLong = @"C:\Users\NoAliasUser\AppData\Local\DeskMate\SecretCorp_helper.exe";
+        Guid containerNodeId = Guid.NewGuid();
+        TelemetrySanitizeResult regressionSan = TelemetrySanitizer.Sanitize(new TelemetrySanitizationInput
+        {
+            ScanReport = new ScanReport
+            {
+                ProductVersion = "0.5.3",
+                RuleSetVersion = "2026.12.23.1",
+                Findings =
+                [
+                    new Finding
+                    {
+                        RuleId = "V053-REGRESSION",
+                        Category = FindingCategory.File,
+                        Severity = FindingSeverity.Medium,
+                        Score = 50,
+                        Title = "Regression",
+                        Description = "mail=nobody@example-private.org\u202E bidi cs_alpha beta.dat and SecretCorp_helper.exe vs helper.exe",
+                        Target = overlapLong
+                    }
+                ],
+                Containers = new ContainerScanReport
+                {
+                    Nodes =
+                    [
+                        new ContainerScanNode
+                        {
+                            NodeId = containerNodeId,
+                            DisplayPath = overlapShort,
+                            OriginalTarget = overlapShort,
+                            Length = 98765,
+                            Sha256 = blocker1Hash,
+                            Overall = ContainerStageStatus.Failed,
+                            Engines =
+                            [
+                                new ContainerEngineObservation
+                                {
+                                    Engine = "Mock",
+                                    Status = ContainerStageStatus.Failed,
+                                    Length = 98765,
+                                    Offset = 123,
+                                    Detail = "secret-detail"
+                                }
+                            ]
+                        }
+                    ]
+                }
+            },
+            SteamLayout = layout,
+            ClosurePreflight = new ClosurePreflightSnapshot(
+                IsBlocked: true,
+                SummaryErrorCode: "closure.resident_unknown_payload",
+                Blockers:
+                [
+                    new ClosureBlockerItem(@"%LOCALAPPDATA%\DeskMate\helper.exe", overlapShort, "helper.exe",
+                        ClosureBlockReason.UnknownPayload, "closure.resident_unknown_payload", false, false, false, 98765, blocker1Hash, described),
+                    new ClosureBlockerItem(@"%LOCALAPPDATA%\DeskMate\SecretCorp_helper.exe", overlapLong, "SecretCorp_helper.exe",
+                        ClosureBlockReason.UnknownPayload, "closure.resident_unknown_payload", false, false, false, 54321, blocker2Hash, described)
+                ],
+                PlaceholderNotes: [],
+                IncompleteChecks: [],
+                CheckedAtUtc: DateTimeOffset.UtcNow)
+        });
+        Check("V053 TelemetrySanitizer 回归：无别名邮箱/BiDi/带空格cs_*/双重叠文件名/Engines.Length归零及ClosureFileFingerprint.Describe",
+            described.FamilyTokenIds.Contains("DeskMate", StringComparer.Ordinal) &&
+            described.ReadStatus == "InvalidPE" &&
+            !regressionSan.Json.Contains("nobody@example-private.org", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains('\u202E') &&
+            !regressionSan.Json.Contains("cs_alpha", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("beta.dat", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("SecretCorp", StringComparison.OrdinalIgnoreCase) &&
+            !regressionSan.Json.Contains("98765", StringComparison.Ordinal) &&
+            regressionSan.Package.Scan.Containers?.AbnormalAncestorChains.All(n => n.Length == 0 && n.Engines.All(e => e.Length == 0)) == true);
     }
 
     private static void TestV053UnknownCacheRedactionAndMalwareAllowlist()

@@ -8,7 +8,7 @@ using SteamSentinel.Core.Remediation;
 
 namespace SteamSentinel.Core.Inspection;
 
-/// <summary>Bounded diagnostic observations. Never return arbitrary PE names, strings or signatures.</summary>
+/// <summary>Bounded diagnostic observations. Never return arbitrary PE names, strings or signatures. Note: LoadsSiblingAssembly is a static member-reference signal only and does not prove runtime invocation.</summary>
 internal static class ClosureFileFingerprint
 {
     internal static readonly string[] ImportNames =

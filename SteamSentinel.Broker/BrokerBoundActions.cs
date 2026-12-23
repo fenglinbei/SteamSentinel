@@ -199,7 +199,7 @@ internal sealed partial class BrokerEngine
     {
         if (record.VerifiedContentRuleId == SteamAlertUpdateHandoff.RuleId)
         {
-            await VerifyHandoffQuarantineRecordAsync(record, manifest, token);
+            await VerifyHandoffQuarantineRecordAsync(record, manifest, token, _rules);
             return;
         }
         if (record.VerifiedContentRuleId is SteamAlertEmbeddedEvidence.RuleId or SteamAlertEmbeddedEvidence.StandaloneCoreRuleId &&

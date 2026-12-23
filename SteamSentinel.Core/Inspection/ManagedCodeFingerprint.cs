@@ -13,7 +13,11 @@ namespace SteamSentinel.Core.Inspection;
 
 public sealed record ManagedCodeFingerprintResult(string CodeSha256, int TypeCount, int MethodCount, int UserStringCount);
 
-/// <summary>Canonical ECMA-335 code identity. Reads metadata and IL only, without loading or resolving assemblies.</summary>
+/// <summary>
+/// Canonical ECMA-335 code identity. Reads metadata and IL only, without loading or resolving assemblies.
+/// 注意：安全复审结论为 SIGN-OFF: NO（未覆盖 FieldRVA 初始数据、资源内容、属性默认值、事件/访问器关联、自定义特性、
+/// 封送与引用程序集版本，亦缺签名递归/耗时上限），仅限离线分析与辅助聚类，严禁接入自动放行或独立处置证据边界。
+/// </summary>
 public static class ManagedCodeFingerprint
 {
     public const long MaximumBytes = 8L * 1024 * 1024;

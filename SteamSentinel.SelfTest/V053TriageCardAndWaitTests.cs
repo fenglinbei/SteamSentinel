@@ -328,6 +328,67 @@ internal static partial class Program
         Check("V053 ClosureWaitCoordinator ConfirmedBenign 退出清除 RunOnce 进入 ReadyToContinue",
             benignOk && coordBenign.State == ClosureWaitState.None);
 
+        // 回归：目录路径绝不误判为 FileGone；UNC/ADS 被拒；多阻塞项部分恶意+部分未知时继续 Waiting
+        string blockerDir = Path.Combine(coordDir, "blocker-dir");
+        Directory.CreateDirectory(blockerDir);
+        V053MockStartupRegistration regDir = new();
+        ClosureWaitCoordinator coordDirWait = new(store, regDir, () => now, FetchRulesAsync);
+        coordDirWait.BeginWait("SS-DIRW-0004", [blockerDir], [@"%LOCALAPPDATA%\DeskMate\blocker-dir"], intendedKeys, "2026.12.23.1");
+        ClosureWaitState dirState = await coordDirWait.PollAsync();
+        bool uncRejected = false;
+        try { store.Save(new PendingClosureWaitRecord("SS-UNCT-0005", [@"\\server\share\x.exe"], ["x"], [], "2026.12.23.1", now, 0, null, ClosureWaitResolution.None, null)); }
+        catch (InvalidDataException) { uncRejected = true; }
+        bool adsRejected = false;
+        try { store.Save(new PendingClosureWaitRecord("SS-ADST-0006", [@"C:\Temp\x.exe:stream"], ["x"], [], "2026.12.23.1", now, 0, null, ClosureWaitResolution.None, null)); }
+        catch (InvalidDataException) { adsRejected = true; }
+
+        string secondUnknown = Path.Combine(coordDir, "still-unknown.exe");
+        await File.WriteAllTextAsync(secondUnknown, "MZ-INERT-STILL-UNKNOWN-FIXTURE");
+        V053MockStartupRegistration regPartial = new();
+        ClosureWaitCoordinator coordPartial = new(store, regPartial, () => now, FetchRulesAsync);
+        coordPartial.BeginWait("SS-PART-0007", [blockerPath, secondUnknown], [displayPath, @"%LOCALAPPDATA%\DeskMate\still-unknown.exe"], intendedKeys, "2026.12.23.1");
+        nextRuleResult = new RuleSet
+        {
+            SchemaVersion = "3",
+            Version = "2026.12.24.4",
+            KnownHashes =
+            [
+                new HashRule
+                {
+                    Id = "STEAMALERT-RESIDENT-PARTIAL",
+                    Sha256 = blockerHash,
+                    Label = "Only first blocker confirmed malware",
+                    Severity = FindingSeverity.Critical,
+                    Malware = true
+                }
+            ]
+        };
+        ClosureWaitState partialState = await coordPartial.PollAsync();
+
+        string procKey = MainWindow.BuildIntendedTargetKey(new Finding
+        {
+            Category = FindingCategory.Process,
+            Target = blockerPath,
+            SuggestedActions = [SuggestedActionKind.StopProcess]
+        });
+        string fileKey = MainWindow.BuildIntendedTargetKey(new Finding
+        {
+            Category = FindingCategory.File,
+            Target = blockerPath,
+            SuggestedActions = [SuggestedActionKind.QuarantineFile]
+        });
+
+        Check("V053 ClosureWaitCoordinator 回归：目录不误判 FileGone、拒 UNC/ADS、部分恶意继续等待且 IntendedTargetKey 区分动作类别",
+            dirState == ClosureWaitState.Waiting &&
+            regDir.IsRegistered &&
+            uncRejected &&
+            adsRejected &&
+            partialState == ClosureWaitState.Waiting &&
+            regPartial.IsRegistered &&
+            !string.Equals(procKey, fileKey, StringComparison.OrdinalIgnoreCase));
+        coordDirWait.CancelWait();
+        coordPartial.CancelWait();
+
         // 退出条件 3：FileGone（即使拉取规则失败或返回 null 也应正确判 FileGone 并清除 RunOnce）
         V053MockStartupRegistration regGone = new();
         ClosureWaitCoordinator coordGone = new(store, regGone, () => now, FetchRulesAsync);

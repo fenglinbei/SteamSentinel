@@ -147,7 +147,7 @@ public sealed partial class RelatedArtifactScanner
                 token.ThrowIfCancellationRequested();
                 if (_blockedPaths.Contains(payload)) continue;
                 string? payloadHash = await ReadHandoffPayloadHashAsync(payload, report, token);
-                if (SteamAlertWatchdog.RoleForHash(payloadHash) == SteamAlertWatchdog.PayloadRole)
+                if (SteamAlertInstallation.RoleForHash(payloadHash, rules) == SteamAlertWatchdog.PayloadRole)
                     payloads.Add(new(payload, payloadHash!));
             }
             SteamAlertUpdateHandoffProof? proof = payloads.Count == 0 ? null : new(descriptor, hash, payloads.AsReadOnly());
@@ -176,7 +176,7 @@ public sealed partial class RelatedArtifactScanner
             string hash = await Hashing.Sha256StreamAsync(stream, token,
                 count => { _relatedBytesHashed += count; report.Metrics.BytesHashed += count; }, MaximumHandoffPayloadBytes);
             RelatedArtifactReader.ValidatePath(stream.SafeFileHandle, Path.GetFullPath(path));
-            if (SteamAlertWatchdog.RoleForHash(hash) != SteamAlertWatchdog.PayloadRole)
+            if (SteamAlertInstallation.RoleForHash(hash, rules) != SteamAlertWatchdog.PayloadRole)
             { Note(report, MessageText.Create("SteamAlert.Handoff.Unconfirmed", path)); return null; }
             if (_closureOnly) { _lockedIdentities.Add(path, (stream, hash)); retained = true; }
             return hash;
@@ -274,7 +274,7 @@ public sealed partial class RelatedArtifactScanner
                 string imageHash = await Hashing.Sha256StreamAsync(image, token,
                     bytes => { _relatedBytesHashed += bytes; report.Metrics.BytesHashed += bytes; }, 16L * 1024 * 1024);
                 PowerShellScriptHostSnapshot after = PowerShellScriptHost.ReadRaw(before.ProcessId);
-                Finding? host = CreateHandoffHostFinding(before, after, imageHash, proof);
+                Finding? host = CreateHandoffHostFinding(before, after, imageHash, proof, rules);
                 if (host is null) { NoteLiveAssociationGap(report, MessageText.Create("SteamAlert.Handoff.Incomplete")); continue; }
                 if (!RegisterHandoffProof(proof, null, report)) { _liveAssociationChecksComplete = false; continue; }
                 _observedHandoffHosts.Add(path);
@@ -287,12 +287,12 @@ public sealed partial class RelatedArtifactScanner
     }
 
     internal static Finding? CreateHandoffHostFinding(PowerShellScriptHostSnapshot before, PowerShellScriptHostSnapshot after,
-        string imageHash, SteamAlertUpdateHandoffProof proof)
+        string imageHash, SteamAlertUpdateHandoffProof proof, RuleSet? rules = null)
     {
         if (before.ProcessId <= 4 || !PowerShellScriptHost.SameRawIdentity(before, after) || !SteamAlertUpdateHandoff.IsTrustedImagePath(before.ImagePath) ||
             !Validation.IsHexSha256(imageHash) || !Validation.IsHexSha256(proof.ScriptSha256) ||
             proof.Payloads.Count is < 1 or > 3 || !proof.Payloads.All(payload =>
-                SteamAlertWatchdog.RoleForHash(payload.Sha256) == SteamAlertWatchdog.PayloadRole &&
+                SteamAlertInstallation.RoleForHash(payload.Sha256, rules) == SteamAlertWatchdog.PayloadRole &&
                 new[] { proof.Descriptor.TargetExe, proof.Descriptor.StagedExe, proof.Descriptor.BackupExe }.Any(path =>
                     RelatedArtifactRelations.SamePath(payload.Path, path))) ||
             !SteamAlertUpdateHandoff.TryParseCommandLine(before.CommandLine, out string? script) ||

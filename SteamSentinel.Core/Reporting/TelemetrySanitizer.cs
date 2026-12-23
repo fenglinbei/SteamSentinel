@@ -1333,13 +1333,47 @@ public static partial class TelemetrySanitizer
             _blockerPaths.Count > 0 && path is not null && _blockerPaths.Contains(NormalizePathLookupKey(path)) ||
             hash is not null && _blockerHashes.Contains(hash);
 
+        [GeneratedRegex(@"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,24}(?![A-Za-z0-9._%+-])", RegexOptions.CultureInvariant)]
+        private static partial Regex GenericEmailRegex();
+
+        [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\\/:*?""<>|\r\n;；，。\]\)]+?\.(?:dat|bin|dll|exe|tmp|cfg|ini|json|log|txt|ps1|bat|cmd|vbs|js|lnk|sys|asi|drv)(?=$|[\s""'<>|;；，。！？\)）\]】])", RegexOptions.CultureInvariant)]
+        private static partial Regex SpacedCacheFileRegex();
+
         [GeneratedRegex(@"(?i)(?<![a-z0-9_])cs_(?!\[REDACTED\])[^\s\\/:*?""<>|;，。；\]\)]+", RegexOptions.CultureInvariant)]
         private static partial Regex CacheFileRegex();
 
+        private static string StripBidiAndUnsafeControls(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return text;
+            bool needsClean = false;
+            foreach (char c in text)
+            {
+                if ((char.IsControl(c) && c is not ('\r' or '\n' or '\t')) ||
+                    c is '\u061c' or '\u200e' or '\u200f' or >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069')
+                {
+                    needsClean = true;
+                    break;
+                }
+            }
+            if (!needsClean) return text;
+            StringBuilder sb = new(text.Length);
+            foreach (char c in text)
+            {
+                if ((char.IsControl(c) && c is not ('\r' or '\n' or '\t')) ||
+                    c is '\u061c' or '\u200e' or '\u200f' or >= '\u202a' and <= '\u202e' or >= '\u2066' and <= '\u2069')
+                    continue;
+                sb.Append(c);
+            }
+            return sb.ToString();
+        }
+
         private string ScrubBlockerText(string text)
         {
-            foreach (var pair in _blockerReplacements)
+            // 按键长降序执行替换，防止短文件名后缀（如 helper.exe）抢先替换导致长文件名（SecretCorp_helper.exe）泄露自定义前缀。
+            foreach (var pair in _blockerReplacements.OrderByDescending(p => p.Key.Length))
                 text = text.Replace(pair.Key, pair.Value, StringComparison.OrdinalIgnoreCase);
+            text = SpacedCacheFileRegex().Replace(text, match =>
+                RegisteredFiles.Value.Contains(match.Value) ? match.Value : "cs_[REDACTED]");
             return CacheFileRegex().Replace(text, match =>
                 RegisteredFiles.Value.Contains(match.Value) ? match.Value : "cs_[REDACTED]");
         }
@@ -2252,6 +2286,8 @@ public static partial class TelemetrySanitizer
                     continue;
                 }
 
+                bool nodeBlocker = MatchesBlocker(node.DisplayPath, node.Sha256) ||
+                    MatchesBlocker(node.OriginalTarget, node.OriginalTargetSha256);
                 chains.Add(new TelemetryContainerNode
                 {
                     NodeId = node.NodeId,
@@ -2259,11 +2295,11 @@ public static partial class TelemetrySanitizer
                     Kind = node.Kind,
                     DisplayPath = SanitizePath(node.DisplayPath, isKnownMalware: false, treatLeafAsFile: true),
                     OriginalTarget = SanitizePath(node.OriginalTarget, isKnownMalware: false, treatLeafAsFile: true),
-                    OriginalTargetSha256 = MatchesBlocker(node.OriginalTarget, node.OriginalTargetSha256) ? null : node.OriginalTargetSha256,
+                    OriginalTargetSha256 = nodeBlocker ? null : node.OriginalTargetSha256,
                     Format = SanitizeText(node.Format),
                     Depth = node.Depth,
-                    Length = MatchesBlocker(node.DisplayPath, node.Sha256) ? 0 : node.Length,
-                    Sha256 = MatchesBlocker(node.DisplayPath, node.Sha256) ? null : node.Sha256,
+                    Length = nodeBlocker ? 0 : node.Length,
+                    Sha256 = nodeBlocker ? null : node.Sha256,
                     Recognition = node.Recognition,
                     DirectoryRead = node.DirectoryRead,
                     Decryption = node.Decryption,
@@ -2275,13 +2311,13 @@ public static partial class TelemetrySanitizer
                     {
                         Engine = SanitizeText(e.Engine),
                         Status = e.Status,
-                        Offset = e.Offset,
-                        Length = e.Length,
-                        Detail = SanitizeText(e.Detail),
-                        AmsiDiagnostics = e.AmsiDiagnostics
+                        Offset = nodeBlocker ? 0 : e.Offset,
+                        Length = nodeBlocker ? 0 : e.Length,
+                        Detail = nodeBlocker ? string.Empty : SanitizeText(e.Detail),
+                        AmsiDiagnostics = nodeBlocker ? null : e.AmsiDiagnostics
                     }).ToList(),
                     VPetFamily = SanitizeVPetEvidence(node.VPetFamily),
-                    Details = node.Details.Select(d => SanitizeText(d)).ToList()
+                    Details = nodeBlocker ? [] : node.Details.Select(d => SanitizeText(d)).ToList()
                 });
             }
 
@@ -2896,7 +2932,7 @@ public static partial class TelemetrySanitizer
                 return string.Empty;
             }
 
-            string current = ScrubBlockerText(text);
+            string current = StripBidiAndUnsafeControls(ScrubBlockerText(text));
 
             // 1. 统一替换显式记录的用户 SID 与所有 S-1-5-21 / S-1-12-1 SID。
             foreach ((string rawSid, string mappedSid) in _explicitSidLookup)
@@ -2906,8 +2942,9 @@ public static partial class TelemetrySanitizer
 
             current = UserSidRegex().Replace(current, match => MapSidOrEmpty(match.Value));
 
-            // 2. 替换 SteamID64 与 VDF 账号键字段。
+            // 2. 替换 SteamID64、通用邮箱与 VDF 账号键字段。
             current = SteamId64Regex().Replace(current, match => MapSteamId64(match.Value));
+            current = GenericEmailRegex().Replace(current, "[EMAIL_REDACTED]");
             current = VdfAccountEntryRegex().Replace(current, match => $"{match.Groups["key"].Value}[REDACTED_ACCOUNT]\"");
 
             // 3. 替换已识别的个人目录非恶意文件名（即使在日志/描述中仅以裸文件名出现）。

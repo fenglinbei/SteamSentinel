@@ -159,7 +159,8 @@ public sealed partial class PendingClosureWaitStore
                 stream.Flush(flushToDisk: true);
             }
 
-            if (CoreValidation.IsRedirectingReparsePoint(effectivePath))
+            // 覆盖改名前再次复核父目录与目标文件均非重解析点，防止按名检查与移动之间被替换为 junction。
+            if (!IsSafeLocalFilePath(effectivePath) || !IsSafeLocalDirectoryPath(directory))
             {
                 throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", effectivePath));
             }
@@ -227,9 +228,9 @@ public sealed partial class PendingClosureWaitStore
 
         foreach (string path in record.BlockerLocalPaths)
         {
-            if (!IsSafeEntryString(path, MaximumPathLength))
+            if (!IsSafeEntryString(path, MaximumPathLength) || !IsSafeBlockerPathSyntax(path))
             {
-                error = "BlockerLocalPaths contains an invalid entry.";
+                error = "BlockerLocalPaths contains an invalid or unsafe local path entry.";
                 return false;
             }
         }
@@ -297,9 +298,60 @@ public sealed partial class PendingClosureWaitStore
         value.Length <= maxLength &&
         !value.Any(char.IsControl);
 
-    private static bool IsSafeLocalFilePath(string path)
+    /// <summary>拒绝 UNC、设备路径、相对路径及 NTFS 备用数据流 (ADS)，确保路径为安全的本地绝对路径。</summary>
+    internal static bool IsSafeBlockerPathSyntax(string? path)
     {
         if (string.IsNullOrWhiteSpace(path))
+        {
+            return false;
+        }
+
+        string trimmed = path.Trim();
+        if (trimmed.StartsWith(@"\\", StringComparison.Ordinal) ||
+            trimmed.StartsWith("//", StringComparison.Ordinal))
+        {
+            return false;
+        }
+
+        // 仅允许盘符根 X:\ 形式；盘符后出现冒号视为 NTFS 备用数据流 (ADS) 拒绝。
+        if (trimmed.Length < 4 || !char.IsAsciiLetter(trimmed[0]) || trimmed[1] != ':' ||
+            (trimmed[2] != '\\' && trimmed[2] != '/') || trimmed.IndexOf(':', 2) >= 0)
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(trimmed);
+            return ContentDiscovery.IsLocalSafePath(full);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSafeLocalDirectoryPath(string directoryPath)
+    {
+        if (!IsSafeBlockerPathSyntax(directoryPath))
+        {
+            return false;
+        }
+
+        try
+        {
+            string full = Path.GetFullPath(directoryPath);
+            return !CoreValidation.ContainsReparsePoint(full);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
+    private static bool IsSafeLocalFilePath(string path)
+    {
+        if (!IsSafeBlockerPathSyntax(path))
         {
             return false;
         }
@@ -307,7 +359,13 @@ public sealed partial class PendingClosureWaitStore
         try
         {
             string full = Path.GetFullPath(path);
-            return ContentDiscovery.IsLocalSafePath(full) && !CoreValidation.ContainsReparsePoint(full);
+            string? directory = Path.GetDirectoryName(full);
+            if (string.IsNullOrWhiteSpace(directory) || !IsSafeLocalDirectoryPath(directory))
+            {
+                return false;
+            }
+
+            return !CoreValidation.ContainsReparsePoint(full);
         }
         catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
         {
@@ -318,7 +376,7 @@ public sealed partial class PendingClosureWaitStore
     private static string EnsureSafeLocalFilePath(string path)
     {
         string full = Path.GetFullPath(path);
-        if (!ContentDiscovery.IsLocalSafePath(full) || CoreValidation.ContainsReparsePoint(full))
+        if (!IsSafeLocalFilePath(full))
         {
             throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", full));
         }
@@ -329,13 +387,13 @@ public sealed partial class PendingClosureWaitStore
     private static void EnsureSafeLocalDirectory(string directoryPath)
     {
         string full = Path.GetFullPath(directoryPath);
-        if (!ContentDiscovery.IsLocalSafePath(full) || CoreValidation.ContainsReparsePoint(full))
+        if (!IsSafeLocalDirectoryPath(full))
         {
             throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", full));
         }
 
         Directory.CreateDirectory(full);
-        if (!ContentDiscovery.IsLocalSafePath(full) || CoreValidation.ContainsReparsePoint(full))
+        if (!IsSafeLocalDirectoryPath(full))
         {
             throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", full));
         }

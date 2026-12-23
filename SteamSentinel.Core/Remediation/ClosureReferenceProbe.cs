@@ -61,11 +61,52 @@ internal sealed class ClosureReferenceProbe(ScanReport report, ClosurePreflightE
             }
         }
         string name = Path.GetFileName(path);
-        bool autostart = _commands.Any(command => command.Contains(path, StringComparison.OrdinalIgnoreCase) ||
-            command.Trim().Trim('"').Equals(name, StringComparison.OrdinalIgnoreCase) ||
-            name.Equals("systray.exe", StringComparison.OrdinalIgnoreCase) &&
-            command.Contains(name, StringComparison.OrdinalIgnoreCase) && !Path.IsPathFullyQualified(command.TrimStart('"')));
+        string fullTarget = Path.GetFullPath(path);
+        bool autostart = _commands.Any(command => CommandReferencesPath(command, fullTarget, name));
         return (running, unreadable, autostart);
+    }
+
+    private static bool CommandReferencesPath(string command, string fullTarget, string fileName)
+    {
+        if (command.Contains(fullTarget, StringComparison.OrdinalIgnoreCase)) return true;
+        string trimmed = command.Trim().Trim('"');
+        if (trimmed.Equals(fileName, StringComparison.OrdinalIgnoreCase)) return true;
+        if (fileName.Equals("systray.exe", StringComparison.OrdinalIgnoreCase) &&
+            command.Contains(fileName, StringComparison.OrdinalIgnoreCase) &&
+            !Path.IsPathFullyQualified(command.TrimStart('"')))
+            return true;
+        // 提取命令行中的绝对路径片段并通过 GetFullPath 规整，防止 \. 或 \.. 等价写法绕过匹配。
+        foreach (string candidate in ExtractPathCandidates(command))
+        {
+            if (SamePath(candidate, fullTarget)) return true;
+        }
+        return false;
+    }
+
+    private static IEnumerable<string> ExtractPathCandidates(string command)
+    {
+        int i = 0;
+        while (i < command.Length)
+        {
+            while (i < command.Length && char.IsWhiteSpace(command[i])) i++;
+            if (i >= command.Length) yield break;
+            if (command[i] == '"')
+            {
+                int end = command.IndexOf('"', i + 1);
+                if (end > i + 1)
+                {
+                    string quoted = command[(i + 1)..end].Trim();
+                    if (Path.IsPathFullyQualified(quoted)) yield return quoted;
+                    i = end + 1;
+                    continue;
+                }
+            }
+            int tokenEnd = command.IndexOfAny([' ', '\t', ',', ';'], i);
+            string token = (tokenEnd < 0 ? command[i..] : command[i..tokenEnd]).Trim().Trim('"');
+            if (Path.IsPathFullyQualified(token)) yield return token;
+            if (tokenEnd < 0) yield break;
+            i = tokenEnd + 1;
+        }
     }
 
     private static bool SamePath(string? candidate, string path) =>
@@ -160,11 +201,15 @@ internal sealed class ClosureReferenceProbe(ScanReport report, ClosurePreflightE
                         var link = ShortcutInspector.Inspect(bytes);
                         AddCommand(link.Target, incomplete);
                         AddCommand(link.Arguments, incomplete);
-                        // PIDLs and optional extension blocks may carry a secondary systray target.
-                        if (!link.Complete && (Encoding.Latin1.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
-                            Encoding.Unicode.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
-                            bytes.Length > 1 && Encoding.Unicode.GetString(bytes.AsSpan(1)).Contains("systray.exe", StringComparison.OrdinalIgnoreCase)))
-                            AddCommand("systray.exe", incomplete);
+                        // 快捷方式解析不完整时必须记录未完成标记（fail-closed），绝不静默跳过潜在自启引用。
+                        if (!link.Complete)
+                        {
+                            incomplete.Add("closure.shortcut_unreadable");
+                            if (Encoding.Latin1.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
+                                Encoding.Unicode.GetString(bytes).Contains("systray.exe", StringComparison.OrdinalIgnoreCase) ||
+                                bytes.Length > 1 && Encoding.Unicode.GetString(bytes.AsSpan(1)).Contains("systray.exe", StringComparison.OrdinalIgnoreCase))
+                                AddCommand("systray.exe", incomplete);
+                        }
                     }
                 }
                 catch (Exception ex) when (SteamAlertClosurePreflight.ReadFailure(ex) || ex is XmlException) { incomplete.Add(failure); }
