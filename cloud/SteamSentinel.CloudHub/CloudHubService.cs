@@ -1,3 +1,4 @@
+using System.Buffers.Binary;
 using System.Buffers.Text;
 using System.Globalization;
 using System.Net;
@@ -18,6 +19,7 @@ namespace SteamSentinel.CloudHub;
 public sealed partial class CloudHubService
 {
     public const int MaxTicketBodyBytes = 1024 * 1024;
+    public const int MaxSampleBodyBytes = 16 * 1024 * 1024;
     public const int MaxPulseBodyBytes = 4096;
 
     private const string TicketAlphabet = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ";
@@ -46,10 +48,12 @@ public sealed partial class CloudHubService
     private readonly ILogger<CloudHubService> _logger;
     private readonly byte[] _challengeSecret;
     private readonly byte[] _ephemeralIpHashKey;
+    private readonly byte[]? _allowedSampleKeyId;
     private readonly string _dataRoot;
     private readonly string _updatesDir;
     private readonly string _rulesDir;
     private readonly string _ticketsDir;
+    private readonly string _samplesDir;
     private readonly string _pulseDir;
 
     private readonly object _replayGate = new();
@@ -63,7 +67,11 @@ public sealed partial class CloudHubService
     private readonly Dictionary<string, Queue<DateTimeOffset>> _pulseRateBuckets = new(StringComparer.Ordinal);
 
     private readonly object _ticketWriteGate = new();
+    private readonly object _sampleWriteGate = new();
+    private readonly Dictionary<string, Queue<DateTimeOffset>> _sampleRateBuckets = new(StringComparer.Ordinal);
     private readonly object _pulseWriteGate = new();
+
+    private int SampleRetentionDays => Math.Clamp(_options.SampleRetentionDays, 1, 90);
 
     [GeneratedRegex(@"^[A-Za-z0-9._-]+\.srules$", RegexOptions.CultureInvariant)]
     private static partial Regex RuleFileNameRegex();
@@ -94,18 +102,29 @@ public sealed partial class CloudHubService
         _options = options.Value;
         _logger = logger;
 
+        if (!string.IsNullOrEmpty(_options.AllowedSampleKeyId))
+        {
+            if (_options.AllowedSampleKeyId.Length != 40 || !KeyIdRegex().IsMatch(_options.AllowedSampleKeyId))
+            {
+                throw new InvalidDataException("CloudHub:AllowedSampleKeyId 必须是 40 位十六进制证书指纹。");
+            }
+            _allowedSampleKeyId = Convert.FromHexString(_options.AllowedSampleKeyId);
+        }
+
         _dataRoot = Path.GetFullPath(string.IsNullOrWhiteSpace(_options.DataRoot)
             ? CloudHubOptions.DefaultDataRoot
             : _options.DataRoot);
         _updatesDir = Path.Combine(_dataRoot, "updates");
         _rulesDir = Path.Combine(_updatesDir, "rules");
         _ticketsDir = Path.Combine(_dataRoot, "tickets");
+        _samplesDir = Path.Combine(_dataRoot, "samples");
         _pulseDir = Path.Combine(_dataRoot, "pulse");
 
         EnsureDirectory(_dataRoot, isPrivate: false);
         EnsureDirectory(_updatesDir, isPrivate: false);
         EnsureDirectory(_rulesDir, isPrivate: false);
         EnsureDirectory(_ticketsDir, isPrivate: true);
+        EnsureDirectory(_samplesDir, isPrivate: true);
         EnsureDirectory(_pulseDir, isPrivate: true);
 
         _challengeSecret = LoadOrCreateChallengeSecret(Path.Combine(_dataRoot, "challenge-secret.key"));
@@ -373,6 +392,135 @@ public sealed partial class CloudHubService
         return TicketSubmitResult.Created(ticketCode, retentionDays);
     }
 
+    // 这里只检查帧边界和可选的收件人指纹。只有管理员私钥持有者能验证认证标签。
+    public bool ValidateSampleEnvelopeHeader(ReadOnlySpan<byte> envelope)
+    {
+        if (envelope.Length <= 64 + 128 || envelope.Length > MaxSampleBodyBytes ||
+            !envelope.StartsWith("SSSMPL1\0"u8) ||
+            BinaryPrimitives.ReadUInt16BigEndian(envelope[8..]) != 1 ||
+            (_allowedSampleKeyId is not null && !envelope[10..30].SequenceEqual(_allowedSampleKeyId)))
+        {
+            return false;
+        }
+
+        int wrappedKeyLength = BinaryPrimitives.ReadUInt16BigEndian(envelope[30..]);
+        int headerLength = 64 + wrappedKeyLength;
+        // 用实际余量比较无符号长度，避免把不可信的密文长度加到偏移量上。
+        return wrappedKeyLength is >= 128 and <= 1024 &&
+            envelope.Length > headerLength &&
+            BinaryPrimitives.ReadUInt32BigEndian(envelope[(60 + wrappedKeyLength)..]) == envelope.Length - headerLength;
+    }
+
+    public SampleSubmitResult SubmitSample(
+        byte[] rawBody, IHeaderDictionary headers, IPAddress clientIp, DateTimeOffset? nowOverride = null)
+    {
+        const string mediaType = "application/octet-stream";
+        if (!TryGetSingleHeader(headers, "Content-Type", mediaType.Length, out string contentType) ||
+            !contentType.Equals(mediaType, StringComparison.OrdinalIgnoreCase) ||
+            !TryGetSingleHeader(headers, "X-SS-Challenge", 76, out string challenge) ||
+            !TryGetSingleHeader(headers, "X-SS-Nonce", 64, out string nonce) ||
+            !TryGetSingleHeader(headers, "X-SS-Ticket-Code", 12, out string code))
+        {
+            return SampleSubmitResult.BadRequest("invalid_headers");
+        }
+        if (!IsValidTicketCode(code, out string ticketCode))
+        {
+            return SampleSubmitResult.BadRequest("invalid_ticket_code");
+        }
+
+        DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
+        if (!TryVerifyChallengeToken(challenge, now, out DateTimeOffset expiresAtUtc))
+        {
+            return SampleSubmitResult.BadRequest("invalid_challenge");
+        }
+        if (!VerifyMicroPow(challenge, nonce, Math.Clamp(_options.ChallengeDifficultyBits, 1, 28)))
+        {
+            return SampleSubmitResult.BadRequest("invalid_pow");
+        }
+        if (!ValidateSampleEnvelopeHeader(rawBody))
+        {
+            return SampleSubmitResult.BadRequest("invalid_sample_envelope");
+        }
+
+        string ticketPath = Path.Combine(_ticketsDir, ticketCode + ".ssdiag");
+        string samplePath = Path.Combine(_samplesDir, ticketCode + ".sssmpl");
+        if (!File.Exists(ticketPath))
+        {
+            return SampleSubmitResult.TicketNotFound();
+        }
+        if (File.Exists(samplePath))
+        {
+            return SampleSubmitResult.Conflict();
+        }
+
+        // 限流检查和成功后的入队共用写锁，避免并发请求占用同一个剩余额度。
+        lock (_sampleWriteGate)
+        {
+            int retryAfter = 0;
+            Queue<DateTimeOffset>? bucket = IsChallengeAlreadyUsed(challenge, now)
+                ? null
+                : GetRateLimitBucketLocked(_sampleRateBuckets, HashClientIp(clientIp),
+                    _options.SampleRateLimitPerHour, now, out retryAfter);
+
+            // 在返回重放或限流错误之前重验磁盘状态，同一工单的并发请求优先返回 409。
+            if (!File.Exists(ticketPath))
+            {
+                return SampleSubmitResult.TicketNotFound();
+            }
+            if (File.Exists(samplePath))
+            {
+                return SampleSubmitResult.Conflict();
+            }
+            if (bucket is null)
+            {
+                return SampleSubmitResult.BadRequest("replayed_challenge");
+            }
+            if (retryAfter > 0)
+            {
+                return new(429, "rate_limited", RetryAfterSeconds: retryAfter);
+            }
+
+            try
+            {
+                if (!HasSampleStorageSpace(rawBody.Length))
+                {
+                    return SampleSubmitResult.StorageFull();
+                }
+                if (!TryMarkChallengeUsed(challenge, expiresAtUtc, now))
+                {
+                    return SampleSubmitResult.BadRequest("replayed_challenge");
+                }
+
+                SaveSampleAtomic(samplePath, rawBody);
+                // 仅在原子发布成功后计入限流，容量不足、磁盘写满和竞争失败均不扣额度。
+                bucket.Enqueue(now);
+                return new(201, null, ticketCode, SampleRetentionDays);
+            }
+            catch (IOException) when (File.Exists(samplePath))
+            {
+                return SampleSubmitResult.Conflict();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning("无法写入加密样本，请检查存储空间与目录权限。");
+                return SampleSubmitResult.StorageFull();
+            }
+        }
+    }
+
+    private static bool TryGetSingleHeader(IHeaderDictionary headers, string name, int maxLength, out string value)
+    {
+        value = string.Empty;
+        // 反向代理可能已将多个同名头合并为以逗号分隔的单个值。
+        if (!headers.TryGetValue(name, out var values) || values.Count != 1 ||
+            values[0] is not string text || string.IsNullOrWhiteSpace(text) || text.Length > maxLength || text.Contains(','))
+        {
+            return false;
+        }
+        value = text;
+        return true;
+    }
+
     public PulseSubmitResult SubmitPulse(byte[] rawBody, IPAddress clientIp, DateTimeOffset? nowOverride = null)
     {
         DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
@@ -413,21 +561,50 @@ public sealed partial class CloudHubService
         return (true, true, File.ReadAllBytes(path));
     }
 
-    public (bool ValidCode, bool Deleted, string? NormalizedCode) TryDeleteTicket(string? code)
+    public (bool ValidCode, SampleMetadata? Metadata, byte[]? Bytes) TryReadSample(string? code, bool metadataOnly)
+    {
+        if (!IsValidTicketCode(code, out string normalizedCode))
+        {
+            return (false, null, null);
+        }
+
+        lock (_sampleWriteGate)
+        {
+            FileInfo file = new(Path.Combine(_samplesDir, normalizedCode + ".sssmpl"));
+            if (!file.Exists || file.Length > MaxSampleBodyBytes)
+            {
+                return (true, null, null);
+            }
+
+            SampleMetadata metadata = new(normalizedCode, true, file.Length, file.LastWriteTimeUtc);
+            return (true, metadata, metadataOnly ? null : File.ReadAllBytes(file.FullName));
+        }
+    }
+
+    public (bool ValidCode, bool Deleted, string? NormalizedCode) TryDeleteTicket(string? code) =>
+        TryDeleteArtifact(code, _ticketsDir, ".ssdiag");
+
+    public (bool ValidCode, bool Deleted, string? NormalizedCode) TryDeleteSample(string? code) =>
+        TryDeleteArtifact(code, _samplesDir, ".sssmpl");
+
+    private (bool ValidCode, bool Deleted, string? NormalizedCode) TryDeleteArtifact(string? code, string directory, string extension)
     {
         if (!IsValidTicketCode(code, out string normalizedCode))
         {
             return (false, false, null);
         }
 
-        string path = Path.Combine(_ticketsDir, normalizedCode + ".ssdiag");
-        if (!File.Exists(path))
+        string path = Path.Combine(directory, normalizedCode + extension);
+        lock (_sampleWriteGate)
         {
-            return (true, false, normalizedCode);
-        }
+            if (!File.Exists(path))
+            {
+                return (true, false, normalizedCode);
+            }
 
-        File.Delete(path);
-        return (true, true, normalizedCode);
+            File.Delete(path);
+            return (true, true, normalizedCode);
+        }
     }
 
     public PulseSummaryReport BuildPulseSummary(int days, DateTimeOffset? nowOverride = null)
@@ -555,34 +732,16 @@ public sealed partial class CloudHubService
             workshopTop);
     }
 
-    public (int DeletedTickets, int DeletedPulseFiles) PurgeExpiredArtifacts(DateTimeOffset? nowOverride = null)
+    public (int DeletedTickets, int DeletedPulseFiles, int DeletedSamples, int DeletedSampleTemps) PurgeExpiredArtifacts(
+        DateTimeOffset? nowOverride = null)
     {
         DateTimeOffset now = nowOverride ?? DateTimeOffset.UtcNow;
-        int ticketRetentionDays = Math.Clamp(_options.TicketRetentionDays, 1, 90);
         int pulseRetentionDays = Math.Clamp(_options.PulseRetentionDays, 1, 365);
-        DateTimeOffset ticketCutoff = now.AddDays(-ticketRetentionDays);
         DateTime pulseDateCutoff = now.UtcDateTime.Date.AddDays(-pulseRetentionDays);
 
-        int deletedTickets = 0;
-        if (Directory.Exists(_ticketsDir))
-        {
-            foreach (string file in Directory.EnumerateFiles(_ticketsDir, "*.ssdiag", SearchOption.TopDirectoryOnly))
-            {
-                try
-                {
-                    DateTimeOffset modified = new(File.GetLastWriteTimeUtc(file), TimeSpan.Zero);
-                    if (modified <= ticketCutoff)
-                    {
-                        File.Delete(file);
-                        deletedTickets++;
-                    }
-                }
-                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
-                {
-                    _logger.LogWarning("清理过期工单文件失败：{File}", Path.GetFileName(file));
-                }
-            }
-        }
+        int deletedTickets = PurgeOlderFiles(_ticketsDir, "*.ssdiag", now.AddDays(-Math.Clamp(_options.TicketRetentionDays, 1, 90)));
+        int deletedSamples = PurgeOlderFiles(_samplesDir, "*.sssmpl", now.AddDays(-SampleRetentionDays));
+        int deletedSampleTemps = PurgeOlderFiles(_samplesDir, ".tmp-*", now.AddHours(-1));
 
         int deletedPulse = 0;
         if (Directory.Exists(_pulseDir))
@@ -617,7 +776,36 @@ public sealed partial class CloudHubService
             }
         }
 
-        return (deletedTickets, deletedPulse);
+        return (deletedTickets, deletedPulse, deletedSamples, deletedSampleTemps);
+    }
+
+    private int PurgeOlderFiles(string directory, string pattern, DateTimeOffset cutoff)
+    {
+        if (!Directory.Exists(directory))
+        {
+            return 0;
+        }
+
+        int deleted = 0;
+        foreach (string file in Directory.EnumerateFiles(directory, pattern, SearchOption.TopDirectoryOnly))
+        {
+            try
+            {
+                lock (_sampleWriteGate)
+                {
+                    if (File.Exists(file) && File.GetLastWriteTimeUtc(file) <= cutoff.UtcDateTime)
+                    {
+                        File.Delete(file);
+                        deleted++;
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                _logger.LogWarning("清理过期文件失败，文件类型 {Pattern}。", pattern);
+            }
+        }
+        return deleted;
     }
 
     public static IPAddress ResolveClientIp(HttpContext context)
@@ -648,13 +836,22 @@ public sealed partial class CloudHubService
             return (null, true);
         }
 
-        using MemoryStream buffer = new(contentLength is > 0 and <= MaxTicketBodyBytes ? (int)contentLength.Value : 1024);
+        using MemoryStream buffer = new(contentLength is > 0 ? (int)contentLength.Value : 1024);
         byte[] chunk = new byte[4096];
         int totalRead = 0;
 
         while (true)
         {
-            int read = await request.Body.ReadAsync(chunk, cancellationToken);
+            int read;
+            try
+            {
+                read = await request.Body.ReadAsync(chunk, cancellationToken);
+            }
+            catch (BadHttpRequestException ex) when (ex.StatusCode == StatusCodes.Status413PayloadTooLarge)
+            {
+                // 分块传输没有预先声明的总长度，Kestrel 可能在读取中途触发限制。
+                return (null, true);
+            }
             if (read == 0)
             {
                 break;
@@ -669,7 +866,7 @@ public sealed partial class CloudHubService
             buffer.Write(chunk, 0, read);
         }
 
-        return (buffer.ToArray(), false);
+        return (buffer.Length == buffer.Capacity ? buffer.GetBuffer() : buffer.ToArray(), false);
     }
 
     private static IPAddress NormalizeIp(IPAddress address) =>
@@ -682,9 +879,30 @@ public sealed partial class CloudHubService
         return Convert.ToHexString(hash);
     }
 
-    private bool TryConsumeRateLimit(
+    private static bool TryConsumeRateLimit(
         Dictionary<string, Queue<DateTimeOffset>> buckets,
         object gate,
+        string hashedIp,
+        int limitPerHour,
+        DateTimeOffset now,
+        out int retryAfterSeconds)
+    {
+        lock (gate)
+        {
+            Queue<DateTimeOffset> bucket = GetRateLimitBucketLocked(buckets, hashedIp, limitPerHour, now, out retryAfterSeconds);
+            if (retryAfterSeconds > 0)
+            {
+                return false;
+            }
+
+            bucket.Enqueue(now);
+            return true;
+        }
+    }
+
+    // 调用方持有该限流桶的锁，并在成功接收后入队。
+    private static Queue<DateTimeOffset> GetRateLimitBucketLocked(
+        Dictionary<string, Queue<DateTimeOffset>> buckets,
         string hashedIp,
         int limitPerHour,
         DateTimeOffset now,
@@ -694,59 +912,54 @@ public sealed partial class CloudHubService
         int effectiveLimit = Math.Max(1, limitPerHour);
         DateTimeOffset windowStart = now.AddHours(-1);
 
-        lock (gate)
+        if (buckets.Count >= MaxRateLimitBuckets && !buckets.ContainsKey(hashedIp))
         {
-            if (buckets.Count >= MaxRateLimitBuckets && !buckets.ContainsKey(hashedIp))
+            List<string> emptyKeys = [];
+            foreach ((string key, Queue<DateTimeOffset> q) in buckets)
             {
-                List<string> emptyKeys = [];
-                foreach ((string key, Queue<DateTimeOffset> q) in buckets)
+                while (q.Count > 0 && q.Peek() <= windowStart)
                 {
-                    while (q.Count > 0 && q.Peek() <= windowStart)
-                    {
-                        q.Dequeue();
-                    }
-                    if (q.Count == 0)
-                    {
-                        emptyKeys.Add(key);
-                    }
+                    q.Dequeue();
                 }
-                foreach (string key in emptyKeys)
+                if (q.Count == 0)
                 {
-                    buckets.Remove(key);
-                }
-
-                if (buckets.Count >= MaxRateLimitBuckets)
-                {
-                    string? oldestKey = buckets.Keys.FirstOrDefault();
-                    if (oldestKey is not null)
-                    {
-                        buckets.Remove(oldestKey);
-                    }
+                    emptyKeys.Add(key);
                 }
             }
-
-            if (!buckets.TryGetValue(hashedIp, out Queue<DateTimeOffset>? queue))
+            foreach (string key in emptyKeys)
             {
-                queue = new Queue<DateTimeOffset>();
-                buckets[hashedIp] = queue;
+                buckets.Remove(key);
             }
 
-            while (queue.Count > 0 && queue.Peek() <= windowStart)
+            if (buckets.Count >= MaxRateLimitBuckets)
             {
-                queue.Dequeue();
+                string? oldestKey = buckets.Keys.FirstOrDefault();
+                if (oldestKey is not null)
+                {
+                    buckets.Remove(oldestKey);
+                }
             }
-
-            if (queue.Count >= effectiveLimit)
-            {
-                DateTimeOffset oldest = queue.Peek();
-                int waitSeconds = (int)Math.Ceiling((oldest.AddHours(1) - now).TotalSeconds);
-                retryAfterSeconds = Math.Max(1, waitSeconds);
-                return false;
-            }
-
-            queue.Enqueue(now);
-            return true;
         }
+
+        if (!buckets.TryGetValue(hashedIp, out Queue<DateTimeOffset>? queue))
+        {
+            queue = new Queue<DateTimeOffset>();
+            buckets[hashedIp] = queue;
+        }
+
+        while (queue.Count > 0 && queue.Peek() <= windowStart)
+        {
+            queue.Dequeue();
+        }
+
+        if (queue.Count >= effectiveLimit)
+        {
+            DateTimeOffset oldest = queue.Peek();
+            int waitSeconds = (int)Math.Ceiling((oldest.AddHours(1) - now).TotalSeconds);
+            retryAfterSeconds = Math.Max(1, waitSeconds);
+        }
+
+        return queue;
     }
 
     private bool IsChallengeAlreadyUsed(string challenge, DateTimeOffset now)
@@ -812,7 +1025,7 @@ public sealed partial class CloudHubService
                 {
                     string code = GenerateTicketCode();
                     string finalPath = Path.Combine(_ticketsDir, code + ".ssdiag");
-                    if (File.Exists(finalPath))
+                    if (File.Exists(finalPath) || File.Exists(Path.Combine(_samplesDir, code + ".sssmpl")))
                     {
                         continue;
                     }
@@ -823,6 +1036,55 @@ public sealed partial class CloudHubService
             }
 
             throw new IOException("无法在有限次数内分配唯一工单短码。");
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
+    }
+
+    private bool HasSampleStorageSpace(int incomingBytes)
+    {
+        long remaining = _options.MaxSamplesStorageBytes;
+        if (remaining < incomingBytes)
+        {
+            return false;
+        }
+
+        // 目录中的临时文件同样占用空间。逐项扣除，避免加总溢出。
+        remaining -= incomingBytes;
+        foreach (FileInfo file in new DirectoryInfo(_samplesDir).EnumerateFiles())
+        {
+            if (file.Length > remaining)
+            {
+                return false;
+            }
+            remaining -= file.Length;
+        }
+        return true;
+    }
+
+    private void SaveSampleAtomic(string samplePath, byte[] envelope)
+    {
+        string tempPath = Path.Combine(_samplesDir, ".tmp-" + Guid.NewGuid().ToString("N"));
+        FileStreamOptions options = new() { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None };
+        if (!OperatingSystem.IsWindows())
+        {
+            options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+        }
+
+        try
+        {
+            using (FileStream stream = new(tempPath, options))
+            {
+                stream.Write(envelope);
+                stream.Flush(flushToDisk: true);
+            }
+            SetPrivateFileMode(tempPath);
+            File.Move(tempPath, samplePath, overwrite: false);
         }
         finally
         {
@@ -1239,6 +1501,21 @@ public sealed record TicketSubmitResult(
     public static TicketSubmitResult Created(string code, int days) => new(201, code, days, null, 0);
     public static TicketSubmitResult BadRequest(string errorCode) => new(400, null, 0, errorCode, 0);
     public static TicketSubmitResult TooManyRequests(int retryAfterSeconds) => new(429, null, 0, "rate_limited", retryAfterSeconds);
+}
+
+public sealed record SampleMetadata(string TicketCode, bool Exists, long SizeBytes, DateTimeOffset StoredAtUtc);
+
+public sealed record SampleSubmitResult(
+    int StatusCode,
+    string? ErrorCode,
+    string? TicketCode = null,
+    int ExpiresInDays = 0,
+    int RetryAfterSeconds = 0)
+{
+    public static SampleSubmitResult BadRequest(string error) => new(400, error);
+    public static SampleSubmitResult TicketNotFound() => new(404, "ticket_not_found");
+    public static SampleSubmitResult Conflict() => new(409, "sample_already_exists");
+    public static SampleSubmitResult StorageFull() => new(507, "sample_storage_full");
 }
 
 public sealed record PulseSubmitResult(int StatusCode, string? ErrorCode, int RetryAfterSeconds)

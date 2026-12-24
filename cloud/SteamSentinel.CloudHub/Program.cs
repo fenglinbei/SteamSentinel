@@ -1,4 +1,5 @@
 using System.Net;
+using Microsoft.AspNetCore.Http.Features;
 using Microsoft.Net.Http.Headers;
 using SteamSentinel.CloudHub;
 
@@ -143,6 +144,38 @@ app.MapPost("/v1/tickets", async (HttpContext context, CloudHubService service, 
     };
 });
 
+app.MapPost("/v1/samples", async (HttpContext context, CloudHubService service, CancellationToken cancellationToken) =>
+{
+    // 仅此请求放宽 Kestrel 上限，必须在首次读取请求体前设置。
+    if (context.Features.Get<IHttpMaxRequestBodySizeFeature>() is { IsReadOnly: false } limit)
+    {
+        limit.MaxRequestBodySize = CloudHubService.MaxSampleBodyBytes;
+    }
+
+    (byte[]? body, bool tooLarge) = await CloudHubService.ReadBoundedBodyAsync(
+        context.Request,
+        CloudHubService.MaxSampleBodyBytes,
+        cancellationToken);
+    if (tooLarge || body is null)
+    {
+        return Results.StatusCode(StatusCodes.Status413PayloadTooLarge);
+    }
+
+    SampleSubmitResult result = service.SubmitSample(body, context.Request.Headers, CloudHubService.ResolveClientIp(context));
+    return result.StatusCode switch
+    {
+        201 => Results.Json(new
+        {
+            ticketCode = result.TicketCode,
+            sampleCode = result.TicketCode,
+            storedBytes = body.Length,
+            expiresInDays = result.ExpiresInDays
+        }, statusCode: StatusCodes.Status201Created),
+        429 => WriteRateLimited(context, result.RetryAfterSeconds, result.ErrorCode!),
+        _ => Results.Json(new { error = result.ErrorCode }, statusCode: result.StatusCode)
+    };
+});
+
 app.MapPost("/v1/pulse", async (HttpContext context, CloudHubService service, CancellationToken cancellationToken) =>
 {
     (byte[]? body, bool tooLarge) = await CloudHubService.ReadBoundedBodyAsync(
@@ -211,6 +244,39 @@ adminGroup.MapDelete("/tickets/{code}", (string code, CloudHubService service) =
     }
 
     return Results.Ok(new { deleted = true, ticketCode = normalizedCode });
+});
+
+adminGroup.MapGet("/samples/{code}", (string code, CloudHubService service) =>
+{
+    var (validCode, _, bytes) = service.TryReadSample(code, metadataOnly: false);
+    if (!validCode)
+    {
+        return Results.BadRequest(new { error = "invalid_ticket_code" });
+    }
+
+    return bytes is null ? Results.NotFound() : Results.File(bytes, "application/octet-stream");
+});
+
+adminGroup.MapGet("/samples/{code}/meta", (string code, CloudHubService service) =>
+{
+    var (validCode, metadata, _) = service.TryReadSample(code, metadataOnly: true);
+    if (!validCode)
+    {
+        return Results.BadRequest(new { error = "invalid_ticket_code" });
+    }
+
+    return metadata is null ? Results.NotFound() : Results.Ok(metadata);
+});
+
+adminGroup.MapDelete("/samples/{code}", (string code, CloudHubService service) =>
+{
+    (bool validCode, bool deleted, string? normalizedCode) = service.TryDeleteSample(code);
+    if (!validCode)
+    {
+        return Results.BadRequest(new { error = "invalid_ticket_code" });
+    }
+
+    return deleted ? Results.Ok(new { deleted = true, ticketCode = normalizedCode }) : Results.NotFound();
 });
 
 adminGroup.MapGet("/pulse/summary", (int? days, CloudHubService service) =>
