@@ -449,7 +449,6 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                         yield return ActionKey(new() { Type = RemediationActionType.BlockKnownDomains, Target = "hosts" });
                     break;
                 case RemediationActionType.QuarantineFile:
-                case RemediationActionType.RepairSteamConfiguration:
                 case RemediationActionType.AddProgramFirewallBlock:
                 case RemediationActionType.RemoveScheduledTask:
                 case RemediationActionType.RemoveDefenderExclusion:
@@ -473,9 +472,10 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                     yield return ActionKey(new() { Type = type, Target = f.Target, ProcessId = f.ProcessId });
                     break;
                 case RemediationActionType.RemoveRegistryValue:
+                case RemediationActionType.RepairSteamConfiguration:
                     yield return ActionKey(new()
                     {
-                        Type = RemediationActionType.RemoveRegistryValue,
+                        Type = type,
                         Target = f.Target,
                         RegistryHive = f.RegistryHive,
                         RegistryView = f.RegistryView,

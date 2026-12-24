@@ -13,7 +13,7 @@
   - 重解析点校验保持置于异常捕获之前，避免逃逸尝试伪装成安全软件锁定；遇系统/安全软件/加速器引发的 `UnauthorizedAccessException` 时保留异常类型与内部异常，并输出双语大白话提示 `Backend.Broker.BrokerEngine.BlockDomainsAsync.AccessDenied`。
 - **中央版本升级至 `0.5.5` 与回归自检**：
   - 同步 `Directory.Build.props`、各清单文件、`installer/SteamSentinel.iss`、`CloudTelemetryClient` 与 `V0117ReleaseTests` 至 `0.5.5`；
-  - 新增 `V055HostsAndActionKey` 沙箱回归套件（零触碰真实系统 `hosts`），覆盖对账键规范化、辅助防护解耦、只读属性恢复、Deny Write ACL 双语拒绝提示与目录交接点拒绝。
+  - 新增 `V055HostsAndActionKey` 沙箱回归套件（零触碰真实系统 `hosts`，16 项断言），覆盖对账键规范化、辅助防护解耦、只读属性恢复、Deny Write ACL 双语拒绝提示与目录交接点拒绝；全量提权自检门禁基线由 `4618` 上调至 **4634** 项。
 
 ## [0.5.4] - 2026-12-24
 

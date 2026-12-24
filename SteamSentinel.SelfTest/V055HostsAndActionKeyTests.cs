@@ -239,6 +239,37 @@ internal static partial class Program
             missingSession.Targets[0].State == RemediationTargetState.PartiallyIncluded &&
             missingSession.Targets[0].MissingActions.Count == 1 &&
             string.Equals(missingSession.Targets[0].MissingActions[0], expectedQuarantineKey, StringComparison.OrdinalIgnoreCase));
+
+        // 5. RepairSteamConfiguration（Run 注册表形态）必须保留 Registry 四元组且清空 ProcessId。
+        Finding steamRunRepairFinding = new()
+        {
+            Id = "v055-steam-run",
+            RuleId = "STEAM-CONFIG-RUN",
+            Category = FindingCategory.Steam,
+            Severity = FindingSeverity.High,
+            Score = 80,
+            Target = "\"C:\\Steam\\steam.exe\" -cef-enable-debugging",
+            ProcessId = 9999,
+            RegistryHive = "HKCU",
+            RegistryView = "Registry64",
+            RegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run",
+            RegistryValueName = "Steam",
+            CanRemediate = true,
+            SuggestedActions = [SuggestedActionKind.RepairSteamConfiguration]
+        };
+        RemediationAction steamRunRepairAction = new()
+        {
+            Type = RemediationActionType.RepairSteamConfiguration,
+            Target = steamRunRepairFinding.Target,
+            RegistryHive = "HKCU",
+            RegistryView = "Registry64",
+            RegistryKey = @"Software\Microsoft\Windows\CurrentVersion\Run",
+            RegistryValueName = "Steam"
+        };
+        string[] steamRunRequired = RemediationBatchPlanner.RequiredActionKeys(steamRunRepairFinding).ToArray();
+        Check("V055 RepairSteamConfiguration(Run) 保留注册表四元组并清空 ProcessId",
+            steamRunRequired.Length == 1 &&
+            string.Equals(steamRunRequired[0], RemediationBatchPlanner.ActionKey(steamRunRepairAction), StringComparison.OrdinalIgnoreCase));
     }
 
     private static void TestV055HostsBestEffortDecoupling()
