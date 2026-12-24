@@ -100,7 +100,7 @@ internal sealed class DiagnosticTicketDialog : Window
             : [];
 
     private enum StatusKind { None, Uploading, Success, Failed }
-    private enum SampleStatusKind { None, Uploading, Success, Failed }
+    private enum SampleStatusKind { None, Uploading, Success, AlreadyUploaded, Failed }
 
     internal DiagnosticTicketDialog(
         CloudTelemetryClient telemetryClient,
@@ -708,6 +708,14 @@ internal sealed class DiagnosticTicketDialog : Window
             RefreshSampleStatusBanner();
             return null;
         }
+        catch (System.Net.Http.HttpRequestException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Conflict)
+        {
+            _sampleStatusKind = SampleStatusKind.AlreadyUploaded;
+            _lastSampleErrorMessage = null;
+            RefreshSampleStatusBanner();
+            RenderSampleUploadSection();
+            return null;
+        }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             AppErrorLog.Write("DiagnosticSampleUpload", ex);
@@ -807,11 +815,14 @@ internal sealed class DiagnosticTicketDialog : Window
         _submitButton.IsEnabled = !busy;
         _noteTextBox.IsReadOnly = busy;
         _includeBlockerIdentifiersCheckBox.IsEnabled = !busy;
-        _sampleUploadCheckBox.IsEnabled = !busy && LastSampleReceipt is null;
-        _retrySampleUploadButton.IsEnabled = !busy &&
-            LastReceipt is not null &&
+        bool offlineBlocked = LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded &&
+            _loadSettings().UpdateMode == NetworkUpdateMode.OfflineManualOnly;
+        _sampleUploadCheckBox.IsEnabled = !busy &&
+            !offlineBlocked &&
             LastSampleReceipt is null &&
-            SelectedSampleLocalPaths.Count > 0;
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded;
+        UpdateRetryButtonState();
         UpdateSampleListButtonsEnabled();
     }
 
@@ -926,7 +937,10 @@ internal sealed class DiagnosticTicketDialog : Window
             return;
         }
 
-        bool isChecked = _sampleUploadCheckBox.IsChecked == true && _selectedSampleCandidates.Count > 0;
+        bool offlineBlocked = LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded &&
+            _loadSettings().UpdateMode == NetworkUpdateMode.OfflineManualOnly;
+        bool isChecked = !offlineBlocked && _sampleUploadCheckBox.IsChecked == true && _selectedSampleCandidates.Count > 0;
         if (!isChecked && _sampleUploadCheckBox.IsChecked == true)
         {
             SetSampleCheckBoxChecked(false);
@@ -937,9 +951,14 @@ internal sealed class DiagnosticTicketDialog : Window
             : DisplayText.Format("V054.Sample.Ui.SwitchLabel", _eligibleSampleCandidates.Count);
         _sampleUploadCheckBox.Content = switchLabel;
         AutomationProperties.SetName(_sampleUploadCheckBox, switchLabel);
-        _sampleUploadCheckBox.IsEnabled = !_submitting && LastSampleReceipt is null;
+        _sampleUploadCheckBox.IsEnabled = !_submitting &&
+            !offlineBlocked &&
+            LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded;
 
-        _sampleUploadNoticeText.Text = DisplayText.Get("V054.Sample.Ui.PrivacyNotice");
+        _sampleUploadNoticeText.Text = DisplayText.Get(offlineBlocked
+            ? "V054.Sample.OfflineBlocked"
+            : "V054.Sample.Ui.PrivacyNotice");
         _sampleUploadPanel.Visibility = Visibility.Visible;
 
         _sampleListPanel.Children.Clear();
@@ -955,7 +974,9 @@ internal sealed class DiagnosticTicketDialog : Window
             _eligibleSampleCandidates.Count);
 
         string removeLabel = DisplayText.Get("V054.Sample.Ui.RemoveButton");
-        bool canModifyList = !_submitting && LastSampleReceipt is null;
+        bool canModifyList = !_submitting &&
+            LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded;
         foreach (ClosureSampleCandidate candidate in _selectedSampleCandidates)
         {
             DockPanel row = new()
@@ -1006,7 +1027,9 @@ internal sealed class DiagnosticTicketDialog : Window
 
     private void UpdateSampleListButtonsEnabled()
     {
-        bool canModifyList = !_submitting && LastSampleReceipt is null;
+        bool canModifyList = !_submitting &&
+            LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded;
         foreach (UIElement child in _sampleListPanel.Children)
         {
             if (child is DockPanel row)
@@ -1027,6 +1050,7 @@ internal sealed class DiagnosticTicketDialog : Window
         _retrySampleUploadButton.IsEnabled = !_submitting &&
             LastReceipt is not null &&
             LastSampleReceipt is null &&
+            _sampleStatusKind != SampleStatusKind.AlreadyUploaded &&
             SelectedSampleLocalPaths.Count > 0;
     }
 
@@ -1059,10 +1083,29 @@ internal sealed class DiagnosticTicketDialog : Window
                         "V054.Sample.Ui.UploadSucceeded",
                         sampleReceipt.SampleCount,
                         sampleReceipt.ExpiresInDays);
-                _sampleArchivePathText.Text = DisplayText.Format(
-                    "V054.Sample.Ui.MetaArchivePath",
-                    sampleReceipt.LocalMetaArchivePath);
-                _sampleArchivePathText.Visibility = Visibility.Visible;
+                if (string.IsNullOrWhiteSpace(sampleReceipt.LocalMetaArchivePath))
+                {
+                    _sampleArchivePathText.Text = string.Empty;
+                    _sampleArchivePathText.Visibility = Visibility.Collapsed;
+                }
+                else
+                {
+                    _sampleArchivePathText.Text = DisplayText.Format(
+                        "V054.Sample.Ui.MetaArchivePath",
+                        sampleReceipt.LocalMetaArchivePath);
+                    _sampleArchivePathText.Visibility = Visibility.Visible;
+                }
+                _retrySampleUploadButton.Visibility = Visibility.Collapsed;
+                _sampleStatusBanner.Visibility = Visibility.Visible;
+                break;
+
+            case SampleStatusKind.AlreadyUploaded:
+                _sampleStatusBanner.Background = SampleSuccessBackground;
+                _sampleStatusBanner.BorderBrush = SampleSuccessBorder;
+                _sampleStatusText.Foreground = SuccessStatusBrush;
+                _sampleStatusText.Text = DisplayText.Get("V054.Sample.Ui.AlreadyExistsOnServer");
+                _sampleArchivePathText.Text = string.Empty;
+                _sampleArchivePathText.Visibility = Visibility.Collapsed;
                 _retrySampleUploadButton.Visibility = Visibility.Collapsed;
                 _sampleStatusBanner.Visibility = Visibility.Visible;
                 break;

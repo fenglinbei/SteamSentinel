@@ -216,7 +216,9 @@ public static partial class ClosureSampleCollector
                 if (entries.Count == 0)
                 {
                     var reasons = skipped.Select(item => item.Reason).Distinct().DefaultIfEmpty(SampleCandidateSkipReason.EmptyOrMissing);
-                    throw new InvalidOperationException($"没有可上传的样本（{string.Join(", ", reasons)}）");
+                    throw MessageExceptions.Create(
+                        MessageText.Create("V054.Sample.AllSkipped", string.Join(", ", reasons)),
+                        text => new InvalidOperationException(text));
                 }
 
                 string version = Version.TryParse(appVersion, out Version? parsed) ? parsed.ToString() : ProductInfo.Version;

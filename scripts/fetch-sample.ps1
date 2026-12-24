@@ -62,11 +62,13 @@ function Invoke-SampleAdminRequest {
         throw '管理员接口端口无效。'
     }
     $url = "http://127.0.0.1:$port/admin/v1/samples/$Code"
-    $remoteCommand = "curl -q -fsS --noproxy '*' --max-time 90 -X $Method '$url'"
+    $remoteCommand = "curl -q -fsS --noproxy '*' --speed-limit 1024 --speed-time 30 --max-time 300 -X $Method '$url'"
+    $sshPath = (Get-Command -Name 'ssh' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $proc = [Diagnostics.Process]::new()
-    $proc.StartInfo.FileName = 'ssh'
+    $proc.StartInfo.FileName = $sshPath
     $proc.StartInfo.Arguments = "-T -n -o BatchMode=yes -o ConnectTimeout=15 $SshTarget `"$remoteCommand`""
     $proc.StartInfo.UseShellExecute = $false
+    $proc.StartInfo.CreateNoWindow = $true
     $proc.StartInfo.RedirectStandardOutput = $true
     $proc.StartInfo.RedirectStandardError = $true
     $started = $false
@@ -137,9 +139,17 @@ internal static class SampleVerifier
         try
         {
             // 密码来自重定向的匿名管道，不进入命令行、环境变量或辅助器项目。
+            // Windows PowerShell 5.1 在 chcp 65001 下会先向子进程 stdin 写入 UTF-8 BOM。
             using Stream input = Console.OpenStandardInput();
             using BinaryReader reader = new(input);
-            int passwordLength = reader.ReadInt32();
+            byte[] prefix = new byte[4];
+            input.ReadExactly(prefix);
+            if (prefix is [0xEF, 0xBB, 0xBF, _])
+            {
+                prefix[0] = prefix[3];
+                input.ReadExactly(prefix.AsSpan(1));
+            }
+            int passwordLength = BinaryPrimitives.ReadInt32LittleEndian(prefix);
             if (args.Length != 2 || passwordLength is < 0 or > 131072 || passwordLength % 2 != 0 ||
                 (passwordLength == 0) != string.IsNullOrEmpty(args[1]))
                 throw new InvalidDataException();
@@ -399,10 +409,12 @@ internal static class SampleVerifier
             Pop-Location
         }
 
+        $dotnetPath = (Get-Command -Name 'dotnet' -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
         $proc = [Diagnostics.Process]::new()
-        $proc.StartInfo.FileName = 'dotnet'
+        $proc.StartInfo.FileName = $dotnetPath
         $proc.StartInfo.Arguments = "`"$dllPath`" `"$ExpectedCode`" `"$ArchivePath`""
         $proc.StartInfo.UseShellExecute = $false
+        $proc.StartInfo.CreateNoWindow = $true
         $proc.StartInfo.RedirectStandardInput = $true
         $proc.StartInfo.RedirectStandardOutput = $true
         $proc.StartInfo.RedirectStandardError = $true
@@ -470,6 +482,9 @@ if ($PSBoundParameters.ContainsKey('ArchivePassword') -and
 }
 if ($archivePath -and $archivePath -eq $manifestPath) {
     throw '清单与加密归档需要不同的输出路径。'
+}
+if ($DeleteAfterFetch -and -not $archivePath) {
+    throw '使用 -DeleteAfterFetch 时必须同时指定 -ExportEncryptedArchivePath，防止删除远端唯一副本。'
 }
 
 $code = ''

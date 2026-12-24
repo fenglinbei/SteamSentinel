@@ -100,8 +100,8 @@ internal sealed partial class CloudTelemetryClient : IDisposable
     /// <summary>L1 上传加密工单超时（30 秒）。</summary>
     internal static readonly TimeSpan TicketSubmitTimeout = TimeSpan.FromSeconds(30);
 
-    /// <summary>L2 上传加密疑似样本超时（60 秒）。</summary>
-    internal static readonly TimeSpan SampleUploadTimeout = TimeSpan.FromSeconds(60);
+    /// <summary>L2 上传加密疑似样本超时（240 秒，低于 5 分钟挑战有效期）。</summary>
+    internal static readonly TimeSpan SampleUploadTimeout = TimeSpan.FromSeconds(240);
 
     /// <summary>L2 匿名脉冲超时（5 秒，超时或异常一律静默返回 false）。</summary>
     internal static readonly TimeSpan PulseTimeout = TimeSpan.FromSeconds(5);
@@ -398,13 +398,26 @@ internal sealed partial class CloudTelemetryClient : IDisposable
         }
 
         string sampleCode = created.SampleCode.Trim().ToUpperInvariant();
-        string localMetaArchivePath = await ArchiveSampleMetadataAsync(
-            normalizedTicketCode,
-            sampleCode,
-            created.StoredBytes,
-            created.ExpiresInDays,
-            collected,
-            cancellationToken).ConfigureAwait(false);
+        string localMetaArchivePath = string.Empty;
+        try
+        {
+            localMetaArchivePath = await ArchiveSampleMetadataAsync(
+                normalizedTicketCode,
+                sampleCode,
+                created.StoredBytes,
+                created.ExpiresInDays,
+                collected,
+                cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            // 服务端已返回 201 接收成功，本地脱敏回执写入失败绝不能推翻结果导致用户重复撞 409。
+            AppErrorLog.Write("ArchiveSampleMetadata", ex);
+        }
 
         return new SampleUploadReceipt(
             TicketCode: normalizedTicketCode,
@@ -763,19 +776,30 @@ internal sealed partial class CloudTelemetryClient : IDisposable
         request.Headers.Add("X-SS-Nonce", powNonce);
         request.Headers.Add("X-SS-Ticket-Code", ticketCode);
 
-        using HttpResponseMessage response = await _httpClient.SendAsync(
-            request,
-            HttpCompletionOption.ResponseHeadersRead,
-            timeoutCts.Token).ConfigureAwait(false);
-
-        byte[] responseBytes = await ReadBoundedResponseAsync(response, MaximumSampleResponseBytes, timeoutCts.Token)
+        using HttpResponseMessage response = await SendSamplesWithTimeoutAsync(request, timeoutCts, cancellationToken)
             .ConfigureAwait(false);
+
+        byte[] responseBytes;
+        try
+        {
+            responseBytes = await ReadBoundedResponseAsync(response, MaximumSampleResponseBytes, timeoutCts.Token)
+                .ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw MessageExceptions.Create(
+                MessageText.Create("V054.Sample.Error.Timeout"),
+                msg => new TimeoutException(msg));
+        }
 
         if (!response.IsSuccessStatusCode)
         {
+            string? errorCode = TryReadErrorCode(responseBytes);
             string message = response.StatusCode switch
             {
-                HttpStatusCode.NotFound => DisplayText.Get("V054.Sample.Error.TicketNotFound"),
+                HttpStatusCode.NotFound when string.Equals(errorCode, "ticket_not_found", StringComparison.OrdinalIgnoreCase) =>
+                    DisplayText.Get("V054.Sample.Error.TicketNotFound"),
+                HttpStatusCode.NotFound => DisplayText.Get("V054.Sample.Error.RouteUnavailable"),
                 HttpStatusCode.Conflict => DisplayText.Get("V054.Sample.Error.AlreadyUploaded"),
                 HttpStatusCode.RequestEntityTooLarge => DisplayText.Format(
                     "V054.Sample.Error.PayloadTooLarge",
@@ -785,13 +809,33 @@ internal sealed partial class CloudTelemetryClient : IDisposable
                 _ => DisplayText.Format(
                     "V054.Sample.Error.UploadFailed",
                     (int)response.StatusCode,
-                    TryReadErrorCode(responseBytes) ?? response.ReasonPhrase ?? string.Empty)
+                    errorCode ?? response.ReasonPhrase ?? string.Empty)
             };
             throw new HttpRequestException(message, null, response.StatusCode);
         }
 
         SampleCreatedResponse? created = JsonSerializer.Deserialize<SampleCreatedResponse>(responseBytes, ResponseJsonOptions);
         return created ?? throw new InvalidDataException(DisplayText.Get("V054.Sample.Error.InvalidResponse"));
+    }
+
+    private async Task<HttpResponseMessage> SendSamplesWithTimeoutAsync(
+        HttpRequestMessage request,
+        CancellationTokenSource timeoutCts,
+        CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await _httpClient.SendAsync(
+                request,
+                HttpCompletionOption.ResponseHeadersRead,
+                timeoutCts.Token).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested && timeoutCts.IsCancellationRequested)
+        {
+            throw MessageExceptions.Create(
+                MessageText.Create("V054.Sample.Error.Timeout"),
+                msg => new TimeoutException(msg));
+        }
     }
 
     private async Task<string> ArchiveSampleMetadataAsync(

@@ -4485,7 +4485,7 @@ See exported records for more detail.</value>
     <comment>Display only: MainWindow.xaml</comment>
   </data>
   <data name="Ui.Xaml.MainWindow.123" xml:space="preserve">
-    <value>Local only · No data upload · Reversible quarantine</value>
+    <value>No upload by default · Opt-in encrypted triage · Reversible quarantine</value>
     <comment>Display only: MainWindow.xaml</comment>
   </data>
   <data name="Ui.Xaml.PasswordDialog.001" xml:space="preserve">
@@ -12509,4 +12509,8 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V054.Sample.Ui.PartialFailure" xml:space="preserve"><value>Your diagnostic code above succeeded and remains valid, but encrypted sample upload failed: {0}</value></data>
   <data name="V054.Sample.Ui.RetryButton" xml:space="preserve"><value>Retry sample upload</value></data>
   <data name="V054.Sample.Ui.UploadCancelled" xml:space="preserve"><value>Sample upload was cancelled.</value></data>
+  <data name="V054.Sample.AllSkipped" xml:space="preserve"><value>No eligible suspected file could be uploaded ({0}).</value></data>
+  <data name="V054.Sample.Error.RouteUnavailable" xml:space="preserve"><value>The server does not currently expose the encrypted sample upload endpoint (HTTP 404).</value></data>
+  <data name="V054.Sample.Error.Timeout" xml:space="preserve"><value>Encrypted sample upload timed out. Your diagnostic code remains valid; please retry sample upload later.</value></data>
+  <data name="V054.Sample.Ui.AlreadyExistsOnServer" xml:space="preserve"><value>Encrypted sample bundle is already attached to this diagnostic code on the server; no retry is needed.</value></data>
 </root>

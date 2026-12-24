@@ -419,7 +419,7 @@ public sealed partial class CloudHubService
             !contentType.Equals(mediaType, StringComparison.OrdinalIgnoreCase) ||
             !TryGetSingleHeader(headers, "X-SS-Challenge", 76, out string challenge) ||
             !TryGetSingleHeader(headers, "X-SS-Nonce", 64, out string nonce) ||
-            !TryGetSingleHeader(headers, "X-SS-Ticket-Code", 12, out string code))
+            !TryGetSingleHeader(headers, "X-SS-Ticket-Code", 64, out string code))
         {
             return SampleSubmitResult.BadRequest("invalid_headers");
         }
@@ -836,7 +836,7 @@ public sealed partial class CloudHubService
             return (null, true);
         }
 
-        using MemoryStream buffer = new(contentLength is > 0 ? (int)contentLength.Value : 1024);
+        using MemoryStream buffer = new(contentLength is > 0 ? (int)Math.Min(contentLength.Value, 64 * 1024) : 1024);
         byte[] chunk = new byte[4096];
         int totalRead = 0;
 

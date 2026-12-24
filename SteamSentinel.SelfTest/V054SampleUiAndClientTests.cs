@@ -177,7 +177,11 @@ internal static partial class Program
             ("V054.Sample.Ui.MetaArchivePath", [@"C:\SentTickets\SS-7K9M-2Q4P.sample.json"]),
             ("V054.Sample.Ui.PartialFailure", ["HTTP 507"]),
             ("V054.Sample.Ui.RetryButton", []),
-            ("V054.Sample.Ui.UploadCancelled", [])
+            ("V054.Sample.Ui.UploadCancelled", []),
+            ("V054.Sample.AllSkipped", ["HashChanged"]),
+            ("V054.Sample.Error.RouteUnavailable", []),
+            ("V054.Sample.Error.Timeout", []),
+            ("V054.Sample.Ui.AlreadyExistsOnServer", [])
         ];
 
         bool allOk = true;
@@ -466,6 +470,7 @@ internal static partial class Program
         (HttpStatusCode Status, string ErrorBody, string ExpectedKey, object?[] Args)[] errorCases =
         [
             (HttpStatusCode.NotFound, "{\"error\":\"ticket_not_found\"}", "V054.Sample.Error.TicketNotFound", []),
+            (HttpStatusCode.NotFound, "{\"error\":\"not_found\"}", "V054.Sample.Error.RouteUnavailable", []),
             (HttpStatusCode.Conflict, "{\"error\":\"sample_already_exists\"}", "V054.Sample.Error.AlreadyUploaded", []),
             (HttpStatusCode.RequestEntityTooLarge, "{\"error\":\"payload_too_large\"}", "V054.Sample.Error.PayloadTooLarge", [16]),
             (HttpStatusCode.TooManyRequests, "{\"error\":\"rate_limited\"}", "V054.Sample.Error.RateLimited", []),
@@ -532,6 +537,60 @@ internal static partial class Program
 
         Check("V054 UploadClosureSamplesAsync 精确区分 404/409/413/429/507 并抛带双语本地化消息的 HttpRequestException 且不留档",
             allStatusCodesMapped && noErrorArchiveWritten);
+
+        // 4. 201 后本地 .sample.json 留档目录被同名文件阻塞 -> 仍返回成功回执且 LocalMetaArchivePath 为空
+        string blockedArchiveDir = Path.Combine(work, "blocked-archive-file");
+        await File.WriteAllTextAsync(blockedArchiveDir, "occupied");
+        HttpMessageHandler ok201Handler = new V054MockHttpHandler((req, _) =>
+        {
+            if (req.RequestUri!.AbsolutePath.EndsWith("/v1/tickets/challenge", StringComparison.Ordinal))
+            {
+                string ch = "v054-201-fallback";
+                return Task.FromResult(MakeJsonResponse(HttpStatusCode.OK, new { challenge = ch, difficultyBits = 12, expiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5) }));
+            }
+            return Task.FromResult(MakeJsonResponse(HttpStatusCode.Created, new { ticketCode = "SS-9A8B-7C6D", sampleCode = "SS-9A8B-7C6D", storedBytes = 512, expiresInDays = 7 }));
+        });
+        using CloudTelemetryClient resilientClient = new(
+            httpMessageHandler: ok201Handler,
+            sentTicketsDirectory: blockedArchiveDir,
+            diagnosticPublicKeyOverride: testPub,
+            diagnosticKeyIdOverride: testKeyId,
+            appVersionOverride: "0.5.4",
+            osBuildOverride: "10.0.26300.0");
+        SampleUploadReceipt resilientReceipt = await resilientClient.UploadClosureSamplesAsync(
+            onlineSettings,
+            "SS-9A8B-7C6D",
+            snapshot,
+            [alphaPath]);
+        Check("V054 UploadClosureSamplesAsync 201 后本地留档失败仍返回成功回执且路径为空",
+            resilientReceipt.TicketCode == "SS-9A8B-7C6D" &&
+            resilientReceipt.SampleCount == 1 &&
+            string.IsNullOrEmpty(resilientReceipt.LocalMetaArchivePath));
+
+        // 5. ClosureSampleCollector 全跳过在英文模式下输出英文双语文案且保留原因码
+        string allSkippedMessage;
+        using (DisplayText.UseCulture(DisplayText.English))
+        {
+            try
+            {
+                await ClosureSampleCollector.CollectAndEncryptAsync(
+                    snapshot,
+                    [Path.Combine(work, "non-existent.bin")],
+                    "SS-9A8B-7C6D",
+                    "0.5.4",
+                    testPub,
+                    testKeyId);
+                allSkippedMessage = string.Empty;
+            }
+            catch (InvalidOperationException ex)
+            {
+                allSkippedMessage = MessageExceptions.Display(ex);
+            }
+        }
+        Check("V054 ClosureSampleCollector 全跳过异常绑定双语资源并保留原因码",
+            !string.IsNullOrWhiteSpace(allSkippedMessage) &&
+            !HasCjkCharacters(allSkippedMessage) &&
+            allSkippedMessage.Contains(nameof(SampleCandidateSkipReason.UnsafePath), StringComparison.Ordinal));
     }
 
     private static void TestV054ClosureTriageCardSampleSwitchUi()
@@ -1093,6 +1152,86 @@ internal static partial class Program
             finally
             {
                 degradedDialog.Close();
+            }
+
+            // 4. 服务端返回 409 时进入 AlreadyUploaded 终态（显示已绑定提示、隐藏重试按钮、禁用样本开关）
+            const string conflictTicketCode = "SS-4K5M-6N7P";
+            HttpMessageHandler conflictHandler = new V054MockHttpHandler((req, _) =>
+            {
+                string path = req.RequestUri!.AbsolutePath;
+                if (path.EndsWith("/v1/tickets/challenge", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(MakeJsonResponse(HttpStatusCode.OK, new { challenge = "v054-409-ch", difficultyBits = 12, expiresAtUtc = DateTimeOffset.UtcNow.AddMinutes(5) }));
+                }
+                if (path.EndsWith("/v1/tickets", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(MakeJsonResponse(HttpStatusCode.Created, new { ticketCode = conflictTicketCode, expiresInDays = 14 }));
+                }
+                if (path.EndsWith("/v1/samples", StringComparison.Ordinal))
+                {
+                    return Task.FromResult(MakeJsonResponse(HttpStatusCode.Conflict, new { error = "sample_already_exists" }));
+                }
+                return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+            });
+            using CloudTelemetryClient conflictClient = new(
+                httpMessageHandler: conflictHandler,
+                sentTicketsDirectory: sentTicketsDir,
+                diagnosticPublicKeyOverride: diagPub,
+                diagnosticKeyIdOverride: diagKeyId,
+                appVersionOverride: "0.5.4",
+                osBuildOverride: "10.0.26300.0");
+            DiagnosticTicketDialog conflictDialog = new(
+                conflictClient,
+                () => onlineSettings,
+                note => new TelemetrySanitizationInput { ScanReport = minimalReport, UserNote = note, ClosurePreflight = snapshot },
+                copyToClipboard: _ => { },
+                closurePreflight: snapshot,
+                includeSuspectedSamples: true,
+                selectedSampleLocalPaths: [sample1Path]);
+            try
+            {
+                await conflictDialog.SubmitAsync();
+                TextBlock conflictBannerText = (TextBlock)conflictDialog.FindName("TicketSampleStatusText");
+                Button conflictRetryBtn = (Button)conflictDialog.FindName("RetrySampleUploadButton");
+                CheckBox conflictSwitch = (CheckBox)conflictDialog.FindName("TicketSampleUploadCheckBox");
+                Check("V054 DiagnosticTicketDialog 遇 409 进入已绑定终态并隐藏重试按钮",
+                    conflictDialog.LastReceipt?.TicketCode == conflictTicketCode &&
+                    conflictDialog.LastSampleReceipt is null &&
+                    conflictRetryBtn.Visibility == Visibility.Collapsed &&
+                    !conflictSwitch.IsEnabled &&
+                    conflictBannerText.Text == DisplayText.Get("V054.Sample.Ui.AlreadyExistsOnServer"));
+            }
+            finally
+            {
+                conflictDialog.Close();
+            }
+
+            // 5. 离线模式下打开弹窗自动禁用样本开关并展示 V054.Sample.OfflineBlocked
+            NetworkSettings offlineSettings = new()
+            {
+                UpdateMode = NetworkUpdateMode.OfflineManualOnly,
+                ServiceBaseUrl = "https://sentinel.yoxu.me"
+            };
+            DiagnosticTicketDialog offlineDialog = new(
+                conflictClient,
+                () => offlineSettings,
+                note => new TelemetrySanitizationInput { ScanReport = minimalReport, UserNote = note, ClosurePreflight = snapshot },
+                copyToClipboard: _ => { },
+                closurePreflight: snapshot,
+                includeSuspectedSamples: true,
+                selectedSampleLocalPaths: [sample1Path]);
+            try
+            {
+                CheckBox offlineSwitch = (CheckBox)offlineDialog.FindName("TicketSampleUploadCheckBox");
+                TextBlock offlineNotice = (TextBlock)offlineDialog.FindName("TicketSampleUploadNoticeText");
+                Check("V054 DiagnosticTicketDialog 离线模式下自动禁用样本开关并展示离线提示",
+                    !offlineSwitch.IsEnabled &&
+                    !offlineDialog.IncludeSuspectedSamples &&
+                    offlineNotice.Text == DisplayText.Get("V054.Sample.OfflineBlocked"));
+            }
+            finally
+            {
+                offlineDialog.Close();
             }
         }
         finally
