@@ -12485,4 +12485,28 @@ All your games (steamapps) and saves will be preserved. Continue?</value></data>
   <data name="V053.ClosureWait.Resolution.FileGone" xml:space="preserve"><value>The blocking file is no longer present. Continue cleanup to rescan and finish removing any remaining items.</value></data>
   <data name="V053.ClosureWait.AddedItemsHeader" xml:space="preserve"><value>Newly included confirmed item(s): {0}</value></data>
   <data name="V053.ClosureWait.ReadyHint" xml:space="preserve"><value>Click "Continue cleanup" to rescan with the latest rules and preserve your previous selections.</value></data>
+  <data name="V054.Sample.OfflineBlocked" xml:space="preserve"><value>Encrypted sample upload is disabled in offline/manual-only mode.</value></data>
+  <data name="V054.Sample.InvalidTicketCode" xml:space="preserve"><value>A valid diagnostic ticket code is required before uploading encrypted samples.</value></data>
+  <data name="V054.Sample.NoneSelected" xml:space="preserve"><value>Select at least one eligible suspected file before uploading samples.</value></data>
+  <data name="V054.Sample.Error.TicketNotFound" xml:space="preserve"><value>The server could not find this diagnostic ticket code (HTTP 404). Please confirm the code has not expired.</value></data>
+  <data name="V054.Sample.Error.AlreadyUploaded" xml:space="preserve"><value>An encrypted sample bundle has already been attached to this diagnostic code (HTTP 409).</value></data>
+  <data name="V054.Sample.Error.PayloadTooLarge" xml:space="preserve"><value>The encrypted sample bundle exceeded the {0} MiB server limit (HTTP 413).</value></data>
+  <data name="V054.Sample.Error.RateLimited" xml:space="preserve"><value>Sample upload is temporarily rate-limited; please try again later (HTTP 429).</value></data>
+  <data name="V054.Sample.Error.StorageFull" xml:space="preserve"><value>Server sample storage is temporarily full; your diagnostic code is still valid, please retry sample upload later (HTTP 507).</value></data>
+  <data name="V054.Sample.Error.UploadFailed" xml:space="preserve"><value>Failed to upload encrypted samples (HTTP {0}): {1}</value></data>
+  <data name="V054.Sample.Error.InvalidResponse" xml:space="preserve"><value>The server returned an invalid sample upload receipt.</value></data>
+  <data name="V054.Sample.Ui.SwitchLabel" xml:space="preserve"><value>Also upload encrypted suspected blocker file(s) ({0} eligible, off by default)</value></data>
+  <data name="V054.Sample.Ui.SwitchLabelSelected" xml:space="preserve"><value>Also upload encrypted suspected blocker file(s) ({0}/{1} selected)</value></data>
+  <data name="V054.Sample.Ui.PrivacyNotice" xml:space="preserve"><value>Off by default and separate from diagnostics; encrypted samples are auto-deleted after 7 days and no plaintext sample copy is stored locally.</value></data>
+  <data name="V054.Sample.Ui.SelectionCount" xml:space="preserve"><value>Selected {0} of {1} file(s) for encrypted upload (remove any item you do not want to send):</value></data>
+  <data name="V054.Sample.Ui.ItemEntry" xml:space="preserve"><value>{0} ({1})</value></data>
+  <data name="V054.Sample.Ui.RemoveButton" xml:space="preserve"><value>Remove</value></data>
+  <data name="V054.Sample.Ui.RemoveItemAutomation" xml:space="preserve"><value>Remove {0} from sample upload</value></data>
+  <data name="V054.Sample.Ui.Uploading" xml:space="preserve"><value>Diagnostic code created. Encrypting and uploading selected suspected file(s)...</value></data>
+  <data name="V054.Sample.Ui.UploadSucceeded" xml:space="preserve"><value>Encrypted sample upload succeeded ({0} file(s), auto-deleted after {1} days).</value></data>
+  <data name="V054.Sample.Ui.UploadSucceededWithSkipped" xml:space="preserve"><value>Encrypted sample upload succeeded ({0} uploaded, {1} skipped; auto-deleted after {2} days).</value></data>
+  <data name="V054.Sample.Ui.MetaArchivePath" xml:space="preserve"><value>Local sanitized sample metadata archive: {0}</value></data>
+  <data name="V054.Sample.Ui.PartialFailure" xml:space="preserve"><value>Your diagnostic code above succeeded and remains valid, but encrypted sample upload failed: {0}</value></data>
+  <data name="V054.Sample.Ui.RetryButton" xml:space="preserve"><value>Retry sample upload</value></data>
+  <data name="V054.Sample.Ui.UploadCancelled" xml:space="preserve"><value>Sample upload was cancelled.</value></data>
 </root>

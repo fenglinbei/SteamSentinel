@@ -1,12 +1,15 @@
+using System.IO;
 using System.Runtime.InteropServices;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Media;
+using SteamSentinel.App.Controls;
 using SteamSentinel.App.Localization;
 using SteamSentinel.App.Services;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Telemetry;
 
 namespace SteamSentinel.App.Dialogs;
 
@@ -22,6 +25,16 @@ internal sealed class DiagnosticTicketDialog : Window
     private static readonly Brush NeutralStatusBrush = FreezeBrush(0x47, 0x55, 0x69);
     private static readonly Brush ErrorStatusBrush = FreezeBrush(0xB4, 0x23, 0x18);
     private static readonly Brush SuccessStatusBrush = FreezeBrush(0x04, 0x78, 0x57);
+    private static readonly Brush SampleWarningBackground = FreezeBrush(0xFF, 0xF7, 0xED);
+    private static readonly Brush SampleWarningBorder = FreezeBrush(0xFD, 0xBA, 0x74);
+    private static readonly Brush SampleWarningTextBrush = FreezeBrush(0x9A, 0x34, 0x12);
+    private static readonly Brush SampleSuccessBackground = FreezeBrush(0xEC, 0xFD, 0xF5);
+    private static readonly Brush SampleSuccessBorder = FreezeBrush(0xA7, 0xF3, 0xD0);
+    private static readonly Brush SampleUploadingBackground = FreezeBrush(0xF8, 0xFA, 0xFC);
+    private static readonly Brush SampleUploadingBorder = FreezeBrush(0xCB, 0xD5, 0xE1);
+    private static readonly Brush SampleBoxBackground = FreezeBrush(0xF8, 0xFA, 0xFC);
+    private static readonly Brush SampleBoxBorder = FreezeBrush(0xE2, 0xE8, 0xF0);
+    private static readonly Brush BodyTextBrush = FreezeBrush(0x0F, 0x17, 0x2A);
 
     private readonly CloudTelemetryClient _telemetryClient;
     private readonly Func<NetworkSettings> _loadSettings;
@@ -30,6 +43,8 @@ internal sealed class DiagnosticTicketDialog : Window
     private readonly Func<string, string, Window?>? _previewWindowFactory;
     private readonly ClosurePreflightSnapshot? _closurePreflight;
     private readonly bool _allowBlockerIdentifierToggle;
+    private readonly IReadOnlyList<ClosureSampleCandidate> _eligibleSampleCandidates;
+    private readonly List<ClosureSampleCandidate> _selectedSampleCandidates = [];
 
     private readonly TextBlock _headingText;
     private readonly TextBlock _descriptionText;
@@ -37,12 +52,22 @@ internal sealed class DiagnosticTicketDialog : Window
     private readonly TextBox _noteTextBox;
     private readonly TextBlock _noteCounterText;
     private readonly CheckBox _includeBlockerIdentifiersCheckBox;
+    private readonly Border _sampleUploadPanel;
+    private readonly CheckBox _sampleUploadCheckBox;
+    private readonly TextBlock _sampleUploadNoticeText;
+    private readonly Border _sampleListBorder;
+    private readonly TextBlock _sampleSelectionCountText;
+    private readonly StackPanel _sampleListPanel;
     private readonly TextBlock _previewSummaryText;
     private readonly Border _resultBanner;
     private readonly TextBlock _resultHeadingText;
     private readonly TextBox _ticketCodeBox;
     private readonly Button _copyAgainButton;
     private readonly TextBlock _archivePathText;
+    private readonly Border _sampleStatusBanner;
+    private readonly TextBlock _sampleStatusText;
+    private readonly TextBlock _sampleArchivePathText;
+    private readonly Button _retrySampleUploadButton;
     private readonly TextBlock _statusText;
     private readonly Button _previewButton;
     private readonly Button _submitButton;
@@ -50,18 +75,32 @@ internal sealed class DiagnosticTicketDialog : Window
 
     private CancellationTokenSource? _submitCts;
     private bool _submitting;
+    private bool _suppressSampleSwitchEvents;
     private StatusKind _statusKind;
+    private SampleStatusKind _sampleStatusKind;
     private string? _lastErrorMessage;
+    private string? _lastSampleErrorMessage;
     private bool? _lastCopySucceeded;
 
     internal DiagnosticTicketPreview? LastPreview { get; private set; }
     internal TicketSubmissionReceipt? LastReceipt { get; private set; }
+    internal SampleUploadReceipt? LastSampleReceipt { get; private set; }
     internal string? LastPreviewJson => LastPreview?.PreviewJson;
     internal bool IncludeBlockerIdentifiers =>
         _includeBlockerIdentifiersCheckBox.Visibility == Visibility.Visible &&
         _includeBlockerIdentifiersCheckBox.IsChecked == true;
+    internal bool IncludeSuspectedSamples =>
+        _sampleUploadPanel.Visibility == Visibility.Visible &&
+        _sampleUploadCheckBox.Visibility == Visibility.Visible &&
+        _sampleUploadCheckBox.IsChecked == true &&
+        _selectedSampleCandidates.Count > 0;
+    internal IReadOnlyList<string> SelectedSampleLocalPaths =>
+        IncludeSuspectedSamples
+            ? _selectedSampleCandidates.Select(candidate => candidate.LocalPath).ToArray()
+            : [];
 
     private enum StatusKind { None, Uploading, Success, Failed }
+    private enum SampleStatusKind { None, Uploading, Success, Failed }
 
     internal DiagnosticTicketDialog(
         CloudTelemetryClient telemetryClient,
@@ -71,7 +110,9 @@ internal sealed class DiagnosticTicketDialog : Window
         Func<string, string, Window?>? previewWindowFactory = null,
         ClosurePreflightSnapshot? closurePreflight = null,
         bool includeBlockerIdentifiers = false,
-        bool allowBlockerIdentifierToggle = true)
+        bool allowBlockerIdentifierToggle = true,
+        bool includeSuspectedSamples = false,
+        IReadOnlyList<string>? selectedSampleLocalPaths = null)
     {
         _telemetryClient = telemetryClient ?? throw new ArgumentNullException(nameof(telemetryClient));
         _loadSettings = loadSettings ?? throw new ArgumentNullException(nameof(loadSettings));
@@ -82,9 +123,10 @@ internal sealed class DiagnosticTicketDialog : Window
         _allowBlockerIdentifierToggle = allowBlockerIdentifierToggle &&
             closurePreflight is { Blockers.Count: > 0 } &&
             !closurePreflight.Blockers.All(b => b.Reason == ClosureBlockReason.ReparsePointRejected);
+        _eligibleSampleCandidates = ClosureSampleCollector.ExtractEligibleCandidates(closurePreflight);
 
         Width = 660;
-        Height = 450;
+        Height = _eligibleSampleCandidates.Count > 0 ? 520 : 450;
         MinWidth = 480;
         MinHeight = 360;
         FontFamily = new FontFamily("Microsoft YaHei UI, Segoe UI");
@@ -180,6 +222,77 @@ internal sealed class DiagnosticTicketDialog : Window
         };
         body.Children.Add(_includeBlockerIdentifiersCheckBox);
 
+        // 2A 独立加密样本上传开关与轻量单删列表（与诊断信息完全独立，无合格样本时默认折叠）
+        StackPanel samplePanelContent = new();
+        _sampleUploadCheckBox = new CheckBox
+        {
+            Name = "TicketSampleUploadCheckBox",
+            IsChecked = false,
+            Foreground = BodyTextBrush,
+            FontSize = 11.5
+        };
+        _sampleUploadCheckBox.Checked += OnSampleUploadCheckBoxChecked;
+        _sampleUploadCheckBox.Unchecked += OnSampleUploadCheckBoxUnchecked;
+        samplePanelContent.Children.Add(_sampleUploadCheckBox);
+
+        _sampleUploadNoticeText = new TextBlock
+        {
+            Name = "TicketSampleUploadNoticeText",
+            Foreground = NeutralStatusBrush,
+            FontSize = 11,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(20, 2, 0, 0)
+        };
+        samplePanelContent.Children.Add(_sampleUploadNoticeText);
+
+        StackPanel sampleListWrapper = new();
+        _sampleSelectionCountText = new TextBlock
+        {
+            Name = "TicketSampleSelectionCountText",
+            Foreground = BodyTextBrush,
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        sampleListWrapper.Children.Add(_sampleSelectionCountText);
+
+        _sampleListPanel = new StackPanel
+        {
+            Name = "TicketSampleListPanel"
+        };
+        sampleListWrapper.Children.Add(_sampleListPanel);
+
+        _sampleListBorder = new Border
+        {
+            Name = "TicketSampleListBorder",
+            Background = Brushes.White,
+            BorderBrush = SampleBoxBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(6),
+            Padding = new Thickness(8, 6, 8, 6),
+            Margin = new Thickness(20, 6, 0, 0),
+            Visibility = Visibility.Collapsed,
+            Child = sampleListWrapper
+        };
+        samplePanelContent.Children.Add(_sampleListBorder);
+
+        _sampleUploadPanel = new Border
+        {
+            Name = "TicketSampleUploadPanel",
+            Background = SampleBoxBackground,
+            BorderBrush = SampleBoxBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 8, 0, 0),
+            Visibility = _eligibleSampleCandidates.Count > 0 ? Visibility.Visible : Visibility.Collapsed,
+            Child = samplePanelContent
+        };
+        body.Children.Add(_sampleUploadPanel);
+
+        InitializeSampleSelection(includeSuspectedSamples, selectedSampleLocalPaths);
+
         _previewSummaryText = new TextBlock
         {
             Name = "TicketPreviewSummaryText",
@@ -254,6 +367,58 @@ internal sealed class DiagnosticTicketDialog : Window
         };
         body.Children.Add(_resultBanner);
 
+        // 独立样本上传状态区（成功展示 7 天销毁与脱敏回执；部分失败以温和橙色提示 + 重试按钮优雅降级）
+        StackPanel sampleStatusContent = new();
+        _sampleStatusText = new TextBlock
+        {
+            Name = "TicketSampleStatusText",
+            FontSize = 11.5,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = NeutralStatusBrush,
+            TextWrapping = TextWrapping.Wrap
+        };
+        AutomationProperties.SetLiveSetting(_sampleStatusText, AutomationLiveSetting.Polite);
+        sampleStatusContent.Children.Add(_sampleStatusText);
+
+        _sampleArchivePathText = new TextBlock
+        {
+            Name = "TicketSampleArchivePathText",
+            FontSize = 11,
+            Foreground = SuccessStatusBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 4, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+        sampleStatusContent.Children.Add(_sampleArchivePathText);
+
+        _retrySampleUploadButton = new Button
+        {
+            Name = "RetrySampleUploadButton",
+            HorizontalAlignment = HorizontalAlignment.Left,
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+        if (TryFindResource("SubtleCompactButton") is Style retryCompactStyle)
+        {
+            _retrySampleUploadButton.Style = retryCompactStyle;
+        }
+        _retrySampleUploadButton.Click += async (_, _) => await RetrySampleUploadAsync();
+        sampleStatusContent.Children.Add(_retrySampleUploadButton);
+
+        _sampleStatusBanner = new Border
+        {
+            Name = "TicketSampleStatusBanner",
+            Visibility = Visibility.Collapsed,
+            Background = SampleUploadingBackground,
+            BorderBrush = SampleUploadingBorder,
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(8),
+            Padding = new Thickness(10, 8, 10, 8),
+            Margin = new Thickness(0, 8, 0, 0),
+            Child = sampleStatusContent
+        };
+        body.Children.Add(_sampleStatusBanner);
+
         _statusText = new TextBlock
         {
             Name = "TicketStatusText",
@@ -321,8 +486,11 @@ internal sealed class DiagnosticTicketDialog : Window
         foreach (FrameworkElement named in new FrameworkElement[]
         {
             layout, scroll, _headingText, _descriptionText, _noteLabelText, _noteTextBox,
-            _noteCounterText, _includeBlockerIdentifiersCheckBox, _previewSummaryText, _resultBanner, _resultHeadingText, _ticketCodeBox,
-            _copyAgainButton, _archivePathText, _statusText, actions, _previewButton, _submitButton, _closeButton
+            _noteCounterText, _includeBlockerIdentifiersCheckBox, _sampleUploadPanel, _sampleUploadCheckBox,
+            _sampleUploadNoticeText, _sampleSelectionCountText, _sampleListBorder, _sampleListPanel,
+            _previewSummaryText, _resultBanner, _resultHeadingText, _ticketCodeBox,
+            _copyAgainButton, _archivePathText, _sampleStatusBanner, _sampleStatusText,
+            _sampleArchivePathText, _retrySampleUploadButton, _statusText, actions, _previewButton, _submitButton, _closeButton
         })
         {
             RegisterName(named.Name, named);
@@ -390,7 +558,10 @@ internal sealed class DiagnosticTicketDialog : Window
         details.ShowDialog();
     }
 
-    /// <summary>执行加密上传、自动复制诊断短码并展示 SentTickets 留档路径。</summary>
+    /// <summary>
+    /// 执行 L1 加密诊断上传与自动复制短码；若用户勾选疑似样本，继续执行 L2 加密样本上传。
+    /// 若 L2 样本上传失败，绝不清空或作废已成功的 LastReceipt，而是以温和橙色提示并显示重试按钮。
+    /// </summary>
     internal async Task<TicketSubmissionReceipt?> SubmitAsync(CancellationToken cancellationToken = default)
     {
         if (_submitting)
@@ -406,14 +577,19 @@ internal sealed class DiagnosticTicketDialog : Window
         SetUiBusy(true);
         _statusKind = StatusKind.Uploading;
         _lastErrorMessage = null;
+        _sampleStatusKind = SampleStatusKind.None;
+        _lastSampleErrorMessage = null;
+        LastSampleReceipt = null;
         RefreshStatusText();
+        RefreshSampleStatusBanner();
 
+        TicketSubmissionReceipt? receipt = null;
         try
         {
             // 直接上传用户当前已审阅的预览快照，避免提交瞬间重读磁盘日志造成预览与实际上传内容不一致。
             DiagnosticTicketPreview preview = LastPreview ?? BuildCurrentPreview();
             NetworkSettings settings = _loadSettings();
-            TicketSubmissionReceipt receipt = await _telemetryClient.SubmitDiagnosticTicketAsync(settings, preview, ct);
+            receipt = await _telemetryClient.SubmitDiagnosticTicketAsync(settings, preview, ct);
             LastReceipt = receipt;
 
             _ticketCodeBox.Text = receipt.TicketCode;
@@ -421,13 +597,29 @@ internal sealed class DiagnosticTicketDialog : Window
             _lastCopySucceeded = TryCopyText(receipt.TicketCode);
             _statusKind = StatusKind.Success;
             RefreshLocalizedTexts();
+
+            IReadOnlyList<string> selectedSamplePaths = SelectedSampleLocalPaths;
+            if (_closurePreflight is not null && selectedSamplePaths.Count > 0)
+            {
+                await UploadSamplesForCurrentReceiptCoreAsync(
+                    settings,
+                    receipt.TicketCode,
+                    _closurePreflight,
+                    selectedSamplePaths,
+                    ct);
+            }
+
             return receipt;
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
-            _statusKind = StatusKind.None;
-            RefreshStatusText();
-            return null;
+            if (receipt is null)
+            {
+                _statusKind = StatusKind.None;
+                RefreshStatusText();
+            }
+
+            return receipt;
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
@@ -441,6 +633,88 @@ internal sealed class DiagnosticTicketDialog : Window
         {
             _submitting = false;
             SetUiBusy(false);
+        }
+    }
+
+    /// <summary>仅针对已生成的 LastReceipt.TicketCode 重试上传加密样本，绝不重复提交诊断工单。</summary>
+    internal async Task<SampleUploadReceipt?> RetrySampleUploadAsync(CancellationToken cancellationToken = default)
+    {
+        if (_submitting ||
+            LastReceipt is not { } receipt ||
+            _closurePreflight is null)
+        {
+            return null;
+        }
+
+        IReadOnlyList<string> selectedSamplePaths = SelectedSampleLocalPaths;
+        if (selectedSamplePaths.Count == 0)
+        {
+            return null;
+        }
+
+        _submitting = true;
+        _submitCts?.Dispose();
+        _submitCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        CancellationToken ct = _submitCts.Token;
+
+        SetUiBusy(true);
+        try
+        {
+            NetworkSettings settings = _loadSettings();
+            return await UploadSamplesForCurrentReceiptCoreAsync(
+                settings,
+                receipt.TicketCode,
+                _closurePreflight,
+                selectedSamplePaths,
+                ct);
+        }
+        finally
+        {
+            _submitting = false;
+            SetUiBusy(false);
+        }
+    }
+
+    private async Task<SampleUploadReceipt?> UploadSamplesForCurrentReceiptCoreAsync(
+        NetworkSettings settings,
+        string ticketCode,
+        ClosurePreflightSnapshot snapshot,
+        IReadOnlyList<string> selectedSamplePaths,
+        CancellationToken ct)
+    {
+        _sampleStatusKind = SampleStatusKind.Uploading;
+        _lastSampleErrorMessage = null;
+        RefreshSampleStatusBanner();
+
+        try
+        {
+            SampleUploadReceipt sampleReceipt = await _telemetryClient.UploadClosureSamplesAsync(
+                settings,
+                ticketCode,
+                snapshot,
+                selectedSamplePaths,
+                ct);
+            LastSampleReceipt = sampleReceipt;
+            _sampleStatusKind = SampleStatusKind.Success;
+            _lastSampleErrorMessage = null;
+            RefreshSampleStatusBanner();
+            RenderSampleUploadSection();
+            return sampleReceipt;
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            _sampleStatusKind = SampleStatusKind.Failed;
+            _lastSampleErrorMessage = DisplayText.Get("V054.Sample.Ui.UploadCancelled");
+            RefreshSampleStatusBanner();
+            return null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            AppErrorLog.Write("DiagnosticSampleUpload", ex);
+            _sampleStatusKind = SampleStatusKind.Failed;
+            _lastSampleErrorMessage = MessageExceptions.Display(ex);
+            RefreshSampleStatusBanner();
+            return null;
         }
     }
 
@@ -482,6 +756,12 @@ internal sealed class DiagnosticTicketDialog : Window
         _copyAgainButton.Content = copyText;
         AutomationProperties.SetName(_copyAgainButton, copyText);
 
+        string retrySampleText = DisplayText.Get("V054.Sample.Ui.RetryButton");
+        _retrySampleUploadButton.Content = retrySampleText;
+        AutomationProperties.SetName(_retrySampleUploadButton, retrySampleText);
+
+        RenderSampleUploadSection();
+
         if (LastReceipt is { } receipt)
         {
             _resultHeadingText.Text = DisplayText.Format("V050.Ui.DiagnosticTicket.SuccessHeading", receipt.ExpiresInDays);
@@ -489,6 +769,7 @@ internal sealed class DiagnosticTicketDialog : Window
         }
 
         RefreshStatusText();
+        RefreshSampleStatusBanner();
     }
 
     private void CopyCurrentTicketCode()
@@ -526,6 +807,308 @@ internal sealed class DiagnosticTicketDialog : Window
         _submitButton.IsEnabled = !busy;
         _noteTextBox.IsReadOnly = busy;
         _includeBlockerIdentifiersCheckBox.IsEnabled = !busy;
+        _sampleUploadCheckBox.IsEnabled = !busy && LastSampleReceipt is null;
+        _retrySampleUploadButton.IsEnabled = !busy &&
+            LastReceipt is not null &&
+            LastSampleReceipt is null &&
+            SelectedSampleLocalPaths.Count > 0;
+        UpdateSampleListButtonsEnabled();
+    }
+
+    private void InitializeSampleSelection(bool includeSuspectedSamples, IReadOnlyList<string>? selectedSampleLocalPaths)
+    {
+        _selectedSampleCandidates.Clear();
+        if (_eligibleSampleCandidates.Count == 0 || !includeSuspectedSamples)
+        {
+            SetSampleCheckBoxChecked(false);
+            return;
+        }
+
+        if (selectedSampleLocalPaths is null)
+        {
+            _selectedSampleCandidates.AddRange(_eligibleSampleCandidates);
+        }
+        else if (selectedSampleLocalPaths.Count > 0)
+        {
+            HashSet<string> allowedPaths = new(
+                selectedSampleLocalPaths
+                    .Select(NormalizePathKey)
+                    .Where(path => !string.IsNullOrEmpty(path)),
+                StringComparer.OrdinalIgnoreCase);
+
+            foreach (ClosureSampleCandidate candidate in _eligibleSampleCandidates)
+            {
+                if (allowedPaths.Contains(NormalizePathKey(candidate.LocalPath)))
+                {
+                    _selectedSampleCandidates.Add(candidate);
+                }
+            }
+        }
+
+        SetSampleCheckBoxChecked(_selectedSampleCandidates.Count > 0);
+    }
+
+    private void OnSampleUploadCheckBoxChecked(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSampleSwitchEvents)
+        {
+            return;
+        }
+
+        if (_eligibleSampleCandidates.Count == 0)
+        {
+            SetSampleCheckBoxChecked(false);
+            RenderSampleUploadSection();
+            return;
+        }
+
+        _selectedSampleCandidates.Clear();
+        _selectedSampleCandidates.AddRange(_eligibleSampleCandidates);
+        RenderSampleUploadSection();
+        UpdateRetryButtonState();
+    }
+
+    private void OnSampleUploadCheckBoxUnchecked(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSampleSwitchEvents)
+        {
+            return;
+        }
+
+        _selectedSampleCandidates.Clear();
+        RenderSampleUploadSection();
+        UpdateRetryButtonState();
+    }
+
+    private void RemoveSelectedSample(string localPath)
+    {
+        if (_submitting || LastSampleReceipt is not null)
+        {
+            return;
+        }
+
+        int removed = _selectedSampleCandidates.RemoveAll(candidate =>
+            string.Equals(candidate.LocalPath, localPath, StringComparison.OrdinalIgnoreCase));
+        if (removed <= 0)
+        {
+            return;
+        }
+
+        if (_selectedSampleCandidates.Count == 0)
+        {
+            SetSampleCheckBoxChecked(false);
+        }
+
+        RenderSampleUploadSection();
+        UpdateRetryButtonState();
+    }
+
+    private void SetSampleCheckBoxChecked(bool isChecked)
+    {
+        _suppressSampleSwitchEvents = true;
+        try
+        {
+            _sampleUploadCheckBox.IsChecked = isChecked;
+        }
+        finally
+        {
+            _suppressSampleSwitchEvents = false;
+        }
+    }
+
+    private void RenderSampleUploadSection()
+    {
+        if (_eligibleSampleCandidates.Count == 0)
+        {
+            _sampleUploadPanel.Visibility = Visibility.Collapsed;
+            _sampleListBorder.Visibility = Visibility.Collapsed;
+            _sampleListPanel.Children.Clear();
+            return;
+        }
+
+        bool isChecked = _sampleUploadCheckBox.IsChecked == true && _selectedSampleCandidates.Count > 0;
+        if (!isChecked && _sampleUploadCheckBox.IsChecked == true)
+        {
+            SetSampleCheckBoxChecked(false);
+        }
+
+        string switchLabel = isChecked
+            ? DisplayText.Format("V054.Sample.Ui.SwitchLabelSelected", _selectedSampleCandidates.Count, _eligibleSampleCandidates.Count)
+            : DisplayText.Format("V054.Sample.Ui.SwitchLabel", _eligibleSampleCandidates.Count);
+        _sampleUploadCheckBox.Content = switchLabel;
+        AutomationProperties.SetName(_sampleUploadCheckBox, switchLabel);
+        _sampleUploadCheckBox.IsEnabled = !_submitting && LastSampleReceipt is null;
+
+        _sampleUploadNoticeText.Text = DisplayText.Get("V054.Sample.Ui.PrivacyNotice");
+        _sampleUploadPanel.Visibility = Visibility.Visible;
+
+        _sampleListPanel.Children.Clear();
+        if (!isChecked)
+        {
+            _sampleListBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _sampleSelectionCountText.Text = DisplayText.Format(
+            "V054.Sample.Ui.SelectionCount",
+            _selectedSampleCandidates.Count,
+            _eligibleSampleCandidates.Count);
+
+        string removeLabel = DisplayText.Get("V054.Sample.Ui.RemoveButton");
+        bool canModifyList = !_submitting && LastSampleReceipt is null;
+        foreach (ClosureSampleCandidate candidate in _selectedSampleCandidates)
+        {
+            DockPanel row = new()
+            {
+                Margin = new Thickness(0, 2, 0, 2),
+                LastChildFill = true
+            };
+
+            string candidateLocalPath = candidate.LocalPath;
+            Button removeButton = new()
+            {
+                Content = removeLabel,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                IsEnabled = canModifyList,
+                Tag = candidateLocalPath
+            };
+            if (TryFindResource("SubtleCompactButton") is Style compactStyle)
+            {
+                removeButton.Style = compactStyle;
+            }
+            AutomationProperties.SetName(
+                removeButton,
+                DisplayText.Format("V054.Sample.Ui.RemoveItemAutomation", candidate.MaskedPath));
+            removeButton.Click += (_, _) => RemoveSelectedSample(candidateLocalPath);
+            DockPanel.SetDock(removeButton, Dock.Right);
+            row.Children.Add(removeButton);
+
+            TextBlock itemText = new()
+            {
+                Text = DisplayText.Format(
+                    "V054.Sample.Ui.ItemEntry",
+                    candidate.MaskedPath,
+                    ClosureTriageCard.FormatSampleFileSize(candidate.FileSizeBytes)),
+                FontFamily = new FontFamily("Consolas, Cascadia Mono, Microsoft YaHei UI"),
+                FontSize = 11,
+                Foreground = BodyTextBrush,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(itemText);
+
+            _sampleListPanel.Children.Add(row);
+        }
+
+        _sampleListBorder.Visibility = Visibility.Visible;
+    }
+
+    private void UpdateSampleListButtonsEnabled()
+    {
+        bool canModifyList = !_submitting && LastSampleReceipt is null;
+        foreach (UIElement child in _sampleListPanel.Children)
+        {
+            if (child is DockPanel row)
+            {
+                foreach (UIElement rowChild in row.Children)
+                {
+                    if (rowChild is Button button)
+                    {
+                        button.IsEnabled = canModifyList;
+                    }
+                }
+            }
+        }
+    }
+
+    private void UpdateRetryButtonState()
+    {
+        _retrySampleUploadButton.IsEnabled = !_submitting &&
+            LastReceipt is not null &&
+            LastSampleReceipt is null &&
+            SelectedSampleLocalPaths.Count > 0;
+    }
+
+    private void RefreshSampleStatusBanner()
+    {
+        switch (_sampleStatusKind)
+        {
+            case SampleStatusKind.Uploading:
+                _sampleStatusBanner.Background = SampleUploadingBackground;
+                _sampleStatusBanner.BorderBrush = SampleUploadingBorder;
+                _sampleStatusText.Foreground = NeutralStatusBrush;
+                _sampleStatusText.Text = DisplayText.Get("V054.Sample.Ui.Uploading");
+                _sampleArchivePathText.Text = string.Empty;
+                _sampleArchivePathText.Visibility = Visibility.Collapsed;
+                _retrySampleUploadButton.Visibility = Visibility.Collapsed;
+                _sampleStatusBanner.Visibility = Visibility.Visible;
+                break;
+
+            case SampleStatusKind.Success when LastSampleReceipt is { } sampleReceipt:
+                _sampleStatusBanner.Background = SampleSuccessBackground;
+                _sampleStatusBanner.BorderBrush = SampleSuccessBorder;
+                _sampleStatusText.Foreground = SuccessStatusBrush;
+                _sampleStatusText.Text = sampleReceipt.SkippedItems.Count > 0
+                    ? DisplayText.Format(
+                        "V054.Sample.Ui.UploadSucceededWithSkipped",
+                        sampleReceipt.SampleCount,
+                        sampleReceipt.SkippedItems.Count,
+                        sampleReceipt.ExpiresInDays)
+                    : DisplayText.Format(
+                        "V054.Sample.Ui.UploadSucceeded",
+                        sampleReceipt.SampleCount,
+                        sampleReceipt.ExpiresInDays);
+                _sampleArchivePathText.Text = DisplayText.Format(
+                    "V054.Sample.Ui.MetaArchivePath",
+                    sampleReceipt.LocalMetaArchivePath);
+                _sampleArchivePathText.Visibility = Visibility.Visible;
+                _retrySampleUploadButton.Visibility = Visibility.Collapsed;
+                _sampleStatusBanner.Visibility = Visibility.Visible;
+                break;
+
+            case SampleStatusKind.Failed:
+                _sampleStatusBanner.Background = SampleWarningBackground;
+                _sampleStatusBanner.BorderBrush = SampleWarningBorder;
+                _sampleStatusText.Foreground = SampleWarningTextBrush;
+                _sampleStatusText.Text = DisplayText.Format(
+                    "V054.Sample.Ui.PartialFailure",
+                    _lastSampleErrorMessage ?? string.Empty);
+                _sampleArchivePathText.Text = string.Empty;
+                _sampleArchivePathText.Visibility = Visibility.Collapsed;
+                _retrySampleUploadButton.Visibility = LastReceipt is not null && _eligibleSampleCandidates.Count > 0
+                    ? Visibility.Visible
+                    : Visibility.Collapsed;
+                UpdateRetryButtonState();
+                _sampleStatusBanner.Visibility = Visibility.Visible;
+                break;
+
+            default:
+                _sampleStatusText.Text = string.Empty;
+                _sampleArchivePathText.Text = string.Empty;
+                _sampleArchivePathText.Visibility = Visibility.Collapsed;
+                _retrySampleUploadButton.Visibility = Visibility.Collapsed;
+                _sampleStatusBanner.Visibility = Visibility.Collapsed;
+                break;
+        }
+    }
+
+    private static string NormalizePathKey(string? path)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return string.Empty;
+        }
+
+        string trimmed = path.Trim();
+        try
+        {
+            return Path.GetFullPath(trimmed);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return trimmed;
+        }
     }
 
     private void UpdateNoteCounter()

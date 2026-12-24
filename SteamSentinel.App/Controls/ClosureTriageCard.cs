@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
@@ -9,6 +10,7 @@ using SteamSentinel.App.Services;
 using SteamSentinel.Core.Models;
 using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
+using SteamSentinel.Core.Telemetry;
 
 namespace SteamSentinel.App.Controls;
 
@@ -66,6 +68,12 @@ public sealed class ClosureTriageCard : UserControl
     private readonly TextBlock _previewSummaryText;
     private readonly Button _previewButton;
     private readonly TextBox _previewText;
+    private readonly StackPanel _sampleUploadPanel;
+    private readonly CheckBox _sampleUploadSwitch;
+    private readonly TextBlock _sampleUploadNoticeText;
+    private readonly Border _sampleListBorder;
+    private readonly TextBlock _sampleSelectionCountText;
+    private readonly StackPanel _sampleListPanel;
     private readonly Button _primaryButton;
     private readonly Button _submitDiagnosticButton;
     private readonly Button _cancelWaitButton;
@@ -79,6 +87,9 @@ public sealed class ClosureTriageCard : UserControl
     private bool _resumesAfterRestart = true;
     private IReadOnlyList<string>? _addedItems;
     private bool _lastPreviewIncludedIdentifiers;
+    private IReadOnlyList<ClosureSampleCandidate> _eligibleSampleCandidates = [];
+    private readonly List<ClosureSampleCandidate> _selectedSampleCandidates = [];
+    private bool _suppressSampleSwitchEvents;
 
     public ClosureTriageCard()
     {
@@ -231,6 +242,70 @@ public sealed class ClosureTriageCard : UserControl
             Visibility = Visibility.Collapsed
         };
         _diagnosticOptionsPanel.Children.Add(_previewText);
+
+        // 2A 独立加密样本上传开关与轻量全选+单删列表（默认折叠，与识别码开关完全独立）。
+        _sampleUploadPanel = new StackPanel
+        {
+            Name = "ClosureSampleUploadPanel",
+            Margin = new Thickness(0, 6, 0, 0),
+            Visibility = Visibility.Collapsed
+        };
+
+        _sampleUploadSwitch = new CheckBox
+        {
+            Name = "ClosureSampleUploadSwitch",
+            IsChecked = false,
+            FontSize = 11.5,
+            Foreground = BodyTextBrush,
+            Margin = new Thickness(0, 0, 0, 2)
+        };
+        _sampleUploadSwitch.Checked += OnSampleUploadSwitchChecked;
+        _sampleUploadSwitch.Unchecked += OnSampleUploadSwitchUnchecked;
+        _sampleUploadPanel.Children.Add(_sampleUploadSwitch);
+
+        _sampleUploadNoticeText = new TextBlock
+        {
+            Name = "ClosureSampleUploadNoticeText",
+            FontSize = 11,
+            Foreground = MutedTextBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(20, 0, 0, 2)
+        };
+        _sampleUploadPanel.Children.Add(_sampleUploadNoticeText);
+
+        StackPanel sampleListContainer = new();
+        _sampleSelectionCountText = new TextBlock
+        {
+            Name = "ClosureSampleSelectionCountText",
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = BodyTextBrush,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 4)
+        };
+        sampleListContainer.Children.Add(_sampleSelectionCountText);
+
+        _sampleListPanel = new StackPanel
+        {
+            Name = "ClosureSampleListPanel"
+        };
+        sampleListContainer.Children.Add(_sampleListPanel);
+
+        _sampleListBorder = new Border
+        {
+            Name = "ClosureSampleListBorder",
+            Margin = new Thickness(20, 4, 0, 0),
+            Padding = new Thickness(8, 6, 8, 6),
+            CornerRadius = new CornerRadius(6),
+            Background = SafetyBoxBackground,
+            BorderBrush = SafetyBoxBorder,
+            BorderThickness = new Thickness(1),
+            Visibility = Visibility.Collapsed,
+            Child = sampleListContainer
+        };
+        _sampleUploadPanel.Children.Add(_sampleListBorder);
+        _diagnosticOptionsPanel.Children.Add(_sampleUploadPanel);
+
         rootStack.Children.Add(_diagnosticOptionsPanel);
 
         WrapPanel actionsRow = new() { Margin = new Thickness(0, 8, 0, 0) };
@@ -319,6 +394,12 @@ public sealed class ClosureTriageCard : UserControl
             _previewButton,
             _previewSummaryText,
             _previewText,
+            _sampleUploadPanel,
+            _sampleUploadSwitch,
+            _sampleUploadNoticeText,
+            _sampleSelectionCountText,
+            _sampleListBorder,
+            _sampleListPanel,
             _primaryButton,
             _submitDiagnosticButton,
             _copyInfoButton,
@@ -344,6 +425,20 @@ public sealed class ClosureTriageCard : UserControl
         _identifierSwitch.Visibility == Visibility.Visible &&
         _identifierSwitch.IsChecked == true;
 
+    /// <summary>是否勾选额外加密上传疑似阻塞文件样本（与识别码开关完全独立，默认关闭）。</summary>
+    public bool IncludeSuspectedSamples =>
+        State == ClosureWaitState.NeedsAction &&
+        _sampleUploadPanel.Visibility == Visibility.Visible &&
+        _sampleUploadSwitch.Visibility == Visibility.Visible &&
+        _sampleUploadSwitch.IsChecked == true &&
+        _selectedSampleCandidates.Count > 0;
+
+    /// <summary>当前已选中待加密上传的疑似阻塞文件本地路径列表（顺序稳定，未勾选时为空）。</summary>
+    public IReadOnlyList<string> SelectedSampleLocalPaths =>
+        IncludeSuspectedSamples
+            ? _selectedSampleCandidates.Select(candidate => candidate.LocalPath).ToArray()
+            : [];
+
     /// <summary>脱敏诊断预览提供委托：入参为是否附识别码，返回与实际外发完全一致的脱敏 JSON。</summary>
     public Func<bool, string>? PreviewProvider { get; set; }
 
@@ -359,7 +454,7 @@ public sealed class ClosureTriageCard : UserControl
     /// <summary>状态二「不再等待」按钮点击时触发。</summary>
     public event EventHandler? CancelWaitRequested;
 
-    /// <summary>切换至状态一（需要处理），每次进入均强制将识别码开关复位为关闭。</summary>
+    /// <summary>切换至状态一（需要处理），每次进入均强制将识别码开关与独立样本上传开关复位为关闭。</summary>
     public void ShowNeedsAction(ClosurePreflightSnapshot snapshot, bool rulesUpdateAvailable = false)
     {
         ArgumentNullException.ThrowIfNull(snapshot);
@@ -371,6 +466,9 @@ public sealed class ClosureTriageCard : UserControl
 
         State = ClosureWaitState.NeedsAction;
         _identifierSwitch.IsChecked = false;
+        _eligibleSampleCandidates = ClosureSampleCollector.ExtractEligibleCandidates(snapshot);
+        _selectedSampleCandidates.Clear();
+        SetSampleSwitchChecked(false);
         _previewText.Text = string.Empty;
         _previewText.Visibility = Visibility.Collapsed;
         _copyFeedbackText.Text = string.Empty;
@@ -391,6 +489,7 @@ public sealed class ClosureTriageCard : UserControl
 
         State = ClosureWaitState.Waiting;
         _identifierSwitch.IsChecked = false;
+        ResetSampleUploadSelection(clearCandidates: true);
         _previewText.Text = string.Empty;
         _previewText.Visibility = Visibility.Collapsed;
         _copyFeedbackText.Text = string.Empty;
@@ -410,6 +509,7 @@ public sealed class ClosureTriageCard : UserControl
 
         State = ClosureWaitState.ReadyToContinue;
         _identifierSwitch.IsChecked = false;
+        ResetSampleUploadSelection(clearCandidates: true);
         _previewText.Text = string.Empty;
         _previewText.Visibility = Visibility.Collapsed;
         _copyFeedbackText.Text = string.Empty;
@@ -429,6 +529,7 @@ public sealed class ClosureTriageCard : UserControl
         _waitRecord = null;
         _addedItems = null;
         _identifierSwitch.IsChecked = false;
+        ResetSampleUploadSelection(clearCandidates: true);
         _previewText.Text = string.Empty;
         _previewText.Visibility = Visibility.Collapsed;
         _copyFeedbackText.Text = string.Empty;
@@ -436,7 +537,7 @@ public sealed class ClosureTriageCard : UserControl
         Visibility = Visibility.Collapsed;
     }
 
-    /// <summary>按当前显示语言即时刷新卡片内全部文本、按钮与无障碍标签。</summary>
+    /// <summary>按当前显示语言即时刷新卡片内全部文本、按钮与无障碍标签，并保留识别码与样本勾选/单删状态。</summary>
     public void RefreshLocalizedTexts()
     {
         if (State == ClosureWaitState.None)
@@ -446,11 +547,30 @@ public sealed class ClosureTriageCard : UserControl
 
         bool preserveChecked = _identifierSwitch.IsChecked == true;
         bool preservePreviewVisible = _previewText.Visibility == Visibility.Visible;
+        bool preserveSampleChecked = _sampleUploadSwitch.IsChecked == true;
+        List<ClosureSampleCandidate> preservedSamples = [.. _selectedSampleCandidates];
+
         ApplyCurrentStateVisuals();
 
         if (State == ClosureWaitState.NeedsAction && _identifierSwitch.Visibility == Visibility.Visible)
         {
             _identifierSwitch.IsChecked = preserveChecked;
+        }
+
+        if (State == ClosureWaitState.NeedsAction && _eligibleSampleCandidates.Count > 0)
+        {
+            _selectedSampleCandidates.Clear();
+            if (preserveSampleChecked && preservedSamples.Count > 0)
+            {
+                _selectedSampleCandidates.AddRange(preservedSamples);
+                SetSampleSwitchChecked(true);
+            }
+            else
+            {
+                SetSampleSwitchChecked(false);
+            }
+
+            RenderSampleUploadSection();
         }
 
         if (State == ClosureWaitState.NeedsAction && preservePreviewVisible)
@@ -530,6 +650,7 @@ public sealed class ClosureTriageCard : UserControl
         _previewSummaryText.Visibility = Visibility.Visible;
         SetButtonLabel(_previewButton, DisplayText.Get("V053.DiagnosticSwitch.PreviewButton"));
         _previewButton.Visibility = Visibility.Visible;
+        RenderSampleUploadSection();
         _diagnosticOptionsPanel.Visibility = Visibility.Visible;
 
         SetButtonLabel(_primaryButton, GetPrimaryActionLabel(PrimaryAction));
@@ -587,6 +708,7 @@ public sealed class ClosureTriageCard : UserControl
         _previewSummaryText.Visibility = Visibility.Collapsed;
         _previewButton.Visibility = Visibility.Collapsed;
         _previewText.Visibility = Visibility.Collapsed;
+        HideSampleUploadVisuals();
         _diagnosticOptionsPanel.Visibility = Visibility.Collapsed;
 
         _primaryButton.Visibility = Visibility.Collapsed;
@@ -648,6 +770,7 @@ public sealed class ClosureTriageCard : UserControl
         _previewSummaryText.Visibility = Visibility.Collapsed;
         _previewButton.Visibility = Visibility.Collapsed;
         _previewText.Visibility = Visibility.Collapsed;
+        HideSampleUploadVisuals();
         _diagnosticOptionsPanel.Visibility = Visibility.Collapsed;
 
         SetButtonLabel(_primaryButton, DisplayText.Get("V053.ClosureWait.Action.Continue"));
@@ -665,6 +788,192 @@ public sealed class ClosureTriageCard : UserControl
         {
             RefreshPreviewText();
         }
+    }
+
+    private void OnSampleUploadSwitchChecked(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSampleSwitchEvents)
+        {
+            return;
+        }
+
+        if (_eligibleSampleCandidates.Count == 0)
+        {
+            SetSampleSwitchChecked(false);
+            RenderSampleUploadSection();
+            return;
+        }
+
+        // 2A 极简全选：每次勾选或删空复位后再次勾选，均恢复全部合格未知阻塞文件。
+        _selectedSampleCandidates.Clear();
+        _selectedSampleCandidates.AddRange(_eligibleSampleCandidates);
+        RenderSampleUploadSection();
+    }
+
+    private void OnSampleUploadSwitchUnchecked(object sender, RoutedEventArgs e)
+    {
+        if (_suppressSampleSwitchEvents)
+        {
+            return;
+        }
+
+        _selectedSampleCandidates.Clear();
+        RenderSampleUploadSection();
+    }
+
+    private void RemoveSelectedSample(string localPath)
+    {
+        int removed = _selectedSampleCandidates.RemoveAll(candidate =>
+            string.Equals(candidate.LocalPath, localPath, StringComparison.OrdinalIgnoreCase));
+        if (removed <= 0)
+        {
+            return;
+        }
+
+        // 删空自动将开关复位未勾选，再次勾选将恢复全选。
+        if (_selectedSampleCandidates.Count == 0)
+        {
+            SetSampleSwitchChecked(false);
+        }
+
+        RenderSampleUploadSection();
+    }
+
+    private void ResetSampleUploadSelection(bool clearCandidates)
+    {
+        if (clearCandidates)
+        {
+            _eligibleSampleCandidates = [];
+        }
+
+        _selectedSampleCandidates.Clear();
+        SetSampleSwitchChecked(false);
+        HideSampleUploadVisuals();
+    }
+
+    private void SetSampleSwitchChecked(bool isChecked)
+    {
+        _suppressSampleSwitchEvents = true;
+        try
+        {
+            _sampleUploadSwitch.IsChecked = isChecked;
+        }
+        finally
+        {
+            _suppressSampleSwitchEvents = false;
+        }
+    }
+
+    private void HideSampleUploadVisuals()
+    {
+        _sampleUploadPanel.Visibility = Visibility.Collapsed;
+        _sampleUploadSwitch.Visibility = Visibility.Collapsed;
+        _sampleListBorder.Visibility = Visibility.Collapsed;
+        _sampleListPanel.Children.Clear();
+    }
+
+    private void RenderSampleUploadSection()
+    {
+        if (State != ClosureWaitState.NeedsAction || _eligibleSampleCandidates.Count == 0)
+        {
+            _selectedSampleCandidates.Clear();
+            SetSampleSwitchChecked(false);
+            HideSampleUploadVisuals();
+            return;
+        }
+
+        bool isChecked = _sampleUploadSwitch.IsChecked == true && _selectedSampleCandidates.Count > 0;
+        if (!isChecked && _sampleUploadSwitch.IsChecked == true)
+        {
+            SetSampleSwitchChecked(false);
+        }
+
+        string switchLabel = isChecked
+            ? DisplayText.Format("V054.Sample.Ui.SwitchLabelSelected", _selectedSampleCandidates.Count, _eligibleSampleCandidates.Count)
+            : DisplayText.Format("V054.Sample.Ui.SwitchLabel", _eligibleSampleCandidates.Count);
+        _sampleUploadSwitch.Content = switchLabel;
+        AutomationProperties.SetName(_sampleUploadSwitch, switchLabel);
+        _sampleUploadSwitch.Visibility = Visibility.Visible;
+
+        _sampleUploadNoticeText.Text = DisplayText.Get("V054.Sample.Ui.PrivacyNotice");
+        _sampleUploadPanel.Visibility = Visibility.Visible;
+
+        _sampleListPanel.Children.Clear();
+        if (!isChecked)
+        {
+            _sampleListBorder.Visibility = Visibility.Collapsed;
+            return;
+        }
+
+        _sampleSelectionCountText.Text = DisplayText.Format(
+            "V054.Sample.Ui.SelectionCount",
+            _selectedSampleCandidates.Count,
+            _eligibleSampleCandidates.Count);
+
+        string removeLabel = DisplayText.Get("V054.Sample.Ui.RemoveButton");
+        foreach (ClosureSampleCandidate candidate in _selectedSampleCandidates)
+        {
+            DockPanel row = new()
+            {
+                Margin = new Thickness(0, 2, 0, 2),
+                LastChildFill = true
+            };
+
+            string candidateLocalPath = candidate.LocalPath;
+            Button removeButton = new()
+            {
+                Content = removeLabel,
+                Margin = new Thickness(8, 0, 0, 0),
+                VerticalAlignment = VerticalAlignment.Center,
+                Tag = candidateLocalPath
+            };
+            ApplyStyleIfFound(removeButton, "SubtleCompactButton");
+            AutomationProperties.SetName(
+                removeButton,
+                DisplayText.Format("V054.Sample.Ui.RemoveItemAutomation", candidate.MaskedPath));
+            removeButton.Click += (_, _) => RemoveSelectedSample(candidateLocalPath);
+            DockPanel.SetDock(removeButton, Dock.Right);
+            row.Children.Add(removeButton);
+
+            TextBlock itemText = new()
+            {
+                Text = DisplayText.Format(
+                    "V054.Sample.Ui.ItemEntry",
+                    candidate.MaskedPath,
+                    FormatSampleFileSize(candidate.FileSizeBytes)),
+                FontFamily = new FontFamily("Consolas, Cascadia Mono, Microsoft YaHei UI"),
+                FontSize = 11,
+                Foreground = BodyTextBrush,
+                TextWrapping = TextWrapping.Wrap,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            row.Children.Add(itemText);
+
+            _sampleListPanel.Children.Add(row);
+        }
+
+        _sampleListBorder.Visibility = Visibility.Visible;
+    }
+
+    /// <summary>以中英文通用的轻量单位格式化样本文件字节大小。</summary>
+    internal static string FormatSampleFileSize(long byteCount)
+    {
+        if (byteCount < 0)
+        {
+            return "0 B";
+        }
+
+        if (byteCount < 1024)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "{0} B", byteCount);
+        }
+
+        if (byteCount < 1024L * 1024L)
+        {
+            return string.Format(CultureInfo.InvariantCulture, "{0:0.#} KB", byteCount / 1024d);
+        }
+
+        return string.Format(CultureInfo.InvariantCulture, "{0:0.##} MB", byteCount / (1024d * 1024d));
     }
 
     private void OnPreviewButtonClick(object sender, RoutedEventArgs e)

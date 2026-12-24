@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using SteamSentinel.Core.Models;
+using SteamSentinel.Core.Remediation;
 using SteamSentinel.Core.Reporting;
 using SteamSentinel.Core.Steam;
 using SteamSentinel.Core.Telemetry;
@@ -46,6 +47,17 @@ public sealed record TicketSubmissionReceipt(
     string LocalArchivePath,
     int CompressedBytes);
 
+/// <summary>L2 加密疑似样本成功上传后的回执与本地脱敏元数据留档信息。</summary>
+public sealed record SampleUploadReceipt(
+    string TicketCode,
+    string SampleCode,
+    int StoredBytes,
+    int ExpiresInDays,
+    string LocalMetaArchivePath,
+    int SampleCount,
+    int TotalRawBytes,
+    IReadOnlyList<SkippedSampleItem> SkippedItems);
+
 /// <summary>L2 Opt-in 匿名脉冲载荷契约。</summary>
 public sealed record PulseSubmissionPayload(
     PulseEventKind EventKind,
@@ -76,11 +88,20 @@ internal sealed partial class CloudTelemetryClient : IDisposable
     /// <summary>与 CloudHub 对齐的单次工单请求体上限（1 MiB）。</summary>
     internal const int MaximumTicketRequestBodyBytes = 1024 * 1024;
 
+    /// <summary>L2 样本上传回执最大响应字节数（64 KiB）。</summary>
+    internal const int MaximumSampleResponseBytes = 64 * 1024;
+
+    /// <summary>与 CloudHub 对齐的单次加密样本信封请求体上限（16 MiB）。</summary>
+    internal const int MaximumSampleRequestBodyBytes = SampleEnvelopeCrypto.MaximumEnvelopeBytes;
+
     /// <summary>L1 获取 PoW 挑战超时（15 秒）。</summary>
     internal static readonly TimeSpan ChallengeTimeout = TimeSpan.FromSeconds(15);
 
     /// <summary>L1 上传加密工单超时（30 秒）。</summary>
     internal static readonly TimeSpan TicketSubmitTimeout = TimeSpan.FromSeconds(30);
+
+    /// <summary>L2 上传加密疑似样本超时（60 秒）。</summary>
+    internal static readonly TimeSpan SampleUploadTimeout = TimeSpan.FromSeconds(60);
 
     /// <summary>L2 匿名脉冲超时（5 秒，超时或异常一律静默返回 false）。</summary>
     internal static readonly TimeSpan PulseTimeout = TimeSpan.FromSeconds(5);
@@ -91,6 +112,14 @@ internal sealed partial class CloudTelemetryClient : IDisposable
         PropertyNameCaseInsensitive = false,
         DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
         WriteIndented = false,
+        MaxDepth = 16
+    };
+
+    private static readonly JsonSerializerOptions SampleMetaArchiveJsonOptions = new()
+    {
+        PropertyNamingPolicy = JsonNamingPolicy.CamelCase,
+        DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+        WriteIndented = true,
         MaxDepth = 16
     };
 
@@ -276,6 +305,116 @@ internal sealed partial class CloudTelemetryClient : IDisposable
             created.ExpiresInDays,
             archivePath,
             compressedBytes);
+    }
+
+    /// <summary>
+    /// 完成 L2 加密疑似阻塞样本上传全流程：离线模式严格拒发 -> 校验工单短码 ->
+    /// ClosureSampleCollector 安全只读采集与 SSSMPL1 混合加密 -> 拉取 PoW 挑战 -> 求解 MicroPow ->
+    /// POST /v1/samples 二进制上传 -> 校验回执并将脱敏元数据原子留档至 SentTickets\&lt;ticketCode&gt;.sample.json。
+    /// </summary>
+    public async Task<SampleUploadReceipt> UploadClosureSamplesAsync(
+        NetworkSettings settings,
+        string ticketCode,
+        ClosurePreflightSnapshot snapshot,
+        IReadOnlyList<string> selectedLocalPaths,
+        CancellationToken cancellationToken = default)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        ArgumentNullException.ThrowIfNull(settings);
+        ArgumentNullException.ThrowIfNull(snapshot);
+        ArgumentNullException.ThrowIfNull(selectedLocalPaths);
+
+        if (settings.UpdateMode == NetworkUpdateMode.OfflineManualOnly)
+        {
+            throw new InvalidOperationException(DisplayText.Get("V054.Sample.OfflineBlocked"));
+        }
+
+        string normalizedTicketCode = (ticketCode ?? string.Empty).Trim().ToUpperInvariant();
+        if (!TicketCodeRegex().IsMatch(normalizedTicketCode))
+        {
+            throw new ArgumentException(DisplayText.Get("V054.Sample.InvalidTicketCode"), nameof(ticketCode));
+        }
+
+        if (selectedLocalPaths.Count == 0)
+        {
+            throw new ArgumentException(DisplayText.Get("V054.Sample.NoneSelected"), nameof(selectedLocalPaths));
+        }
+
+        NetworkSettings normalized = NetworkSettingsStore.ValidateAndNormalize(settings);
+        _ = NetworkSettingsStore.TryNormalizeServiceBaseUrl(normalized.ServiceBaseUrl, out string baseUrlText, out bool isLoopbackHttp);
+        Uri baseUri = NetworkSettingsStore.BuildBaseServiceUri(baseUrlText);
+
+        SampleCollectionResult collected = await ClosureSampleCollector.CollectAndEncryptAsync(
+            snapshot,
+            selectedLocalPaths,
+            normalizedTicketCode,
+            _appVersion,
+            _diagnosticPublicKeyOverride,
+            _diagnosticKeyIdOverride,
+            cancellationToken).ConfigureAwait(false);
+
+        if (collected.EnvelopeBytes is null ||
+            collected.EnvelopeBytes.Length == 0 ||
+            collected.EnvelopeBytes.Length > MaximumSampleRequestBodyBytes)
+        {
+            throw new InvalidDataException(
+                DisplayText.Format("V054.Sample.Error.PayloadTooLarge", MaximumSampleRequestBodyBytes / (1024 * 1024)));
+        }
+
+        Uri challengeUri = NetworkSettingsStore.ValidateAndResolveRemoteUri(
+            baseUri,
+            "v1/tickets/challenge",
+            allowLoopbackHttp: isLoopbackHttp);
+
+        ChallengeResponse challengeResponse = await RequestChallengeAsync(challengeUri, cancellationToken)
+            .ConfigureAwait(false);
+
+        string powNonce = await Task.Run(
+            () => MicroPow.Solve(challengeResponse.Challenge, challengeResponse.DifficultyBits, cancellationToken),
+            cancellationToken).ConfigureAwait(false);
+
+        Uri samplesUri = NetworkSettingsStore.ValidateAndResolveRemoteUri(
+            baseUri,
+            "v1/samples",
+            allowLoopbackHttp: isLoopbackHttp);
+
+        SampleCreatedResponse created = await PostSamplesAsync(
+            samplesUri,
+            challengeResponse.Challenge,
+            powNonce,
+            normalizedTicketCode,
+            collected.EnvelopeBytes,
+            cancellationToken).ConfigureAwait(false);
+
+        if (string.IsNullOrWhiteSpace(created.TicketCode) ||
+            !TicketCodeRegex().IsMatch(created.TicketCode.Trim()) ||
+            !string.Equals(created.TicketCode.Trim(), normalizedTicketCode, StringComparison.OrdinalIgnoreCase) ||
+            string.IsNullOrWhiteSpace(created.SampleCode) ||
+            !TicketCodeRegex().IsMatch(created.SampleCode.Trim()) ||
+            created.StoredBytes <= 0 ||
+            created.ExpiresInDays <= 0)
+        {
+            throw new InvalidDataException(DisplayText.Get("V054.Sample.Error.InvalidResponse"));
+        }
+
+        string sampleCode = created.SampleCode.Trim().ToUpperInvariant();
+        string localMetaArchivePath = await ArchiveSampleMetadataAsync(
+            normalizedTicketCode,
+            sampleCode,
+            created.StoredBytes,
+            created.ExpiresInDays,
+            collected,
+            cancellationToken).ConfigureAwait(false);
+
+        return new SampleUploadReceipt(
+            TicketCode: normalizedTicketCode,
+            SampleCode: sampleCode,
+            StoredBytes: created.StoredBytes,
+            ExpiresInDays: created.ExpiresInDays,
+            LocalMetaArchivePath: localMetaArchivePath,
+            SampleCount: collected.Manifest.Samples.Count,
+            TotalRawBytes: collected.TotalRawBytes,
+            SkippedItems: collected.SkippedItems);
     }
 
     /// <summary>构造绝不含任何文件路径的无路径故障原因码脉冲载荷。</summary>
@@ -602,6 +741,130 @@ internal sealed partial class CloudTelemetryClient : IDisposable
 
         TicketCreatedResponse? created = JsonSerializer.Deserialize<TicketCreatedResponse>(responseBytes, ResponseJsonOptions);
         return created ?? throw new InvalidDataException(DisplayText.Get("V050.Ticket.InvalidTicketCode"));
+    }
+
+    private async Task<SampleCreatedResponse> PostSamplesAsync(
+        Uri samplesUri,
+        string challenge,
+        string powNonce,
+        string ticketCode,
+        byte[] envelopeBytes,
+        CancellationToken cancellationToken)
+    {
+        using CancellationTokenSource timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        timeoutCts.CancelAfter(SampleUploadTimeout);
+
+        using HttpRequestMessage request = new(HttpMethod.Post, samplesUri)
+        {
+            Content = new ByteArrayContent(envelopeBytes)
+        };
+        request.Content.Headers.ContentType = new System.Net.Http.Headers.MediaTypeHeaderValue("application/octet-stream");
+        request.Headers.Add("X-SS-Challenge", challenge);
+        request.Headers.Add("X-SS-Nonce", powNonce);
+        request.Headers.Add("X-SS-Ticket-Code", ticketCode);
+
+        using HttpResponseMessage response = await _httpClient.SendAsync(
+            request,
+            HttpCompletionOption.ResponseHeadersRead,
+            timeoutCts.Token).ConfigureAwait(false);
+
+        byte[] responseBytes = await ReadBoundedResponseAsync(response, MaximumSampleResponseBytes, timeoutCts.Token)
+            .ConfigureAwait(false);
+
+        if (!response.IsSuccessStatusCode)
+        {
+            string message = response.StatusCode switch
+            {
+                HttpStatusCode.NotFound => DisplayText.Get("V054.Sample.Error.TicketNotFound"),
+                HttpStatusCode.Conflict => DisplayText.Get("V054.Sample.Error.AlreadyUploaded"),
+                HttpStatusCode.RequestEntityTooLarge => DisplayText.Format(
+                    "V054.Sample.Error.PayloadTooLarge",
+                    MaximumSampleRequestBodyBytes / (1024 * 1024)),
+                HttpStatusCode.TooManyRequests => DisplayText.Get("V054.Sample.Error.RateLimited"),
+                HttpStatusCode.InsufficientStorage => DisplayText.Get("V054.Sample.Error.StorageFull"),
+                _ => DisplayText.Format(
+                    "V054.Sample.Error.UploadFailed",
+                    (int)response.StatusCode,
+                    TryReadErrorCode(responseBytes) ?? response.ReasonPhrase ?? string.Empty)
+            };
+            throw new HttpRequestException(message, null, response.StatusCode);
+        }
+
+        SampleCreatedResponse? created = JsonSerializer.Deserialize<SampleCreatedResponse>(responseBytes, ResponseJsonOptions);
+        return created ?? throw new InvalidDataException(DisplayText.Get("V054.Sample.Error.InvalidResponse"));
+    }
+
+    private async Task<string> ArchiveSampleMetadataAsync(
+        string ticketCode,
+        string sampleCode,
+        int storedBytes,
+        int expiresInDays,
+        SampleCollectionResult collected,
+        CancellationToken cancellationToken)
+    {
+        string safeDir = NetworkSettingsStore.EnsureSafeLocalDirectory(_sentTicketsDirectory);
+        string archivePath = Path.Combine(safeDir, ticketCode + ".sample.json");
+        string tempPath = Path.Combine(safeDir, $".{ticketCode}.sample.{Guid.NewGuid():N}.tmp");
+
+        SampleMetaArchiveRecord metadata = new(
+            SchemaVersion: 1,
+            TicketCode: ticketCode,
+            SampleCode: sampleCode,
+            StoredBytes: storedBytes,
+            ExpiresInDays: expiresInDays,
+            UploadedAtUtc: DateTimeOffset.UtcNow,
+            AppVersion: collected.Manifest.AppVersion,
+            SampleCount: collected.Manifest.Samples.Count,
+            TotalRawBytes: collected.TotalRawBytes,
+            Samples: collected.Manifest.Samples
+                .Select(entry => new SampleMetaArchiveEntry(
+                    EntryName: entry.EntryName,
+                    Sha256: entry.Sha256,
+                    SizeBytes: entry.SizeBytes,
+                    MaskedPath: SteamAlertClosurePreflight.FormatMaskedDisplayPath(entry.MaskedPath),
+                    SanitizedFileName: SteamAlertClosurePreflight.SanitizeDisplayFileName(entry.SanitizedFileName),
+                    ClosureReason: entry.ClosureReason,
+                    ClosureErrorCode: entry.ClosureErrorCode,
+                    ManagedCodeFingerprint: entry.ManagedCodeFingerprint))
+                .ToArray(),
+            SkippedItems: collected.SkippedItems
+                .Select(skipped => new SampleMetaArchiveSkippedItem(
+                    MaskedPath: SteamAlertClosurePreflight.FormatMaskedDisplayPath(skipped.MaskedPath),
+                    Reason: skipped.Reason.ToString()))
+                .ToArray());
+
+        byte[] metadataBytes = JsonSerializer.SerializeToUtf8Bytes(metadata, SampleMetaArchiveJsonOptions);
+
+        try
+        {
+            await using (FileStream stream = new(
+                tempPath,
+                FileMode.CreateNew,
+                FileAccess.Write,
+                FileShare.None,
+                bufferSize: 16 * 1024,
+                useAsync: true))
+            {
+                await stream.WriteAsync(metadataBytes, cancellationToken).ConfigureAwait(false);
+                await stream.FlushAsync(cancellationToken).ConfigureAwait(false);
+                stream.Flush(flushToDisk: true);
+            }
+
+            if (Validation.IsRedirectingReparsePoint(archivePath))
+            {
+                throw new IOException(DisplayText.Format("V050.Network.UnsafeLocalPath", archivePath));
+            }
+
+            File.Move(tempPath, archivePath, overwrite: true);
+            return archivePath;
+        }
+        finally
+        {
+            if (File.Exists(tempPath))
+            {
+                File.Delete(tempPath);
+            }
+        }
     }
 
     private async Task<string> ArchiveSanitizedPlaintextAsync(
@@ -988,6 +1251,39 @@ internal sealed partial class CloudTelemetryClient : IDisposable
     private sealed record TicketCreatedResponse(
         string? TicketCode,
         int ExpiresInDays);
+
+    private sealed record SampleCreatedResponse(
+        string? TicketCode,
+        string? SampleCode,
+        int StoredBytes,
+        int ExpiresInDays);
+
+    private sealed record SampleMetaArchiveRecord(
+        int SchemaVersion,
+        string TicketCode,
+        string SampleCode,
+        int StoredBytes,
+        int ExpiresInDays,
+        DateTimeOffset UploadedAtUtc,
+        string AppVersion,
+        int SampleCount,
+        int TotalRawBytes,
+        IReadOnlyList<SampleMetaArchiveEntry> Samples,
+        IReadOnlyList<SampleMetaArchiveSkippedItem> SkippedItems);
+
+    private sealed record SampleMetaArchiveEntry(
+        string EntryName,
+        string Sha256,
+        long SizeBytes,
+        string MaskedPath,
+        string SanitizedFileName,
+        string ClosureReason,
+        string ClosureErrorCode,
+        string? ManagedCodeFingerprint);
+
+    private sealed record SampleMetaArchiveSkippedItem(
+        string MaskedPath,
+        string Reason);
 
     private sealed record TicketWireRequest(
         [property: JsonPropertyName("challenge")] string Challenge,

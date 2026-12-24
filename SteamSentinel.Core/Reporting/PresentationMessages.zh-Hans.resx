@@ -12485,4 +12485,28 @@ DER SHA-256：{3}
   <data name="V053.ClosureWait.Resolution.FileGone" xml:space="preserve"><value>该阻塞文件已不存在。点击「继续清理」将重新扫描并继续处理剩余项。</value></data>
   <data name="V053.ClosureWait.AddedItemsHeader" xml:space="preserve"><value>本次新增纳入清理的确认项：{0}</value></data>
   <data name="V053.ClosureWait.ReadyHint" xml:space="preserve"><value>点击「继续清理」将按最新规则重新扫描并保留原有勾选意向。</value></data>
+  <data name="V054.Sample.OfflineBlocked" xml:space="preserve"><value>当前处于离线或仅手动模式，已禁止上传加密样本。</value></data>
+  <data name="V054.Sample.InvalidTicketCode" xml:space="preserve"><value>上传加密样本前必须先获得有效的诊断工单短码。</value></data>
+  <data name="V054.Sample.NoneSelected" xml:space="preserve"><value>请至少保留一个合格的疑似阻塞文件后再上传样本。</value></data>
+  <data name="V054.Sample.Error.TicketNotFound" xml:space="preserve"><value>服务端未找到对应的诊断工单短码（HTTP 404），请确认诊断码有效且未过期。</value></data>
+  <data name="V054.Sample.Error.AlreadyUploaded" xml:space="preserve"><value>该诊断码已绑定过加密样本包，每张工单仅支持上传一次样本（HTTP 409）。</value></data>
+  <data name="V054.Sample.Error.PayloadTooLarge" xml:space="preserve"><value>加密样本包体积超过服务端 {0} MiB 上限（HTTP 413）。</value></data>
+  <data name="V054.Sample.Error.RateLimited" xml:space="preserve"><value>样本上传触发频率限制，请稍后再试（HTTP 429）。</value></data>
+  <data name="V054.Sample.Error.StorageFull" xml:space="preserve"><value>服务端样本接收容量暂时已满；诊断码本身依然有效，请稍后重试上传样本（HTTP 507）。</value></data>
+  <data name="V054.Sample.Error.UploadFailed" xml:space="preserve"><value>加密样本上传失败（HTTP {0}）：{1}</value></data>
+  <data name="V054.Sample.Error.InvalidResponse" xml:space="preserve"><value>服务端返回的样本上传回执格式无效。</value></data>
+  <data name="V054.Sample.Ui.SwitchLabel" xml:space="preserve"><value>同时加密上传疑似阻塞文件样本（共 {0} 个，默认关闭）</value></data>
+  <data name="V054.Sample.Ui.SwitchLabelSelected" xml:space="preserve"><value>同时加密上传疑似阻塞文件样本（已选 {0}/{1} 个）</value></data>
+  <data name="V054.Sample.Ui.PrivacyNotice" xml:space="preserve"><value>默认关闭且独立于诊断信息；加密样本在服务端 7 天后自动销毁，本地不留存明文样本。</value></data>
+  <data name="V054.Sample.Ui.SelectionCount" xml:space="preserve"><value>已选 {0} / {1} 个文件随诊断码加密上传（可移除不想上传的单个文件）：</value></data>
+  <data name="V054.Sample.Ui.ItemEntry" xml:space="preserve"><value>{0}（{1}）</value></data>
+  <data name="V054.Sample.Ui.RemoveButton" xml:space="preserve"><value>移除</value></data>
+  <data name="V054.Sample.Ui.RemoveItemAutomation" xml:space="preserve"><value>从样本上传列表中移除 {0}</value></data>
+  <data name="V054.Sample.Ui.Uploading" xml:space="preserve"><value>诊断码已生成，正在加密并上传已选疑似样本...</value></data>
+  <data name="V054.Sample.Ui.UploadSucceeded" xml:space="preserve"><value>加密样本上传成功（共 {0} 个文件，服务端 {1} 天后自动销毁）。</value></data>
+  <data name="V054.Sample.Ui.UploadSucceededWithSkipped" xml:space="preserve"><value>加密样本上传完成（已上传 {0} 个，跳过 {1} 个；服务端 {2} 天后自动销毁）。</value></data>
+  <data name="V054.Sample.Ui.MetaArchivePath" xml:space="preserve"><value>本地脱敏样本回执留档：{0}</value></data>
+  <data name="V054.Sample.Ui.PartialFailure" xml:space="preserve"><value>上方诊断码已提交成功且继续有效，但加密样本上传未成功：{0}</value></data>
+  <data name="V054.Sample.Ui.RetryButton" xml:space="preserve"><value>重试上传样本</value></data>
+  <data name="V054.Sample.Ui.UploadCancelled" xml:space="preserve"><value>已取消本次样本上传。</value></data>
 </root>

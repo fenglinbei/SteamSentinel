@@ -451,6 +451,42 @@ public partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// 构造用于闭合分流卡片的加密诊断与可选样本上传对话窗口，
+    /// 将卡片上的识别码开关与 2A 独立样本勾选状态完整透传至弹窗。
+    /// </summary>
+    internal DiagnosticTicketDialog CreateClosureDiagnosticTicketDialog(
+        Action<string>? copyToClipboard = null,
+        Func<string, string, Window?>? previewWindowFactory = null,
+        ClosurePreflightSnapshot? closurePreflight = null,
+        bool? includeBlockerIdentifiers = null,
+        bool? allowBlockerIdentifierToggle = null,
+        bool? includeSuspectedSamples = null,
+        IReadOnlyList<string>? selectedSampleLocalPaths = null)
+    {
+        ClosurePreflightSnapshot? effectiveClosure = closurePreflight ?? _activeClosurePreflight;
+        bool effectiveIncludeIdentifiers = includeBlockerIdentifiers ?? (this.ClosureTriageCard?.IncludeBlockerIdentifiers == true);
+        bool effectiveAllowToggle = allowBlockerIdentifierToggle ??
+            (effectiveClosure is { Blockers.Count: > 0 } snap &&
+             !snap.Blockers.All(b => b.Reason == ClosureBlockReason.ReparsePointRejected));
+        bool effectiveIncludeSamples = includeSuspectedSamples ?? (this.ClosureTriageCard?.IncludeSuspectedSamples == true);
+        IReadOnlyList<string>? effectiveSelectedSamplePaths = selectedSampleLocalPaths ??
+            (effectiveIncludeSamples ? this.ClosureTriageCard?.SelectedSampleLocalPaths : null);
+
+        CloudTelemetryClient telemetryClient = GetOrCreateCloudTelemetryClient();
+        return new DiagnosticTicketDialog(
+            telemetryClient,
+            () => NetworkSettingsStore.Read(_networkSettingsPath).Settings,
+            note => BuildDiagnosticTelemetryInput(note, effectiveClosure, effectiveIncludeIdentifiers),
+            copyToClipboard,
+            previewWindowFactory,
+            effectiveClosure,
+            effectiveIncludeIdentifiers,
+            effectiveAllowToggle,
+            effectiveIncludeSamples,
+            effectiveSelectedSamplePaths);
+    }
+
     private void OpenClosureDiagnosticTicketDialog()
     {
         if (_busy || _windowClosed)
@@ -458,17 +494,12 @@ public partial class MainWindow
             return;
         }
 
-        bool includeIdentifiers = this.ClosureTriageCard?.IncludeBlockerIdentifiers == true;
-        bool allowToggle = _activeClosurePreflight is { Blockers.Count: > 0 } snap &&
-                           !snap.Blockers.All(b => b.Reason == ClosureBlockReason.ReparsePointRejected);
-
-        DiagnosticTicketDialog dialog = CreateDiagnosticTicketDialog(
-            closurePreflight: _activeClosurePreflight,
-            includeBlockerIdentifiers: includeIdentifiers,
-            allowBlockerIdentifierToggle: allowToggle);
+        DiagnosticTicketDialog dialog = CreateClosureDiagnosticTicketDialog();
         dialog.Owner = this;
         dialog.ShowDialog();
 
+        // 只要 L1 诊断工单成功（dialog.LastReceipt 非空），即照常进入 1A 跨重启等待，
+        // 绝不受 L2 样本上传未勾选或部分失败阻塞。
         if (dialog.LastReceipt is { } receipt &&
             _activeClosurePreflight is { Blockers.Count: > 0 } currentSnapshot &&
             currentSnapshot.Blockers.All(b => b.Reason == ClosureBlockReason.UnknownPayload))
