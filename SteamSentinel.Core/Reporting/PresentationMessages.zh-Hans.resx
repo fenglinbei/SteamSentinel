@@ -12510,7 +12510,7 @@ DER SHA-256：{3}
   <data name="V054.Sample.Ui.RetryButton" xml:space="preserve"><value>重试上传样本</value></data>
   <data name="V054.Sample.Ui.UploadCancelled" xml:space="preserve"><value>已取消本次样本上传。</value></data>
   <data name="V054.Sample.AllSkipped" xml:space="preserve"><value>没有可上传的合格疑似样本（{0}）。</value></data>
-  <data name="V054.Sample.Error.RouteUnavailable" xml:space="preserve"><value>服务端暂未开启加密样本接收通道（HTTP 404），请确认服务端已升级。</value></data>
+  <data name="V054.Sample.Error.RouteUnavailable" xml:space="preserve"><value>服务端暂未开启加密样本接收通道（HTTP 404），请稍后重试。</value></data>
   <data name="V054.Sample.Error.Timeout" xml:space="preserve"><value>加密样本上传超时；上方诊断码仍然有效，请稍后重试上传样本。</value></data>
   <data name="V054.Sample.Ui.AlreadyExistsOnServer" xml:space="preserve"><value>服务端已绑定该诊断码对应的加密样本包，无需重复上传。</value></data>
 </root>

@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.4] - 2026-12-24
+
+- **`SSSMPL1` 端到端加密样本信封与安全采集（`SampleUploadModels` / `SampleEnvelopeCrypto` / `ClosureSampleCollector`）**：
+  - 新增 `SSSMPL1\0` 二进制混合加密信封（Big-Endian 头、RSA-4096 OAEP-SHA256 封装随机 DEK、AES-256-GCM 绑定 `AAD=[0..44+W)||[60+W..64+W)`、`Brotli` Optimal 压缩、`16 MiB` 封包上限、`32 MiB` 单次有界解压防炸弹与敏感缓冲 `ZeroMemory` 清零），复用内置诊断接收公钥证书固定指纹；
+  - `ClosureSampleCollector` 仅放行 `ClosureBlockReason.UnknownPayload` 且位于快照合格集合内的本地安全文件（单文件 `<= 16 MiB`、最多 5 个、总原始字节 `<= 24 MiB`），采用原生 `CreateFileW` + `FILE_FLAG_OPEN_REPARSE_POINT` 同句柄核验 `FILE_TYPE_DISK`、非重解析点/非目录、`GetFinalPathNameByHandleW` 与祖先重解析点，遇共享冲突时有界回退并二次重读比对 SHA-256 防撕裂；内存构建无压缩 ZIP（仅含 `manifest.json` 与 `files/NN.bin`），未知 `cs_*` 与原始路径/用户名/SteamID/邮箱零泄露，全跳过异常绑定双语资源 `V054.Sample.AllSkipped`。
+- **2A 独立开关极简全选/单删 UI 与 L1+L2 降级重试（`CloudTelemetryClient` / `ClosureTriageCard` / `DiagnosticTicketDialog` / `MainWindow.ClosureTriage`）**：
+  - `ClosureTriageCard` 与 `DiagnosticTicketDialog` 新增默认关闭、独立于识别码开关的疑似阻塞样本上传开关（仅存在合格项时可见，四状态入口强制复位；勾选即全选、可逐项移除、删空自动复位、再勾恢复全选，零 L3 离线导包/保存本地/打开位置按钮）；
+  - `CloudTelemetryClient.UploadClosureSamplesAsync` 支持离线拒发（弹窗同步自动禁用开关并提示 `V054.Sample.OfflineBlocked`）、`240s` 双语超时、`404` 区分 `ticket_not_found` 与 `RouteUnavailable`、`201` 后本地脱敏 `.sample.json` 留档失败容错不推翻成功回执；L2 失败保留 `LastReceipt` 诊断码并支持仅补传样本重试，遇 `409` 进入已绑定终态且隐藏重试按钮（修复 `SetUiBusy(false)` 重置禁用态）。
+- **`CloudHub` `/v1/samples` 服务端通道、7 天短留存与管理员安全取样（`cloud/SteamSentinel.CloudHub` / `scripts/fetch-sample.ps1`）**：
+  - Kestrel 全局维持 `1 MiB` 上限，仅 `POST /v1/samples` 放宽至 `16 MiB` 并钳制 `MemoryStream` 初始预分配至 `64 KiB`；校验单值头、`X-SS-Ticket-Code`（64 字符上限后交 `IsValidTicketCode`）、MicroPow、工单存在性（`404`）、唯一绑定（`409`）、独立 IP 哈希限流（`3/h`）与 `512 MiB` 总容量熔断（`507`），原子落盘成功后才扣减配额；`RetentionCleanupService` 自动清理超过 7 天的 `*.sssmpl` 与陈旧 `.tmp-*`；管理员回环 `/admin/v1/samples*` 公网屏蔽并返回 `404`；
+  - Nginx 配置补充 `/v1/samples`（`17m`、`limit_conn_status 429`、`error_log /dev/null`）并将 `/v1/tickets` 改用 `error_log /dev/null;` 消除含 IP 告警及 HTTP/2 并发内存放大；
+  - 新增 `scripts/fetch-sample.ps1`（严格 `127.0.0.1` 回环、`Get-Command` 绝对路径、`CreateNoWindow`、`curl` 慢速保护、`chcp 65001` stdin UTF-8 BOM 剥离），默认仅打印二次脱敏清单，严禁裸写明文恶意文件，仅显式 `-ExportEncryptedArchivePath` 导出并回读验真 `SSARCH1` 加密归档且强制归档后才允许 `-DeleteAfterFetch`。
+- **文案同步与全量自检门禁更新**：
+  - 更新主窗口页脚 `Ui.Xaml.MainWindow.123` 与 `docs/THREAT-MODEL.md` 口径为“默认不上传数据 / 默认不上传样本”，新增 28 组成对 `V054.Sample.*` 中英双语资源键（4234 对零新增错误）；
+  - 升级中央版本至 `0.5.4`，新增 `V054SampleCore` 与 `V054SampleUiAndClient` 自检套件，全量提权自检门禁基线由 `4570` 更新至 **4618** 项（通过两轮异构交叉安全复审并双 `SIGN-OFF: YES`）。
+
 ## [0.5.3] - 2026-12-23
 
 - **规则库升级至 `2026.12.23.1`（覆盖 `DeskMateHost v2.6.73` 新样本与 `RESIDENT` 角色映射）**：
