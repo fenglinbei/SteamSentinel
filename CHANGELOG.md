@@ -1,5 +1,22 @@
 # Changelog
 
+## [0.5.3] - 2026-12-23
+
+- **规则库升级至 `2026.12.23.1`（覆盖 `DeskMateHost v2.6.73` 新样本与 `RESIDENT` 角色映射）**：
+  - 在 `SteamSentinel.Core/Rules/default-rules.json` 新增 `STEAMALERT-RESIDENT-20261213`（`DeskMateResident.exe`，SHA-256 `11A80486...`）与 `STEAMALERT-CORE-20261213`（`SteamAlertCore.dll`，SHA-256 `A574F8D2...`）精确恶意哈希规则；
+  - 新增声明式家族 `STEAMALERT-DESKMATE-20261213`（含 `%LOCALAPPDATA%\DeskMate`、`%APPDATA%\DeskMate` 驻留目录模板与 `STEAMALERT-RESIDENT-20261213 -> RESIDENT` 角色映射），补齐对应中英双语资源。
+- **处置前闭合预检与单卡片极简排障（`ClosurePreflightEvaluator` / `ClosureTriageCard` / `MainWindow.Remediation`）**：
+  - 将原生闭合失败细分为可处理状态，在处置前通过单卡片引导用户完成阻断处理与受限文件定位；
+  - 新增 `PendingClosureWaitStore` 实现跨重启等待续传（纯语法校验、128 KiB 读取上限、损坏状态容错与安全清理）。
+- **闭合与复活阻断安全强化（`BrokerSteamAlertClosure` / `BrokerSteamAlertWatchdog` / `BrokerBoundActions` / `ShortcutInspector` / `TelemetrySanitizer`）**：
+  - 修复 `duringExecution` 阶段同哈希复活场景阻断漏洞，新增看门狗前驱闭合异常 `WatchdogPredecessorClosureException` 整批熔断，并完善 `systray.exe` 权限分流与移除不安全回退兜底；
+  - 完善 `.lnk` 快捷方式 `VolumeID` / `ConsoleDataBlock` / `TrackerDataBlock` / `ConsoleFE` / `IconEnvironment` 全尺寸规范校验；
+  - 增强 `TelemetrySanitizer` 对带空格/句末标点 `cs_*` 路径与通用邮箱模式的脱敏；
+  - 新增仅离线聚类用途的 `ManagedCodeFingerprint` 基础设施（零生产处置调用）。
+- **中央版本升级至 `0.5.3` 与全量自检门禁更新**：
+  - 同步 `Directory.Build.props`、各清单文件、`installer/SteamSentinel.iss`、`CloudTelemetryClient` 与 `V0117ReleaseTests` 至 `0.5.3`；
+  - 新增 `V053` 全套回归断言（57 项），全量提权自检门禁基线由 `4513` 更新至 **4570** 项。
+
 ## [0.5.2] - 2026-12-19
 
 - **PE 扩展名不符（`CONTENT-EXTENSION-MISMATCH`）按伪装意图精细分级降噪（`FileTypeDetector` / `ContentScanner.Containers`）**：
