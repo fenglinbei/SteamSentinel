@@ -25,7 +25,7 @@
       safe local fallback is deliberately unattributed rather than pretending
       that an arbitrary working tree came from a particular commit.
     -->
-    <VersionPrefix>0.5.4</VersionPrefix>
+    <VersionPrefix>0.5.5</VersionPrefix>
     <SteamSentinelMinimumSelfTests>4618</SteamSentinelMinimumSelfTests>
     <Version>$(VersionPrefix)</Version>
     <AssemblyVersion>$(VersionPrefix).0</AssemblyVersion>

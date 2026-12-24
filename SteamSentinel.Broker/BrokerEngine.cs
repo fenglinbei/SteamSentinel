@@ -626,32 +626,118 @@ internal sealed partial class BrokerEngine
     private async Task<MessageText> BlockDomainsAsync(RemediationAction action, CancellationToken cancellationToken)
     {
         string hosts = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "drivers", "etc", "hosts");
-        string original = File.Exists(hosts) ? await File.ReadAllTextAsync(hosts, cancellationToken) : string.Empty;
-        string marker = _result.IncidentId.ToString("N");
-        if (original.Contains($"# SteamSentinel BEGIN {marker}", StringComparison.Ordinal)) return MessageText.Create("Backend.Broker.BrokerEngine.BlockDomainsAsync.01");
-
-        List<string> domains = action.Domains.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
-        StringBuilder addition = new();
-        if (original.Length > 0 && !original.EndsWith('\n')) addition.AppendLine();
-        addition.AppendLine($"# SteamSentinel BEGIN {marker}");
-        foreach (string domain in domains)
-        {
-            addition.AppendLine($"0.0.0.0 {domain}");
-            addition.AppendLine($":: {domain}");
-        }
-        addition.AppendLine($"# SteamSentinel END {marker}");
-
-        _manifest.Records.Add(new QuarantineRecord
-        {
-            ActionId = action.ActionId,
-            Type = action.Type,
-            OriginalTarget = hosts,
-            HostsDomains = domains
-        });
-        await PersistManifestAsync(cancellationToken);
-        await File.AppendAllTextAsync(hosts, addition.ToString(), new UTF8Encoding(false), cancellationToken);
-        return MessageText.Create("Backend.Broker.BrokerEngine.BlockDomainsAsync.02", (domains.Count));
+        return await BlockDomainsInHostsFileAsync(
+            hosts,
+            _result.IncidentId,
+            action.Domains,
+            async domains =>
+            {
+                _manifest.Records.Add(new QuarantineRecord
+                {
+                    ActionId = action.ActionId,
+                    Type = action.Type,
+                    OriginalTarget = hosts,
+                    HostsDomains = domains
+                });
+                await PersistManifestAsync(cancellationToken);
+            },
+            cancellationToken);
     }
+
+    /// <summary>
+    /// 在指定 hosts 文件中幂等追加 C2 屏蔽段，支持临时清除并恢复 ReadOnly 属性；
+    /// 重解析点校验始终置于异常包装之前，避免伪装成“安全软件锁定”。
+    /// </summary>
+    internal static async Task<MessageText> BlockDomainsInHostsFileAsync(
+        string hostsPath,
+        Guid incidentId,
+        IReadOnlyList<string> rawDomains,
+        Func<List<string>, Task> recordBeforeWrite,
+        CancellationToken cancellationToken)
+    {
+        EnsureHostsPathNotReparsePoint(hostsPath);
+        string marker = incidentId.ToString("N");
+        List<string> domains = rawDomains.Distinct(StringComparer.OrdinalIgnoreCase).ToList();
+
+        try
+        {
+            string original = File.Exists(hostsPath) ? await File.ReadAllTextAsync(hostsPath, cancellationToken) : string.Empty;
+            if (original.Contains($"# SteamSentinel BEGIN {marker}", StringComparison.Ordinal))
+                return MessageText.Create("Backend.Broker.BrokerEngine.BlockDomainsAsync.01");
+
+            StringBuilder addition = new();
+            if (original.Length > 0 && !original.EndsWith('\n')) addition.AppendLine();
+            addition.AppendLine($"# SteamSentinel BEGIN {marker}");
+            foreach (string domain in domains)
+            {
+                addition.AppendLine($"0.0.0.0 {domain}");
+                addition.AppendLine($":: {domain}");
+            }
+            addition.AppendLine($"# SteamSentinel END {marker}");
+
+            await recordBeforeWrite(domains);
+            await AppendHostsBlockAsync(hostsPath, addition.ToString(), cancellationToken);
+            return MessageText.Create("Backend.Broker.BrokerEngine.BlockDomainsAsync.02", (domains.Count));
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw CreateHostsAccessDeniedException(ex);
+        }
+    }
+
+    internal static async Task AppendHostsBlockAsync(string hostsPath, string addition, CancellationToken cancellationToken)
+    {
+        EnsureHostsPathNotReparsePoint(hostsPath);
+        bool restoreReadOnly = false;
+        try
+        {
+            restoreReadOnly = ClearReadOnlyAttributeIfSet(hostsPath);
+            await File.AppendAllTextAsync(hostsPath, addition, new UTF8Encoding(false), cancellationToken);
+        }
+        catch (UnauthorizedAccessException ex)
+        {
+            throw CreateHostsAccessDeniedException(ex);
+        }
+        finally
+        {
+            if (restoreReadOnly) RestoreReadOnlyAttributeBestEffort(hostsPath);
+        }
+    }
+
+    private static void EnsureHostsPathNotReparsePoint(string hostsPath)
+    {
+        if (Validation.ContainsReparsePoint(hostsPath))
+            throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.ValidateQuarantinePath.01"), sourceText => new UnauthorizedAccessException(sourceText));
+    }
+
+    private static bool ClearReadOnlyAttributeIfSet(string hostsPath)
+    {
+        if (!File.Exists(hostsPath)) return false;
+        FileAttributes attributes = File.GetAttributes(hostsPath);
+        if ((attributes & FileAttributes.ReadOnly) == 0) return false;
+        File.SetAttributes(hostsPath, attributes & ~FileAttributes.ReadOnly);
+        return true;
+    }
+
+    private static void RestoreReadOnlyAttributeBestEffort(string hostsPath)
+    {
+        try
+        {
+            if (!File.Exists(hostsPath)) return;
+            FileAttributes attributes = File.GetAttributes(hostsPath);
+            if ((attributes & FileAttributes.ReadOnly) == 0)
+                File.SetAttributes(hostsPath, attributes | FileAttributes.ReadOnly);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // 恢复只读属性失败不应掩盖已完成的主体写入结果。
+        }
+    }
+
+    private static UnauthorizedAccessException CreateHostsAccessDeniedException(UnauthorizedAccessException inner) =>
+        MessageExceptions.Create(
+            MessageText.Create("Backend.Broker.BrokerEngine.BlockDomainsAsync.AccessDenied"),
+            sourceText => new UnauthorizedAccessException(sourceText, inner));
 
     private static async Task<MessageText> RestoreSecurityControlsAsync(CancellationToken cancellationToken)
     {
@@ -852,22 +938,37 @@ sourceText));
         if (result.ExitCode != 0) throw new InvalidOperationException(result.Error);
     }
 
-    private static async Task RemoveHostsMarkerAsync(Guid incidentId, string hosts, CancellationToken cancellationToken)
+    internal static async Task RemoveHostsMarkerAsync(Guid incidentId, string hosts, CancellationToken cancellationToken)
     {
         if (!File.Exists(hosts)) return;
+        EnsureHostsPathNotReparsePoint(hosts);
         string begin = $"# SteamSentinel BEGIN {incidentId:N}";
         string end = $"# SteamSentinel END {incidentId:N}";
-        string[] lines = await File.ReadAllLinesAsync(hosts, cancellationToken);
-        List<string> kept = [];
-        bool inside = false;
-        foreach (string line in lines)
+        bool restoreReadOnly = false;
+        try
         {
-            if (line.Trim().Equals(begin, StringComparison.Ordinal)) { inside = true; continue; }
-            if (inside && line.Trim().Equals(end, StringComparison.Ordinal)) { inside = false; continue; }
-            if (!inside) kept.Add(line);
+            string[] lines = await File.ReadAllLinesAsync(hosts, cancellationToken);
+            if (!lines.Any(line => line.Trim().Equals(begin, StringComparison.Ordinal))) return;
+            List<string> kept = [];
+            bool inside = false;
+            foreach (string line in lines)
+            {
+                if (line.Trim().Equals(begin, StringComparison.Ordinal)) { inside = true; continue; }
+                if (inside && line.Trim().Equals(end, StringComparison.Ordinal)) { inside = false; continue; }
+                if (!inside) kept.Add(line);
+            }
+            if (inside) throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.RemoveHostsMarkerAsync.01"), sourceText => new InvalidDataException(sourceText));
+            restoreReadOnly = ClearReadOnlyAttributeIfSet(hosts);
+            await File.WriteAllLinesAsync(hosts, kept, new UTF8Encoding(false), cancellationToken);
         }
-        if (inside) throw MessageExceptions.Create(MessageText.Create("Backend.Broker.BrokerEngine.RemoveHostsMarkerAsync.01"), sourceText => new InvalidDataException(sourceText));
-        await File.WriteAllLinesAsync(hosts, kept, new UTF8Encoding(false), cancellationToken);
+        catch (UnauthorizedAccessException ex)
+        {
+            throw CreateHostsAccessDeniedException(ex);
+        }
+        finally
+        {
+            if (restoreReadOnly) RestoreReadOnlyAttributeBestEffort(hosts);
+        }
     }
 
     private void ValidateQuarantineRecord(QuarantineRecord record, string incidentRoot, Guid incidentId)

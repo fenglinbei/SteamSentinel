@@ -73,7 +73,8 @@ public static class RemediationDependencies
         foreach (List<RemediationAction> group in Groups(actions, rules))
             foreach (RemediationAction action in group)
                 foreach (RemediationAction predecessor in group.Where(a =>
-                    a.Type != RemediationActionType.AddProgramFirewallBlock && phases[a.ActionId] < phases[action.ActionId]))
+                    a.Type is not (RemediationActionType.AddProgramFirewallBlock or RemediationActionType.BlockKnownDomains) &&
+                    phases[a.ActionId] < phases[action.ActionId]))
                     result[action.ActionId].Add(predecessor.ActionId);
         HashSet<Guid> active = [], done = [];
         void Visit(Guid id)

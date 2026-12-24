@@ -417,20 +417,86 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
         : (f.SuggestedActions.Contains(SuggestedActionKind.RemoveScheduledTask) ? "task|" : "target|") + Normalize(f.Target);
     private static string Normalize(string target) => ContentDiscovery.IsLocalSafePath(target) ? Path.GetFullPath(target) : target;
     internal static string ActionKey(RemediationAction a) => $"{a.Type}|{Normalize(a.Target)}|{a.ProcessId}|{a.RegistryHive}|{a.RegistryView}|{a.RegistryKey}|{a.RegistryValueName}";
-    private static IEnumerable<string> RequiredActionKeys(Finding f)
+    internal static bool IsHostsTarget(string? target)
     {
-        foreach (SuggestedActionKind kind in f.SuggestedActions)
-            if (kind is not (SuggestedActionKind.None or SuggestedActionKind.ReviewOnly) && Enum.TryParse(kind.ToString(), out RemediationActionType type))
-                yield return ActionKey(new()
-                {
-                    Type = type,
-                    Target = f.Target,
-                    ProcessId = f.ProcessId,
-                    RegistryHive = f.RegistryHive,
-                    RegistryView = f.RegistryView,
-                    RegistryKey = f.RegistryKey,
-                    RegistryValueName = f.RegistryValueName
-                });
+        if (string.IsNullOrWhiteSpace(target)) return false;
+        string trimmed = target.Trim();
+        if (string.Equals(trimmed, "hosts", StringComparison.OrdinalIgnoreCase)) return true;
+        string normalized = Normalize(trimmed).Replace('/', '\\');
+        return normalized.EndsWith(@"\drivers\etc\hosts", StringComparison.OrdinalIgnoreCase);
+    }
+
+    internal static bool IsBestEffortAuxiliaryAction(RemediationActionType type) =>
+        type is RemediationActionType.AddProgramFirewallBlock or RemediationActionType.BlockKnownDomains;
+
+    internal static IEnumerable<string> RequiredActionKeys(Finding f)
+    {
+        SuggestedActionKind[] actionable = f.SuggestedActions
+            .Where(kind => kind is not (SuggestedActionKind.None or SuggestedActionKind.ReviewOnly))
+            .ToArray();
+        bool isDedicatedHostsFinding = f.Category == FindingCategory.Network ||
+            IsHostsTarget(f.Target) ||
+            (actionable.Length > 0 && actionable.All(kind => kind == SuggestedActionKind.BlockKnownDomains));
+
+        foreach (SuggestedActionKind kind in actionable)
+        {
+            if (!Enum.TryParse(kind.ToString(), out RemediationActionType type)) continue;
+            switch (type)
+            {
+                case RemediationActionType.BlockKnownDomains:
+                    // 全局共享的 hosts 阻断仅归属于 hosts 目标自身，避免挂在进程/文件/自启发现下导致“部分纳入”误报或连坐失败。
+                    if (isDedicatedHostsFinding)
+                        yield return ActionKey(new() { Type = RemediationActionType.BlockKnownDomains, Target = "hosts" });
+                    break;
+                case RemediationActionType.QuarantineFile:
+                case RemediationActionType.RepairSteamConfiguration:
+                case RemediationActionType.AddProgramFirewallBlock:
+                case RemediationActionType.RemoveScheduledTask:
+                case RemediationActionType.RemoveDefenderExclusion:
+                    yield return ActionKey(new() { Type = type, Target = f.Target });
+                    break;
+                case RemediationActionType.QuarantineDirectory:
+                    yield return ActionKey(new()
+                    {
+                        Type = RemediationActionType.QuarantineDirectory,
+                        Target = Path.TrimEndingDirectorySeparator(Normalize(f.Target))
+                    });
+                    break;
+                case RemediationActionType.RestoreSecurityControls:
+                    yield return ActionKey(new() { Type = RemediationActionType.RestoreSecurityControls, Target = "Windows Security" });
+                    break;
+                case RemediationActionType.StopProcess:
+                case RemediationActionType.StopHostProcess:
+                case RemediationActionType.DisableService:
+                case RemediationActionType.RemoveRelatedDefenderExclusion:
+                case RemediationActionType.DisableRelatedFirewallRule:
+                    yield return ActionKey(new() { Type = type, Target = f.Target, ProcessId = f.ProcessId });
+                    break;
+                case RemediationActionType.RemoveRegistryValue:
+                    yield return ActionKey(new()
+                    {
+                        Type = RemediationActionType.RemoveRegistryValue,
+                        Target = f.Target,
+                        RegistryHive = f.RegistryHive,
+                        RegistryView = f.RegistryView,
+                        RegistryKey = f.RegistryKey,
+                        RegistryValueName = f.RegistryValueName
+                    });
+                    break;
+                default:
+                    yield return ActionKey(new()
+                    {
+                        Type = type,
+                        Target = f.Target,
+                        ProcessId = f.ProcessId,
+                        RegistryHive = f.RegistryHive,
+                        RegistryView = f.RegistryView,
+                        RegistryKey = f.RegistryKey,
+                        RegistryValueName = f.RegistryValueName
+                    });
+                    break;
+            }
+        }
     }
 
     /// <summary>
@@ -682,21 +748,21 @@ public sealed class RemediationBatchPlanner(RuleSet rules)
                     result.Actions.Any(r => !plan.Actions.Any(a => a.ActionId == r.ActionId && r.Type == a.Type && r.Target == a.Target)))
                     throw MessageExceptions.Create(MessageText.Create("Backend.Core.RemediationBatchPlanner.ExecuteAsync.05"), sourceText => new InvalidDataException(sourceText));
                 session.Results.Add(result);
-                // 防火墙规则作为尽力而为的辅助防护：若本批核心动作（隔离/杀进程/清自启/修复脚本）全部完成且通过验证，
-                // 即使仅防火墙阻断失败或复验未过，也不中止后续批次；同时兼容未填 Disposition 的模拟成功结果。
-                bool hasNonFirewallAction = plan.Actions.Any(a => a.Type != RemediationActionType.AddProgramFirewallBlock);
-                bool hasFirewallAction = plan.Actions.Any(a => a.Type == RemediationActionType.AddProgramFirewallBlock);
-                bool allNonFirewallVerified = hasNonFirewallAction &&
+                // 防火墙规则与 hosts 域名屏蔽作为尽力而为的辅助防护：若本批核心动作（隔离/杀进程/清自启/修复脚本）全部完成且通过验证，
+                // 即使仅防火墙阻断或 hosts 写入失败/复验未过，也不中止后续批次；同时兼容未填 Disposition 的模拟成功结果。
+                bool hasCoreAction = plan.Actions.Any(a => !IsBestEffortAuxiliaryAction(a.Type));
+                bool hasAuxiliaryAction = plan.Actions.Any(a => IsBestEffortAuxiliaryAction(a.Type));
+                bool allCoreVerified = hasCoreAction &&
                     result.Actions.Count == plan.Actions.Count &&
-                    result.Actions.Where(a => a.Type != RemediationActionType.AddProgramFirewallBlock)
+                    result.Actions.Where(a => !IsBestEffortAuxiliaryAction(a.Type))
                         .All(a => a.Success && a.VerificationStatus is RemediationVerificationStatus.Verified or RemediationVerificationStatus.NoResidual);
-                bool firewallOnlyDegraded = hasFirewallAction && allNonFirewallVerified &&
+                bool auxiliaryOnlyDegraded = hasAuxiliaryAction && allCoreVerified &&
                     result.Disposition is not (RemediationRunDisposition.ExecutionUnknown or RemediationRunDisposition.NotStarted);
                 bool strictFailed = !result.Success || result.Actions.Count != plan.Actions.Count ||
                     result.Errors.Count > 0 ||
                     result.Actions.Any(a => !a.Success || a.VerificationStatus is not (RemediationVerificationStatus.Verified or RemediationVerificationStatus.NoResidual)) ||
                     result.VerificationStatus is not (RemediationVerificationStatus.Verified or RemediationVerificationStatus.NoResidual);
-                if (strictFailed && !firewallOnlyDegraded)
+                if (strictFailed && !auxiliaryOnlyDegraded)
                 { session.InterruptionReasonCode = ReasonCodes.BatchIncomplete; session.InterruptionText = MessageText.Status(ReasonCodes.BatchIncomplete); break; }
                 RefreshOutcomes(session);
             }

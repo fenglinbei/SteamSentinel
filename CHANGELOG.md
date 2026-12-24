@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.5] - 2026-12-24
+
+- **修复进程/文件/自启目标对账键错配导致的“部分纳入”误报（`RemediationBatchPlanner.RequiredActionKeys`）**：
+  - 按 `RemediationPlanBuilder.BuildAsync` 的真实动作结构规范化必需动作键：`QuarantineFile`、`RepairSteamConfiguration`、`AddProgramFirewallBlock`、`RemoveScheduledTask` 与 `RemoveDefenderExclusion` 清空 `ProcessId`/注册表字段，`QuarantineDirectory` 统一去除末尾路径分隔符，`RestoreSecurityControls` 固定 `Target = "Windows Security"`，`RemoveRegistryValue` 保留四元组并清空 `ProcessId`；
+  - 全局共享 `BlockKnownDomains` 动作仅归属于显式 `hosts` 目标自身（`Category == Network`、`IsHostsTarget(Target)` 或仅含 `BlockKnownDomains`），不再挂载在进程/文件/自启发现下误报“部分纳入”或因 `hosts` 失败连坐已清除的主体目标。
+- **将 `hosts` 域名屏蔽纳入尽力而为辅助防护（`RemediationBatchPlanner.ExecuteAsync` / `RemediationDependencies`）**：
+  - 批次存在核心动作且全部核心动作执行并核验通过时，仅 `AddProgramFirewallBlock` 或 `BlockKnownDomains` 失败/复验未过不再中止后续批次（独立 `hosts` 目标仍诚实展示自身失败原因）；仅含 `BlockKnownDomains` 的批次或任意核心动作失败时仍严格中止后续批次；
+  - `RemediationDependencies.Build` 排除 `BlockKnownDomains` 隐式阻断同组 `QuarantineFile`。
+- **增强 `hosts` 写入/回滚韧性与双语拒绝访问提示（`BrokerEngine` / `PresentationMessages*.resx`）**：
+  - 新增 `BrokerEngine.BlockDomainsInHostsFileAsync` 与 `AppendHostsBlockAsync`：写前与回滚前自动检测并临时清除 `FileAttributes.ReadOnly`（`finally` 中尽力恢复）；`RemoveHostsMarkerAsync` 在文件不含 `BEGIN` marker 时直接跳过避免无效撞锁；
+  - 重解析点校验保持置于异常捕获之前，避免逃逸尝试伪装成安全软件锁定；遇系统/安全软件/加速器引发的 `UnauthorizedAccessException` 时保留异常类型与内部异常，并输出双语大白话提示 `Backend.Broker.BrokerEngine.BlockDomainsAsync.AccessDenied`。
+- **中央版本升级至 `0.5.5` 与回归自检**：
+  - 同步 `Directory.Build.props`、各清单文件、`installer/SteamSentinel.iss`、`CloudTelemetryClient` 与 `V0117ReleaseTests` 至 `0.5.5`；
+  - 新增 `V055HostsAndActionKey` 沙箱回归套件（零触碰真实系统 `hosts`），覆盖对账键规范化、辅助防护解耦、只读属性恢复、Deny Write ACL 双语拒绝提示与目录交接点拒绝。
+
 ## [0.5.4] - 2026-12-24
 
 - **`SSSMPL1` 端到端加密样本信封与安全采集（`SampleUploadModels` / `SampleEnvelopeCrypto` / `ClosureSampleCollector`）**：

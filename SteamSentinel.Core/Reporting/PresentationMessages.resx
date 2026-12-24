@@ -4988,6 +4988,10 @@ See exported records for more detail.</value>
     <value>Blocked {0} built-in C2 domains.</value>
     <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>
   </data>
+  <data name="Backend.Broker.BrokerEngine.BlockDomainsAsync.AccessDenied" xml:space="preserve">
+    <value>Unable to modify the Windows hosts file (access denied). This is usually caused by security software hosts protection or a game accelerator (such as Watt Toolkit / Steam++) locking the hosts file. Core malware cleanup is unaffected; temporarily disable that protection if you want to add domain blocking.</value>
+    <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>
+  </data>
   <data name="Backend.Broker.BrokerEngine.RestoreSecurityControlsAsync.01" xml:space="preserve">
     <value>Security restoration is incomplete or the primary protection provider could not be confirmed. Third-party or passive mode was not forcibly changed.</value>
     <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>

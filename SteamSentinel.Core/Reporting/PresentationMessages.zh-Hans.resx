@@ -4988,6 +4988,10 @@ DER SHA-256：{3}
     <value>已阻断 {0} 个内置 C2 域名。</value>
     <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>
   </data>
+  <data name="Backend.Broker.BrokerEngine.BlockDomainsAsync.AccessDenied" xml:space="preserve">
+    <value>无法修改系统 hosts 文件（访问被拒绝）。这通常是因为安全软件（如火绒、360、电脑管家）开启了 hosts 保护，或游戏加速器（如 Watt Toolkit / Steam++）正在锁定 hosts。这不影响病毒主体清理；如需补充域名屏蔽，请先临时关闭对应保护后重试。</value>
+    <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>
+  </data>
   <data name="Backend.Broker.BrokerEngine.RestoreSecurityControlsAsync.01" xml:space="preserve">
     <value>安全恢复未全部完成或无法确认主防护，未强制改变第三方/被动模式。</value>
     <comment>Backend display descriptor; source text is preserved and never used to infer authorization.</comment>
