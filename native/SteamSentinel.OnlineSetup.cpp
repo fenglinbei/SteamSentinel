@@ -32,7 +32,6 @@ using SteamSentinel::OnlineSetup::SetupErrorCode;
 using SteamSentinel::OnlineSetup::SetupResult;
 using SteamSentinel::OnlineSetup::SetupStage;
 using SteamSentinel::OnlineSetup::kAppIconResourceId;
-using SteamSentinel::OnlineSetup::kAppVersionText;
 using SteamSentinel::OnlineSetup::kFallbackReleasesUrl;
 
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\SteamSentinel.OnlineSetup.SingleInstance";
@@ -102,13 +101,15 @@ struct UniqueBrush {
     HBRUSH value = nullptr;
     UniqueBrush() = default;
     explicit UniqueBrush(HBRUSH b) : value(b) {}
-    ~UniqueBrush() {
+    ~UniqueBrush() { reset(); }
+    UniqueBrush(const UniqueBrush&) = delete;
+    UniqueBrush& operator=(const UniqueBrush&) = delete;
+    void reset(HBRUSH next = nullptr) noexcept {
         if (value != nullptr) {
             DeleteObject(value);
         }
+        value = next;
     }
-    UniqueBrush(const UniqueBrush&) = delete;
-    UniqueBrush& operator=(const UniqueBrush&) = delete;
 };
 
 struct UniqueFont {
@@ -194,7 +195,7 @@ UiStrings SelectUiStrings() noexcept {
         L"Checking for the latest version",
         L"Downloading SteamSentinel ",
         L"Downloading SteamSentinel",
-        L"Switching to backup mirror...",
+        L"Switching to backup mirror",
         L"Verifying installer security",
         L"Launching setup wizard",
         L"Cancelling",
@@ -438,9 +439,15 @@ struct AppState {
 
     UniqueFont titleFont;
     UniqueFont bodyFont;
-    UniqueBrush whiteBrush{ CreateSolidBrush(kWindowBgColor) };
-    UniqueBrush footerBrush{ CreateSolidBrush(kFooterBgColor) };
-    UniqueBrush dividerBrush{ CreateSolidBrush(kDividerColor) };
+    UniqueBrush bgBrush;
+    UniqueBrush footerBrush;
+    UniqueBrush dividerBrush;
+    COLORREF windowBgColor = kWindowBgColor;
+    COLORREF titleTextColor = kTitleTextColor;
+    COLORREF errorTitleColor = kErrorTitleColor;
+    COLORREF detailTextColor = kDetailTextColor;
+    COLORREF errorDetailColor = kErrorDetailColor;
+    bool highContrast = false;
     UniqueIcon bigIcon;
     UniqueIcon smallIcon;
     UniqueIcon headerIcon;
@@ -606,8 +613,76 @@ int MeasureDetailTextHeight(HWND hwnd, const AppState& state, int contentWidth) 
     return std::max(minHeight, std::min(maxHeight, measured));
 }
 
-void ClampWindowToWorkArea(HWND hwnd, int& x, int& y, int width, int height) noexcept {
-    HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+bool IsHighContrastEnabled() noexcept {
+    HIGHCONTRASTW hc{};
+    hc.cbSize = sizeof(hc);
+    if (!SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(hc), &hc, 0)) {
+        return false;
+    }
+    return (hc.dwFlags & HCF_HIGHCONTRASTON) != 0;
+}
+
+void RefreshThemeResources(AppState& state) noexcept {
+    const bool hc = IsHighContrastEnabled();
+    state.highContrast = hc;
+    if (hc) {
+        state.windowBgColor = GetSysColor(COLOR_WINDOW);
+        state.titleTextColor = GetSysColor(COLOR_WINDOWTEXT);
+        state.errorTitleColor = GetSysColor(COLOR_HOTLIGHT);
+        state.detailTextColor = GetSysColor(COLOR_WINDOWTEXT);
+        state.errorDetailColor = GetSysColor(COLOR_WINDOWTEXT);
+        state.bgBrush.reset(CreateSolidBrush(state.windowBgColor));
+        state.footerBrush.reset(CreateSolidBrush(GetSysColor(COLOR_BTNFACE)));
+        state.dividerBrush.reset(CreateSolidBrush(GetSysColor(COLOR_WINDOWFRAME)));
+    } else {
+        state.windowBgColor = kWindowBgColor;
+        state.titleTextColor = kTitleTextColor;
+        state.errorTitleColor = kErrorTitleColor;
+        state.detailTextColor = kDetailTextColor;
+        state.errorDetailColor = kErrorDetailColor;
+        state.bgBrush.reset(CreateSolidBrush(kWindowBgColor));
+        state.footerBrush.reset(CreateSolidBrush(kFooterBgColor));
+        state.dividerBrush.reset(CreateSolidBrush(kDividerColor));
+    }
+}
+
+void SyncDefaultButtonStyle(AppState& state, HWND defaultBtn) noexcept {
+    HWND buttons[] = {
+        state.cancelButton,
+        state.retryButton,
+        state.copyLinkButton,
+        state.closeButton
+    };
+    for (HWND btn : buttons) {
+        if (btn == nullptr) continue;
+        LONG_PTR style = GetWindowLongPtrW(btn, GWL_STYLE);
+        const bool isDefault = (defaultBtn != nullptr && btn == defaultBtn);
+        const LONG_PTR nextType = isDefault ? BS_DEFPUSHBUTTON : BS_PUSHBUTTON;
+        const LONG_PTR baseType = style & static_cast<LONG_PTR>(BS_TYPEMASK);
+        if (baseType != nextType) {
+            SendMessageW(btn, BM_SETSTYLE, static_cast<WPARAM>((style & ~static_cast<LONG_PTR>(BS_TYPEMASK)) | nextType), TRUE);
+        }
+    }
+}
+
+void FocusControlWithDefault(AppState& state, HWND target) noexcept {
+    if (target == nullptr || !IsWindowVisible(target) || !IsWindowEnabled(target)) {
+        return;
+    }
+    if (state.isFailed) {
+        const bool isActionButton =
+            target == state.retryButton ||
+            target == state.copyLinkButton ||
+            target == state.closeButton;
+        SyncDefaultButtonStyle(state, isActionButton ? target : state.retryButton);
+    } else {
+        SyncDefaultButtonStyle(state, nullptr);
+    }
+    SetFocus(target);
+}
+
+void ClampRectToWorkArea(const RECT& refRect, int& x, int& y, int width, int height) noexcept {
+    HMONITOR monitor = MonitorFromRect(&refRect, MONITOR_DEFAULTTONEAREST);
     MONITORINFO info{};
     info.cbSize = sizeof(info);
     if (!GetMonitorInfoW(monitor, &info)) return;
@@ -639,12 +714,42 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
     const int detailY = padTop + iconSize + headerGap;
     const int footerH = ScalePx(kFooterHeight, dpi);
 
+    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
+    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
+
+    RECT probeRect{};
+    if (useProvidedOrigin) {
+        probeRect = RECT{ providedX, providedY, providedX + 1, providedY + 1 };
+    } else {
+        GetWindowRect(hwnd, &probeRect);
+    }
+    RECT work{};
+    HMONITOR targetMonitor = centerOnMonitor
+        ? MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY)
+        : MonitorFromRect(&probeRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monInfo{};
+    monInfo.cbSize = sizeof(monInfo);
+    if (GetMonitorInfoW(targetMonitor, &monInfo)) {
+        work = monInfo.rcWork;
+    } else {
+        SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
+    }
+
     int detailH = ScalePx(kDetailMinRunningHeight, dpi);
     int clientH = ScalePx(kBaseClientHeight, dpi);
 
     if (state.isFailed) {
         detailH = MeasureDetailTextHeight(hwnd, state, contentW);
         const int bodyBottomPad = ScalePx(20, dpi);
+        RECT ncProbe{ 0, 0, clientW, ScalePx(kBaseClientHeight, dpi) };
+        AdjustRectForDpi(&ncProbe, style, exStyle, dpi);
+        const int ncH = (ncProbe.bottom - ncProbe.top) - ScalePx(kBaseClientHeight, dpi);
+        const int workH = work.bottom - work.top;
+        const int availableDetailH = workH - ncH - detailY - bodyBottomPad - footerH - ScalePx(24, dpi);
+        const int dynamicMaxDetailH = std::min(
+            ScalePx(kMaxErrorDetailLogicalHeight, dpi),
+            std::max(ScalePx(kDetailMinRunningHeight, dpi), availableDetailH));
+        detailH = std::max(ScalePx(kDetailMinRunningHeight, dpi), std::min(dynamicMaxDetailH, detailH));
         const int desiredH = detailY + detailH + bodyBottomPad + footerH;
         clientH = std::max(ScalePx(kBaseClientHeight, dpi), desiredH);
     }
@@ -652,8 +757,6 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
     const int progressY = detailY + detailH + ScalePx(kDetailProgressGapY, dpi);
     const int progressH = ScalePx(kProgressLogicalHeight, dpi);
 
-    const DWORD style = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_STYLE));
-    const DWORD exStyle = static_cast<DWORD>(GetWindowLongPtrW(hwnd, GWL_EXSTYLE));
     RECT windowRect{ 0, 0, clientW, clientH };
     AdjustRectForDpi(&windowRect, style, exStyle, dpi);
     const int winW = windowRect.right - windowRect.left;
@@ -662,24 +765,17 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
     int targetX = providedX;
     int targetY = providedY;
     if (centerOnMonitor) {
-        RECT work{};
-        HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-        MONITORINFO info{};
-        info.cbSize = sizeof(info);
-        if (GetMonitorInfoW(monitor, &info)) {
-            work = info.rcWork;
-        } else {
-            SystemParametersInfoW(SPI_GETWORKAREA, 0, &work, 0);
-        }
         targetX = work.left + ((work.right - work.left) - winW) / 2;
         targetY = work.top + ((work.bottom - work.top) - winH) / 2;
+        RECT ref{ targetX, targetY, targetX + winW, targetY + winH };
+        ClampRectToWorkArea(ref, targetX, targetY, winW, winH);
     } else if (!useProvidedOrigin) {
         RECT current{};
         GetWindowRect(hwnd, &current);
         targetX = current.left;
         targetY = current.top;
+        ClampRectToWorkArea(current, targetX, targetY, winW, winH);
     }
-    ClampWindowToWorkArea(hwnd, targetX, targetY, winW, winH);
 
     SetWindowPos(hwnd, nullptr, targetX, targetY, winW, winH, SWP_NOZORDER | SWP_NOACTIVATE);
 
@@ -764,7 +860,7 @@ void EnterRunningState(HWND hwnd, AppState& state) {
 
     LayoutControls(hwnd, state, false, false, 0, 0);
     if (state.cancelButton != nullptr && !IsIconic(hwnd)) {
-        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(state.cancelButton), TRUE);
+        FocusControlWithDefault(state, state.cancelButton);
     }
 }
 
@@ -772,6 +868,10 @@ void EnterFailureState(HWND hwnd, AppState& state, const SetupResult& result) {
     ResetCopyButtonLabel(hwnd, state);
     state.isFailed = true;
     state.isCancelling = false;
+    state.isLaunching = false;
+    if (state.cancelButton != nullptr) {
+        EnableWindow(state.cancelButton, TRUE);
+    }
 
     if (state.progressBar != nullptr && state.isMarquee) {
         SendMessageW(state.progressBar, PBM_SETMARQUEE, FALSE, 0);
@@ -793,13 +893,16 @@ void EnterFailureState(HWND hwnd, AppState& state, const SetupResult& result) {
         detail.append(state.strings.errorCodePrefix);
         detail.append(std::to_wstring(static_cast<int>(result.errorCode)));
     }
+    detail.append(L"\r\n");
+    detail.append(state.strings.isChinese ? L"手动下载：" : L"Manual download: ");
+    detail.append(kFallbackReleasesUrl);
 
     SetLabelText(state.titleLabel, state.currentTitle, state.strings.titleFailed);
     SetLabelText(state.detailLabel, state.currentDetail, detail);
 
     LayoutControls(hwnd, state, false, false, 0, 0);
     if (state.retryButton != nullptr && !IsIconic(hwnd)) {
-        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(state.retryButton), TRUE);
+        FocusControlWithDefault(state, state.retryButton);
     }
 }
 
@@ -1080,7 +1183,7 @@ void PaintWindow(HWND hwnd, const AppState& state) noexcept {
     const int footerTop = client.bottom - ScalePx(kFooterHeight, state.dpi);
 
     RECT bodyRect{ client.left, client.top, client.right, std::max(0, footerTop) };
-    FillRect(hdc, &bodyRect, state.whiteBrush.value);
+    FillRect(hdc, &bodyRect, state.bgBrush.value);
 
     RECT dividerRect{ client.left, std::max(0, footerTop), client.right, std::max(0, footerTop) + 1 };
     FillRect(hdc, &dividerRect, state.dividerBrush.value);
@@ -1114,12 +1217,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
     switch (msg) {
         case WM_CREATE:
+            RefreshThemeResources(*state);
             state->dpi = QueryWindowDpi(hwnd);
             CreateChildControls(hwnd, *state);
             ApplyFonts(*state);
             ApplyIconResources(hwnd, *state);
             LayoutControls(hwnd, *state, true, false, 0, 0);
             return 0;
+
+        case WM_SYSCOLORCHANGE:
+        case WM_SETTINGCHANGE:
+            RefreshThemeResources(*state);
+            InvalidateRect(hwnd, nullptr, TRUE);
+            if (state->titleLabel != nullptr) InvalidateRect(state->titleLabel, nullptr, TRUE);
+            if (state->detailLabel != nullptr) InvalidateRect(state->detailLabel, nullptr, TRUE);
+            break;
 
         case WM_DPICHANGED: {
             const UINT newDpi = HIWORD(wParam);
@@ -1137,7 +1249,31 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) {
                 if (state->needsRelayoutOnRestore) {
                     LayoutControls(hwnd, *state, false, false, 0, 0);
+                    if (GetActiveWindow() == hwnd && !state->launched) {
+                        HWND preferred = state->isFailed ? state->retryButton : state->cancelButton;
+                        FocusControlWithDefault(*state, preferred);
+                    }
                 }
+            }
+            return 0;
+
+        case DM_GETDEFID:
+            if (state->isFailed) {
+                return MAKELRESULT(kBtnRetryId, DC_HASDEFID);
+            }
+            return 0;
+
+        case DM_SETDEFID: {
+            HWND target = GetDlgItem(hwnd, static_cast<int>(wParam));
+            if (target != nullptr) {
+                SyncDefaultButtonStyle(*state, target);
+            }
+            return TRUE;
+        }
+
+        case WM_NEXTDLGCTL:
+            if (LOWORD(lParam) != 0) {
+                FocusControlWithDefault(*state, reinterpret_cast<HWND>(wParam));
             }
             return 0;
 
@@ -1146,12 +1282,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 HWND focused = GetFocus();
                 if (focused == nullptr || focused == hwnd) {
                     HWND preferred = state->isFailed ? state->retryButton : state->cancelButton;
-                    if (preferred != nullptr && IsWindowVisible(preferred) && IsWindowEnabled(preferred)) {
-                        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(preferred), TRUE);
-                    }
+                    FocusControlWithDefault(*state, preferred);
                 }
             }
-            return 0;
+            break;
 
         case WM_PAINT:
             PaintWindow(hwnd, *state);
@@ -1164,13 +1298,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             HDC hdc = reinterpret_cast<HDC>(wParam);
             const HWND control = reinterpret_cast<HWND>(lParam);
             SetBkMode(hdc, OPAQUE);
-            SetBkColor(hdc, kWindowBgColor);
+            SetBkColor(hdc, state->windowBgColor);
             if (control == state->titleLabel) {
-                SetTextColor(hdc, state->isFailed ? kErrorTitleColor : kTitleTextColor);
+                SetTextColor(hdc, state->isFailed ? state->errorTitleColor : state->titleTextColor);
             } else {
-                SetTextColor(hdc, state->isFailed ? kErrorDetailColor : kDetailTextColor);
+                SetTextColor(hdc, state->isFailed ? state->errorDetailColor : state->detailTextColor);
             }
-            return reinterpret_cast<LRESULT>(state->whiteBrush.value);
+            return reinterpret_cast<LRESULT>(state->bgBrush.value);
         }
 
         case WM_COMMAND: {
@@ -1265,7 +1399,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void ActivateExistingInstance() noexcept {
+void ActivateExistingInstance(const UiStrings& strings) noexcept {
     for (int attempt = 0; attempt < 5; ++attempt) {
         HWND existing = FindWindowW(kWindowClassName, nullptr);
         if (existing != nullptr) {
@@ -1274,6 +1408,14 @@ void ActivateExistingInstance() noexcept {
                     ShowWindow(existing, SW_RESTORE);
                 }
                 SetForegroundWindow(existing);
+            } else {
+                MessageBoxW(
+                    nullptr,
+                    strings.isChinese
+                        ? L"SteamSentinel 安装向导已在运行，请查看任务栏或管理员权限（UAC）提示。"
+                        : L"SteamSentinel setup wizard is already running. Please check the taskbar or any UAC prompt.",
+                    strings.windowTitle,
+                    MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND);
             }
             return;
         }
@@ -1287,9 +1429,10 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
     SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
 
+    const UiStrings startupStrings = SelectUiStrings();
     UniqueHandle singleInstanceMutex(CreateMutexW(nullptr, FALSE, kSingleInstanceMutexName));
     if (singleInstanceMutex.value != nullptr && GetLastError() == ERROR_ALREADY_EXISTS) {
-        ActivateExistingInstance();
+        ActivateExistingInstance(startupStrings);
         return 0;
     }
 
@@ -1300,6 +1443,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     AppState state;
     state.instance = hInstance;
+    state.strings = startupStrings;
     state.dpi = QuerySystemDpi();
 
     WNDCLASSEXW wc{};
@@ -1321,17 +1465,12 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
     }
 
     const DWORD windowStyle = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-    std::wstring windowTitle = state.strings.windowTitle;
-    const std::wstring appVersion(kAppVersionText);
-    if (!appVersion.empty()) {
-        windowTitle.append(L" ");
-        windowTitle.append(appVersion);
-    }
+    const wchar_t* windowTitle = state.strings.windowTitle;
 
     HWND hwnd = CreateWindowExW(
         0,
         kWindowClassName,
-        windowTitle.c_str(),
+        windowTitle,
         windowStyle,
         CW_USEDEFAULT,
         CW_USEDEFAULT,
@@ -1353,6 +1492,11 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
+        if (state.isFailed && !state.workerRunning &&
+            msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+            SendMessageW(hwnd, WM_CLOSE, 0, 0);
+            continue;
+        }
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

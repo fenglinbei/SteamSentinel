@@ -546,6 +546,12 @@ try {
         }
     }
 
+    [xml]$onlineManifestXml = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8
+    $manifestVersion = ([string]$onlineManifestXml.assembly.assemblyIdentity.version).Trim()
+    if ($manifestVersion -cne "$version.0") {
+        throw "OnlineSetup manifest assemblyIdentity version ('$manifestVersion') drifted from Directory.Build.props ('$version.0')."
+    }
+
     $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
     if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) {
         throw 'Visual Studio C++ Build Tools (vswhere.exe) are required to build SteamSentinel-OnlineSetup.exe.'

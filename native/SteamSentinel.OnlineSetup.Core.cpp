@@ -18,6 +18,7 @@
 #include <exception>
 #include <limits>
 #include <map>
+#include <memory>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -32,7 +33,20 @@ namespace SteamSentinel::OnlineSetup {
 
 void CancelToken::Cancel() noexcept {
     int expected = kStateRunning;
-    state_.compare_exchange_strong(expected, kStateCancelled, std::memory_order_acq_rel);
+    if (!state_.compare_exchange_strong(expected, kStateCancelled, std::memory_order_acq_rel)) {
+        return;
+    }
+    std::function<void()> cb;
+    {
+        std::lock_guard<std::mutex> lock(abortMutex_);
+        cb.swap(abortCallback_);
+    }
+    if (cb) {
+        try {
+            cb();
+        } catch (...) {
+        }
+    }
 }
 
 bool CancelToken::IsCancelled() const noexcept {
@@ -42,6 +56,34 @@ bool CancelToken::IsCancelled() const noexcept {
 bool CancelToken::TryBeginLaunching() noexcept {
     int expected = kStateRunning;
     return state_.compare_exchange_strong(expected, kStateLaunching, std::memory_order_acq_rel);
+}
+
+void CancelToken::SetAbortCallback(std::function<void()> cb) const noexcept {
+    bool invokeNow = false;
+    try {
+        std::lock_guard<std::mutex> lock(abortMutex_);
+        if (IsCancelled()) {
+            invokeNow = true;
+        } else {
+            abortCallback_ = std::move(cb);
+        }
+    } catch (...) {
+        return;
+    }
+    if (invokeNow && cb) {
+        try {
+            cb();
+        } catch (...) {
+        }
+    }
+}
+
+void CancelToken::ClearAbortCallback() const noexcept {
+    try {
+        std::lock_guard<std::mutex> lock(abortMutex_);
+        abortCallback_ = nullptr;
+    } catch (...) {
+    }
 }
 
 namespace {
@@ -2191,15 +2233,91 @@ bool IsRedirectStatusCode(DWORD code) noexcept {
     return code == 301u || code == 302u || code == 303u || code == 307u || code == 308u;
 }
 
+struct SafeWinHttpHandle {
+    std::mutex mutex;
+    HINTERNET value = nullptr;
+
+    SafeWinHttpHandle() = default;
+    explicit SafeWinHttpHandle(HINTERNET h) noexcept : value(h) {}
+    ~SafeWinHttpHandle() { Close(); }
+
+    SafeWinHttpHandle(const SafeWinHttpHandle&) = delete;
+    SafeWinHttpHandle& operator=(const SafeWinHttpHandle&) = delete;
+
+    HINTERNET Get() noexcept {
+        std::lock_guard<std::mutex> lock(mutex);
+        return value;
+    }
+
+    void Close() noexcept {
+        HINTERNET toClose = nullptr;
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            toClose = value;
+            value = nullptr;
+        }
+        if (toClose != nullptr) {
+            WinHttpCloseHandle(toClose);
+        }
+    }
+};
+
+struct WinHttpAbortGuard {
+    const CancelToken& cancel;
+
+    WinHttpAbortGuard(
+        const CancelToken& c,
+        const std::shared_ptr<SafeWinHttpHandle>& conn,
+        const std::shared_ptr<SafeWinHttpHandle>& req) noexcept
+        : cancel(c) {
+        cancel.SetAbortCallback([conn, req]() {
+            if (req) req->Close();
+            if (conn) conn->Close();
+        });
+    }
+
+    ~WinHttpAbortGuard() {
+        cancel.ClearAbortCallback();
+    }
+
+    WinHttpAbortGuard(const WinHttpAbortGuard&) = delete;
+    WinHttpAbortGuard& operator=(const WinHttpAbortGuard&) = delete;
+};
+
+bool ApplyRemainingManifestTimeouts(HINTERNET hRequest, ULONGLONG deadlineTick) noexcept {
+    if (hRequest == nullptr) {
+        return false;
+    }
+    const ULONGLONG now = GetTickCount64();
+    if (now >= deadlineTick) {
+        return false;
+    }
+    const ULONGLONG remMs = std::min<ULONGLONG>(
+        deadlineTick - now,
+        static_cast<ULONGLONG>(std::numeric_limits<int>::max()));
+    const int timeoutMs = std::max(1, static_cast<int>(remMs));
+    return WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs) != FALSE;
+}
+
 struct OpenedHttpResponse {
-    // Member order matters: request is destroyed BEFORE connect.
-    WinHttpHandle connect;
-    WinHttpHandle request;
+    std::shared_ptr<SafeWinHttpHandle> connect;
+    std::shared_ptr<SafeWinHttpHandle> request;
     std::wstring finalUrl;
     ParsedUrl finalParsed;
     DWORD statusCode = 0;
     ContentLengthParseStatus contentLengthStatus = ContentLengthParseStatus::Absent;
     uint64_t contentLength = 0;
+
+    ~OpenedHttpResponse() {
+        if (request) request->Close();
+        if (connect) connect->Close();
+    }
+
+    OpenedHttpResponse() = default;
+    OpenedHttpResponse(OpenedHttpResponse&&) = default;
+    OpenedHttpResponse& operator=(OpenedHttpResponse&&) = default;
+    OpenedHttpResponse(const OpenedHttpResponse&) = delete;
+    OpenedHttpResponse& operator=(const OpenedHttpResponse&) = delete;
 };
 
 bool SendGetWithManualRedirects(
@@ -2248,8 +2366,9 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        WinHttpHandle connect(WinHttpConnect(hSession, currentParsed.host.c_str(), currentParsed.port, 0));
-        if (!connect.Valid()) {
+        auto connect = std::make_shared<SafeWinHttpHandle>(
+            WinHttpConnect(hSession, currentParsed.host.c_str(), currentParsed.port, 0));
+        if (connect->Get() == nullptr) {
             DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"无法连接到服务器（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
@@ -2258,15 +2377,15 @@ bool SendGetWithManualRedirects(
         }
 
         DWORD reqFlags = currentParsed.isHttps ? WINHTTP_FLAG_SECURE : 0u;
-        WinHttpHandle request(WinHttpOpenRequest(
-            connect.value,
+        auto request = std::make_shared<SafeWinHttpHandle>(WinHttpOpenRequest(
+            connect->Get(),
             L"GET",
             currentParsed.pathAndQuery.c_str(),
             nullptr,
             WINHTTP_NO_REFERER,
             WINHTTP_DEFAULT_ACCEPT_TYPES,
             reqFlags));
-        if (!request.Valid()) {
+        if (request->Get() == nullptr) {
             DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"无法创建网络请求（WinHTTP=" + std::to_wstring(err) + L"）。";
@@ -2274,8 +2393,18 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
+        WinHttpAbortGuard abortGuard(cancel, connect, request);
+
+        HINTERNET hReq = request->Get();
+        if (hReq == nullptr || cancel.IsCancelled()) {
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
+            return false;
+        }
+
         DWORD disableFeatures = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-        if (!WinHttpSetOption(request.value, WINHTTP_OPTION_DISABLE_FEATURE, &disableFeatures, sizeof(disableFeatures))) {
+        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableFeatures, sizeof(disableFeatures))) {
             outError = SetupErrorCode::InternalError;
             outZh = L"无法配置无 Cookie 与手动重定向策略。";
             outEn = L"Failed to configure no-cookie and manual-redirect WinHTTP options.";
@@ -2283,28 +2412,41 @@ bool SendGetWithManualRedirects(
         }
 
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        if (!WinHttpSetOption(request.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
             outError = SetupErrorCode::InternalError;
             outZh = L"无法禁用自动重定向策略。";
             outEn = L"Failed to disable automatic HTTP redirection.";
             return false;
         }
 
-        if (!WinHttpSendRequest(
-                request.value,
-                WINHTTP_NO_ADDITIONAL_HEADERS,
-                0,
-                WINHTTP_NO_REQUEST_DATA,
-                0,
-                0,
-                0)) {
+        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(hReq, deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            return false;
+        }
+
+        if (!WinHttpSendRequest(
+                hReq,
+                WINHTTP_NO_ADDITIONAL_HEADERS,
+                0,
+                WINHTTP_NO_REQUEST_DATA,
+                0,
+                0,
+                0)) {
             DWORD err = GetLastError();
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
             outZh = L"发送网络请求失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Failed to send HTTP request (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
@@ -2317,18 +2459,37 @@ bool SendGetWithManualRedirects(
             outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-
-        if (!WinHttpReceiveResponse(request.value, nullptr)) {
+        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(request->Get(), deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            return false;
+        }
+
+        hReq = request->Get();
+        if (hReq == nullptr || !WinHttpReceiveResponse(hReq, nullptr)) {
             DWORD err = GetLastError();
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
             outZh = L"接收服务器响应失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Failed to receive HTTP response (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
+            return false;
+        }
+        if (cancel.IsCancelled()) {
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
         if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
@@ -2341,7 +2502,7 @@ bool SendGetWithManualRedirects(
         DWORD statusCode = 0;
         DWORD statusSize = sizeof(statusCode);
         if (!WinHttpQueryHeaders(
-                request.value,
+                hReq,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX,
                 &statusCode,
@@ -2363,7 +2524,7 @@ bool SendGetWithManualRedirects(
             }
             std::wstring location;
             DWORD locErr = ERROR_SUCCESS;
-            if (!QueryHeaderStringW(request.value, WINHTTP_QUERY_LOCATION, location, locErr) || location.empty()) {
+            if (!QueryHeaderStringW(hReq, WINHTTP_QUERY_LOCATION, location, locErr) || location.empty()) {
                 outError = SetupErrorCode::UnsafeUrlOrRedirect;
                 outZh = L"服务器返回重定向但缺少有效的 Location 地址。";
                 outEn = L"HTTP redirect response is missing a valid Location header.";
@@ -2397,7 +2558,7 @@ bool SendGetWithManualRedirects(
         }
 
         uint64_t contentLen = 0;
-        ContentLengthParseStatus lenStatus = QueryContentLength64(request.value, contentLen);
+        ContentLengthParseStatus lenStatus = QueryContentLength64(hReq, contentLen);
 
         outResp.connect = std::move(connect);
         outResp.request = std::move(request);
@@ -2458,6 +2619,8 @@ bool FetchManifestBytes(
         return false;
     }
 
+    WinHttpAbortGuard abortGuard(cancel, resp.connect, resp.request);
+
     if (resp.statusCode != 200u) {
         outError = SetupErrorCode::HttpError;
         outZh = L"拉取更新清单失败，服务器返回 HTTP " + std::to_wstring(resp.statusCode) + L"。";
@@ -2486,24 +2649,50 @@ bool FetchManifestBytes(
             outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-        if (GetTickCount64() >= deadlineTick) {
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"读取更新清单超时（超过 15 秒总时限）。";
-            outEn = L"Reading update manifest exceeded the 15-second overall timeout.";
+        HINTERNET hReq = resp.request ? resp.request->Get() : nullptr;
+        if (hReq == nullptr) {
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-        DWORD bytesRead = 0;
-        if (!WinHttpReadData(resp.request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
+        if (!ApplyRemainingManifestTimeouts(hReq, deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"读取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Reading update manifest exceeded the 15-second overall timeout.";
+            return false;
+        }
+        DWORD bytesRead = 0;
+        if (!WinHttpReadData(hReq, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
             DWORD err = GetLastError();
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
             outZh = L"读取更新清单数据中断（WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Interrupted while reading update manifest (WinHTTP=" + std::to_wstring(err) + L").";
+            return false;
+        }
+        if (cancel.IsCancelled()) {
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
+            return false;
+        }
+        // Re-check overall deadline right after WinHttpReadData returns, including on EOF (bytesRead == 0).
+        if (GetTickCount64() >= deadlineTick) {
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"读取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Reading update manifest exceeded the 15-second overall timeout.";
             return false;
         }
         if (bytesRead == 0) {
@@ -2599,28 +2788,38 @@ bool VerifyOpenHandleNotRedirected(HANDLE h, bool expectDirectory) noexcept {
 }
 
 struct FileIdentity {
-    DWORD volumeSerial = 0;
-    DWORD indexHigh = 0;
-    DWORD indexLow = 0;
+    ULONGLONG volumeSerial = 0;
+    std::array<uint8_t, 16> fileId{};
     bool valid = false;
 
     bool Matches(const FileIdentity& other) const noexcept {
         return valid && other.valid &&
                volumeSerial == other.volumeSerial &&
-               indexHigh == other.indexHigh &&
-               indexLow == other.indexLow;
+               fileId == other.fileId;
     }
 };
 
 bool QueryFileIdentity(HANDLE h, FileIdentity& outId) noexcept {
     outId = FileIdentity{};
-    BY_HANDLE_FILE_INFORMATION info{};
-    if (!GetFileInformationByHandle(h, &info)) {
+    FILE_ID_INFO info{};
+    if (!GetFileInformationByHandleEx(h, FileIdInfo, &info, sizeof(info))) {
         return false;
     }
-    outId.volumeSerial = info.dwVolumeSerialNumber;
-    outId.indexHigh = info.nFileIndexHigh;
-    outId.indexLow = info.nFileIndexLow;
+    if (info.VolumeSerialNumber == 0) {
+        return false;
+    }
+    bool allZero = true;
+    for (uint8_t b : info.FileId.Identifier) {
+        if (b != 0u) {
+            allZero = false;
+            break;
+        }
+    }
+    if (allZero) {
+        return false;
+    }
+    outId.volumeSerial = info.VolumeSerialNumber;
+    std::memcpy(outId.fileId.data(), info.FileId.Identifier, outId.fileId.size());
     outId.valid = true;
     return true;
 }
@@ -3150,62 +3349,76 @@ bool TryCreateRunDirUnder(const std::wstring& baseRootRaw, TempDirGuard& outGuar
         return false;
     }
 
-    std::vector<Handle> ancestors;
-    // Open and pin the drive root itself first (no skipping C:\).
-    std::wstring driveRoot = baseRoot.substr(0, 3);
-    Handle rootHandle(CreateFileW(
-        FileSystemPath(driveRoot).c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        nullptr));
-    if (!rootHandle.Valid() || !VerifyOpenHandleNotRedirected(rootHandle.value, /*expectDirectory=*/true)) {
-        return false;
-    }
-    ancestors.push_back(std::move(rootHandle));
-
-    // Walk and pin every ancestor component down to baseRoot.
-    for (size_t i = 3u; i <= baseRoot.size(); ++i) {
-        if (i == 3u && baseRoot.size() > 3u) {
-            continue;
+    // Split path components strictly below the fixed drive root (e.g. C:\).
+    std::vector<std::wstring> segments;
+    size_t pos = 3u;
+    while (pos < baseRoot.size()) {
+        size_t nextSlash = baseRoot.find(L'\\', pos);
+        size_t end = (nextSlash == std::wstring::npos) ? baseRoot.size() : nextSlash;
+        if (end > pos) {
+            std::wstring seg = baseRoot.substr(pos, end - pos);
+            if (!IsSafeSingleSegmentName(seg)) {
+                return false;
+            }
+            segments.push_back(std::move(seg));
         }
-        if (i != baseRoot.size() && baseRoot[i] != L'\\') {
-            continue;
-        }
-        if (baseRoot.size() == 3u) {
+        if (nextSlash == std::wstring::npos) {
             break;
         }
-        std::wstring prefix = baseRoot.substr(0, i);
-        Handle h(CreateFileW(
-            FileSystemPath(prefix).c_str(),
-            FILE_READ_ATTRIBUTES,
-            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-            nullptr,
-            OPEN_EXISTING,
-            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            nullptr));
-        if (!h.Valid() || !VerifyOpenHandleNotRedirected(h.value, /*expectDirectory=*/true)) {
-            return false;
-        }
-        ancestors.push_back(std::move(h));
+        pos = nextSlash + 1u;
     }
 
-    Handle baseDir(CreateFileW(
-        FileSystemPath(baseRoot).c_str(),
-        FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    // FILE_LIST_DIRECTORY enforces share reservations; omitting FILE_SHARE_DELETE prevents
+    // renaming/deleting any held directory component. Only request FILE_ADD_SUBDIRECTORY on baseRoot.
+    constexpr ACCESS_MASK kAncestorDirAccess =
+        FILE_LIST_DIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    constexpr ACCESS_MASK kParentDirAccess =
+        FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    constexpr ULONG kLockShareFlags = FILE_SHARE_READ | FILE_SHARE_WRITE;
+
+    std::wstring driveRoot = baseRoot.substr(0, 3);
+    Handle currentHandle(CreateFileW(
+        FileSystemPath(driveRoot).c_str(),
+        segments.empty() ? kParentDirAccess : kAncestorDirAccess,
+        kLockShareFlags,
         nullptr,
         OPEN_EXISTING,
         FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
         nullptr));
-    if (!baseDir.Valid() || !VerifyOpenHandleNotRedirected(baseDir.value, /*expectDirectory=*/true)) {
+    if (!currentHandle.Valid() || !VerifyOpenHandleNotRedirected(currentHandle.value, /*expectDirectory=*/true)) {
         return false;
     }
 
-    constexpr ACCESS_MASK kParentDirAccess =
-        FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    std::vector<Handle> ancestors;
+    for (size_t i = 0; i < segments.size(); ++i) {
+        const bool isLast = (i + 1u == segments.size());
+        Handle nextHandle;
+        NtStatusT status = OpenOrCreateRelative(
+            currentHandle.value,
+            segments[i],
+            isLast ? kParentDirAccess : kAncestorDirAccess,
+            0,
+            kLockShareFlags,
+            kNtFileOpen,
+            kNtFileDirectoryFile | kNtFileOpenReparsePoint | kNtFileSynchronousIoNonAlert,
+            nextHandle);
+        if (status < 0 || !nextHandle.Valid() ||
+            !VerifyOpenHandleNotRedirected(nextHandle.value, /*expectDirectory=*/true)) {
+            return false;
+        }
+        ancestors.push_back(std::move(currentHandle));
+        currentHandle = std::move(nextHandle);
+    }
+
+    // Reuse the handle already walked from the drive root (no second CreateFileW on baseRoot).
+    Handle baseDir = std::move(currentHandle);
+    std::wstring baseExtended;
+    std::wstring baseNormal;
+    if (!QueryFinalDosPaths(baseDir.value, baseExtended, baseNormal) ||
+        !EqualsAsciiIgnoreCaseW(baseNormal, baseRoot)) {
+        return false;
+    }
+
     Handle steamSentinelDir;
     if (!OpenOrCreateDirectoryRelative(baseDir.value, L"SteamSentinel", /*mustCreateNew=*/false, kParentDirAccess, steamSentinelDir)) {
         return false;
@@ -3230,8 +3443,10 @@ bool TryCreateRunDirUnder(const std::wstring& baseRootRaw, TempDirGuard& outGuar
     FileIdentity runId{};
     std::wstring extendedPath;
     std::wstring normalPath;
+    const std::wstring expectedRunExt = JoinPath(JoinPath(JoinPath(baseExtended, L"SteamSentinel"), L"OnlineSetup"), runDirName);
     if (!QueryFileIdentity(runDir.value, runId) ||
-        !QueryFinalDosPaths(runDir.value, extendedPath, normalPath)) {
+        !QueryFinalDosPaths(runDir.value, extendedPath, normalPath) ||
+        !EqualsAsciiIgnoreCaseW(extendedPath, expectedRunExt)) {
         MarkHandleForDelete(runDir.value);
         runDir.Reset();
         return false;
@@ -3340,6 +3555,8 @@ bool DownloadInstallerSingleMirror(
         return false;
     }
 
+    WinHttpAbortGuard abortGuard(cancel, resp.connect, resp.request);
+
     outFinalUrl = resp.finalUrl;
     outMirrorHost = resp.finalParsed.displayHost;
 
@@ -3366,8 +3583,8 @@ bool DownloadInstallerSingleMirror(
     FileIdentity fileId{};
     if (!runDirGuard.CreateTempFile(tempFileName, file, fileId)) {
         outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"无法在安全临时目录中相对父句柄创建安装包缓存文件。";
-        outEn = L"Failed to create staging file relative to the locked staging directory.";
+        outZh = L"无法在安全临时目录中创建安装包缓存文件（可能被安全软件拦截或目录异常），请重试或前往官方发布页手动下载离线包。";
+        outEn = L"Failed to create staging file (may be blocked by security software or directory permissions). Please retry or download the offline installer from the official releases page.";
         return false;
     }
 
@@ -3416,7 +3633,16 @@ bool DownloadInstallerSingleMirror(
         }
 
         DWORD bytesRead = 0;
-        if (!WinHttpReadData(resp.request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
+        HINTERNET hReq = resp.request ? resp.request->Get() : nullptr;
+        if (hReq == nullptr) {
+            abortTempFile();
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
+            return false;
+        }
+        if (!WinHttpReadData(hReq, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
+            const DWORD err = GetLastError();
             abortTempFile();
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
@@ -3424,7 +3650,6 @@ bool DownloadInstallerSingleMirror(
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
-            DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"下载安装包时连接中断（WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Connection interrupted during installer download (WinHTTP=" + std::to_wstring(err) + L").";
@@ -3755,8 +3980,8 @@ bool VerifyAndRenameInstallerSingleHandle(
     Handle verifyFile;
     if (!runDirGuard.OpenTempFileForVerify(tempFileName, stagedIdentity, verifyFile)) {
         outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"无法相对父句柄以独占读锁重新打开已下载的安装包进行安全校验。";
-        outEn = L"Failed to reopen the staged installer relative to the locked directory.";
+        outZh = L"无法重新打开已下载的安装包进行安全校验（可能被安全软件隔离或占用），请重试或前往官方发布页手动下载离线包。";
+        outEn = L"Failed to reopen the staged installer for verification (may be quarantined or locked by security software). Please retry or download the offline installer from the official releases page.";
         return false;
     }
 
@@ -3824,6 +4049,15 @@ bool VerifyAndRenameInstallerSingleHandle(
         return false;
     }
 
+    // Record the new filename immediately upon successful rename so every subsequent failure
+    // cleans up by (finalFileName, stagedIdentity) rather than leaving an untracked file.
+    runDirGuard.RecordKnownFileRename(tempFileName, finalFileName, stagedIdentity);
+
+    auto cleanupRenamedOnFailure = [&]() -> bool {
+        verifyFile.Reset();
+        return runDirGuard.DeleteKnownFile(finalFileName);
+    };
+
     FileIdentity renamedId{};
     std::wstring renamedExtPath;
     std::wstring renamedNormalPath;
@@ -3832,13 +4066,13 @@ bool VerifyAndRenameInstallerSingleHandle(
         !renamedId.Matches(stagedIdentity) ||
         !QueryFinalDosPaths(verifyFile.value, renamedExtPath, renamedNormalPath) ||
         !EqualsAsciiIgnoreCaseW(renamedExtPath, expectedExtPath)) {
+        cleanupRenamedOnFailure();
         outError = SetupErrorCode::UnsafeLocalPath;
         outZh = L"重命名后的安装包身份或最终路径校验失败。";
         outEn = L"Post-rename installer file identity or final path verification failed.";
         return false;
     }
 
-    runDirGuard.RecordKnownFileRename(tempFileName, finalFileName, stagedIdentity);
     // Close the DELETE-bearing handle so we can acquire a pure read/no-write/no-delete lock
     // (DELETE conflicts with a subsequent FILE_SHARE_READ-only open).
     verifyFile.Reset();
@@ -3854,6 +4088,7 @@ bool VerifyAndRenameInstallerSingleHandle(
         kNtFileNonDirectoryFile | kNtFileOpenReparsePoint | kNtFileSequentialOnly | kNtFileSynchronousIoNonAlert,
         execLock);
     if (lockStatus < 0 || !execLock.Valid()) {
+        runDirGuard.DeleteKnownFile(finalFileName);
         outError = SetupErrorCode::UnsafeLocalPath;
         outZh = L"无法在启动前重新以只读锁打开最终安装包（NTSTATUS=" +
                 FormatHexDwordW(static_cast<DWORD>(lockStatus)) + L"）。";
@@ -3861,6 +4096,11 @@ bool VerifyAndRenameInstallerSingleHandle(
                 FormatHexDwordW(static_cast<DWORD>(lockStatus)) + L").";
         return false;
     }
+
+    auto cleanupExecLockOnFailure = [&]() -> bool {
+        execLock.Reset();
+        return runDirGuard.DeleteKnownFile(finalFileName);
+    };
 
     FileIdentity lockId{};
     std::wstring lockExtPath;
@@ -3870,6 +4110,7 @@ bool VerifyAndRenameInstallerSingleHandle(
         !lockId.Matches(stagedIdentity) ||
         !QueryFinalDosPaths(execLock.value, lockExtPath, lockNormalPath) ||
         !EqualsAsciiIgnoreCaseW(lockExtPath, expectedExtPath)) {
+        cleanupExecLockOnFailure();
         outError = SetupErrorCode::UnsafeLocalPath;
         outZh = L"只读锁定后的安装包身份或最终路径校验失败。";
         outEn = L"Locked installer identity or final path verification failed.";
@@ -3883,10 +4124,17 @@ bool VerifyAndRenameInstallerSingleHandle(
     wasCancelled = false;
     sizeInvalid = false;
     if (!ComputeSha256OnHandle(execLock.value, cancel, finalDigest, finalBytesRead, wasCancelled, sizeInvalid)) {
+        bool deletedOk = cleanupExecLockOnFailure();
         if (wasCancelled) {
             outError = SetupErrorCode::Cancelled;
             outZh = L"操作已由用户取消。";
             outEn = L"The setup operation was cancelled by the user.";
+            return false;
+        }
+        if (!deletedOk) {
+            outError = SetupErrorCode::UnsafeLocalPath;
+            outZh = L"最终安装包复核失败且未能清理缓存文件，已中止操作。";
+            outEn = L"Final installer re-verification failed and staging cleanup did not complete; aborting.";
             return false;
         }
         if (sizeInvalid) {
@@ -3902,6 +4150,13 @@ bool VerifyAndRenameInstallerSingleHandle(
     }
     if (finalBytesRead != bytesRead ||
         !ConstantTimeEquals(finalDigest.data(), expectedSha256.data(), expectedSha256.size())) {
+        bool deletedOk = cleanupExecLockOnFailure();
+        if (!deletedOk) {
+            outError = SetupErrorCode::UnsafeLocalPath;
+            outZh = L"最终安装包复核 SHA-256 不匹配且未能清理缓存文件，已中止操作。";
+            outEn = L"Final installer SHA-256 mismatch and staging cleanup failed; aborting.";
+            return false;
+        }
         outError = SetupErrorCode::Sha256Mismatch;
         outZh = L"最终安装包复核 SHA-256 不匹配，已中止启动。";
         outEn = L"Final locked installer SHA-256 re-verification failed.";
@@ -3918,6 +4173,7 @@ bool VerifyAndRenameInstallerSingleHandle(
                 execLock.value,
                 signingKey.expectedCertSha1,
                 finalTrustStatus)) {
+            cleanupExecLockOnFailure();
             outError = SetupErrorCode::AuthenticodeInvalid;
             outZh = L"最终安装包离线 Authenticode 复核失败（" +
                     FormatHexDwordW(static_cast<DWORD>(finalTrustStatus)) + L"）。";
@@ -4187,15 +4443,26 @@ SetupResult ExecuteOnlineSetupCore(
 
         if (!verifyOk) {
             candidateExecLock.Reset();
-            runDirGuard.DeleteKnownFile(tempFileName);
+            FileIdentity leftoverId{};
+            if (runDirGuard.LookupKnownFile(tempFileName, leftoverId)) {
+                runDirGuard.DeleteKnownFile(tempFileName);
+            }
+            if (runDirGuard.LookupKnownFile(finalFileName, leftoverId)) {
+                runDirGuard.DeleteKnownFile(finalFileName);
+            }
             if (verifyErr == SetupErrorCode::Cancelled) {
                 reportStage(SetupStage::Cancelled, actualHost, versionW, 0, 0, 0.0, idx + 1u, totalAttempts);
                 return MakeCancelled();
             }
-            if (verifyErr == SetupErrorCode::AuthenticodeInvalid ||
+            // Abort immediately if the final target filename could not be cleared or on hard security/path errors.
+            if (runDirGuard.LookupKnownFile(finalFileName, leftoverId) ||
+                verifyErr == SetupErrorCode::AuthenticodeInvalid ||
                 verifyErr == SetupErrorCode::UnsafeLocalPath) {
+                SetupErrorCode failCode = runDirGuard.LookupKnownFile(finalFileName, leftoverId)
+                    ? SetupErrorCode::UnsafeLocalPath
+                    : verifyErr;
                 reportStage(SetupStage::Failed, actualHost, versionW, checkedBytes, checkedBytes, 0.0, idx + 1u, totalAttempts);
-                SetupResult fail = MakeFailure(verifyErr, std::move(verifyZh), std::move(verifyEn));
+                SetupResult fail = MakeFailure(failCode, std::move(verifyZh), std::move(verifyEn));
                 fail.version = versionW;
                 fail.sourceUrl = candidateUrl;
                 fail.fileBytes = checkedBytes;
@@ -4294,8 +4561,14 @@ SetupResult ExecuteOnlineSetupCore(
             zh = L"管理员权限确认（UAC）已取消，未能启动安装向导。";
             en = L"Administrator elevation prompt (UAC) was cancelled; the installer was not started.";
         } else if (launchErr == 4551u) {
-            zh = L"安装包被 Windows 智能应用控制或应用程序控制策略拦截（错误 4551），请检查系统安全设置或从官网获取最新说明。";
-            en = L"Windows Smart App Control or application control policy blocked the installer (error 4551). Check system security settings or visit the releases page.";
+            zh = L"安装包被 Windows 智能应用控制或应用程序控制策略拦截（错误 4551），请检查系统安全设置或前往官方发布页手动下载离线安装包。";
+            en = L"Windows Smart App Control or application control policy blocked the installer (error 4551). Check system security settings or download the offline installer from the official releases page.";
+        } else if (launchErr == 225u || launchErr == 226u || launchErr == 5u || launchErr == 1260u) {
+            zh = L"启动安装包被安全软件、Windows Defender 或系统策略拦截（Win32=" + std::to_wstring(launchErr) +
+                 L"），请检查安全拦截记录后重试，或前往官方发布页手动下载离线安装包。";
+            en = L"Launching the installer was blocked by antivirus, Windows Defender, or system policy (Win32=" +
+                 std::to_wstring(launchErr) +
+                 L"). Review security alerts and retry, or download the offline installer from the official releases page.";
         } else {
             zh = L"无法启动安装向导（Win32=" + std::to_wstring(launchErr) + L"）。";
             en = L"Failed to launch the verified installer (Win32=" + std::to_wstring(launchErr) + L").";

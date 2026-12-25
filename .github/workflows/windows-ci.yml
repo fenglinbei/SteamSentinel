@@ -41,9 +41,11 @@ jobs:
 
           [xml]$appManifest = Get-Content -LiteralPath 'SteamSentinel.App/app.manifest' -Raw
           [xml]$brokerManifest = Get-Content -LiteralPath 'SteamSentinel.Broker/app.manifest' -Raw
+          [xml]$onlineSetupManifest = Get-Content -LiteralPath 'native/SteamSentinel.OnlineSetup.manifest' -Raw
           $expectedManifestVersion = "$version.0"
           if ($appManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion -or
-              $brokerManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion) {
+              $brokerManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion -or
+              $onlineSetupManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion) {
             throw 'Application manifest version drifted from Directory.Build.props.'
           }
           $installer = Get-Content -LiteralPath 'installer/SteamSentinel.iss' -Raw
@@ -224,9 +226,11 @@ jobs:
 
           [xml]$appManifest = Get-Content -LiteralPath 'SteamSentinel.App/app.manifest' -Raw
           [xml]$brokerManifest = Get-Content -LiteralPath 'SteamSentinel.Broker/app.manifest' -Raw
+          [xml]$onlineSetupManifest = Get-Content -LiteralPath 'native/SteamSentinel.OnlineSetup.manifest' -Raw
           $expectedManifestVersion = "$version.0"
           if ($appManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion -or
-              $brokerManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion) {
+              $brokerManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion -or
+              $onlineSetupManifest.assembly.assemblyIdentity.version -ne $expectedManifestVersion) {
             throw 'Application manifest version drifted from Directory.Build.props.'
           }
           $installer = Get-Content -LiteralPath 'installer/SteamSentinel.iss' -Raw
@@ -374,7 +378,7 @@ jobs:
         if: always() && steps.online-setup.outputs.result_path != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: online-setup-results
+          name: SteamSentinel-online-setup-${{ github.sha }}
           path: ${{ steps.online-setup.outputs.result_path }}
           if-no-files-found: error
           retention-days: 30

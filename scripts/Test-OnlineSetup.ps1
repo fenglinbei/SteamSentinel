@@ -1104,7 +1104,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-forged-keyid.sjson', 200, $jsonContentType, $forgedBytes, $null, -1L, -1)
 
         $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-forged-keyid.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $res -AllowedCodes @(7, 6) -AllowedNames @('ManifestSignatureInvalid', 'ManifestInvalidOrTooLarge')
+        Assert-CliRejected -Invocation $res -AllowedCodes @(7) -AllowedNames @('ManifestSignatureInvalid')
     }
 
     # 用例 7：已过期 expiresAtUtc → 拒绝
@@ -1158,7 +1158,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-tampered-installer.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
 
         $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-tampered-installer.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $res -AllowedCodes @(11, 10) -AllowedNames @('Sha256Mismatch', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $res -AllowedCodes @(11) -AllowedNames @('Sha256Mismatch')
     }
 
     # 用例 10：302 跳转至白名单外域名（https://evil.example/setup.exe）→ 拒绝
@@ -1170,7 +1170,7 @@ try {
 
         $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-redirect-evil.sjson" -SkipAuthenticode
         Assert-Condition ($server.GetHitCount('/v1/updates/installers/redirect-evil-setup.exe') -ge 1) 'Expected 302 redirect endpoint to be queried.'
-        Assert-CliRejected -Invocation $res -AllowedCodes @(5, 10) -AllowedNames @('UnsafeUrlOrRedirect', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $res -AllowedCodes @(5) -AllowedNames @('UnsafeUrlOrRedirect')
     }
 
     # 用例 11：清单含非 HTTPS 非白名单 URL（http://evil.example/setup.exe）→ 拒绝
@@ -1180,7 +1180,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-http-evil.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
 
         $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-http-evil.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $res -AllowedCodes @(5, 6, 10) -AllowedNames @('UnsafeUrlOrRedirect', 'ManifestInvalidOrTooLarge', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $res -AllowedCodes @(5) -AllowedNames @('UnsafeUrlOrRedirect')
     }
 
     # 用例 12：0 字节安装包与超限 Content-Length → 拒绝
@@ -1191,7 +1191,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-empty-installer.sjson', 200, $jsonContentType, $emptyManifestBytes, $null, -1L, -1)
 
         $resEmpty = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-empty-installer.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $resEmpty -AllowedCodes @(9, 10) -AllowedNames @('InstallerTooLargeOrEmpty', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $resEmpty -AllowedCodes @(9) -AllowedNames @('InstallerTooLargeOrEmpty')
 
         $oversizedUrl = "$baseUrl/v1/updates/installers/oversized-setup.exe"
         $oversizedPayload = New-ManifestPayloadObject -AppDownloadUrls @($oversizedUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
@@ -1199,7 +1199,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-oversized-installer.sjson', 200, $jsonContentType, $oversizedManifestBytes, $null, -1L, -1)
 
         $resOversized = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-oversized-installer.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $resOversized -AllowedCodes @(9, 10) -AllowedNames @('InstallerTooLargeOrEmpty', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $resOversized -AllowedCodes @(9) -AllowedNames @('InstallerTooLargeOrEmpty')
     }
 
     # 用例 13：Authenticode 真校验（不加 --skip-authenticode）— 未签名测试 exe 预期 AuthenticodeInvalid 拒绝
@@ -1249,7 +1249,7 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-oversized-4gib.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
 
         $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-oversized-4gib.sjson" -SkipAuthenticode
-        Assert-CliRejected -Invocation $res -AllowedCodes @(9, 10) -AllowedNames @('InstallerTooLargeOrEmpty', 'DownloadFailedAllMirrors')
+        Assert-CliRejected -Invocation $res -AllowedCodes @(9) -AllowedNames @('InstallerTooLargeOrEmpty')
     }
 
     # 用例 17：清单缺少必填字段及修订号 1.2.3.0 > 1.2.3 版本比较 → 全部拒绝

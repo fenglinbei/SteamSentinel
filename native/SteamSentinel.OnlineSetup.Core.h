@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -90,12 +91,16 @@ public:
     void Cancel() noexcept;
     bool IsCancelled() const noexcept;
     bool TryBeginLaunching() noexcept;
+    void SetAbortCallback(std::function<void()> cb) const noexcept;
+    void ClearAbortCallback() const noexcept;
 
 private:
     static constexpr int kStateRunning = 0;
     static constexpr int kStateCancelled = 1;
     static constexpr int kStateLaunching = 2;
     std::atomic<int> state_{ kStateRunning };
+    mutable std::mutex abortMutex_;
+    mutable std::function<void()> abortCallback_;
 };
 
 using ProgressCallback = std::function<void(const ProgressUpdate&)>;
