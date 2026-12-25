@@ -14,7 +14,7 @@
 #include <string>
 #include <vector>
 
-#include "GeneratedPinnedCert.h"
+#include <GeneratedPinnedCert.h>
 
 namespace SteamSentinel::OnlineSetup {
 
@@ -89,15 +89,19 @@ class CancelToken {
 public:
     void Cancel() noexcept;
     bool IsCancelled() const noexcept;
+    bool TryBeginLaunching() noexcept;
 
 private:
-    std::atomic<bool> cancelled_{ false };
+    static constexpr int kStateRunning = 0;
+    static constexpr int kStateCancelled = 1;
+    static constexpr int kStateLaunching = 2;
+    std::atomic<int> state_{ kStateRunning };
 };
 
 using ProgressCallback = std::function<void(const ProgressUpdate&)>;
 
 SetupResult RunOnlineSetupFlow(
-    const CancelToken& cancel,
+    CancelToken& cancel,
     const ProgressCallback& onProgress,
     const std::function<void(const std::wstring& version)>& onLaunched);
 

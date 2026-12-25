@@ -9,7 +9,7 @@ int wmain(int argc, wchar_t** argv) {
 
 #else
 
-#include "GeneratedPinnedCert.h"
+#include <GeneratedPinnedCert.h>
 
 #include <commctrl.h>
 
@@ -17,7 +17,9 @@ int wmain(int argc, wchar_t** argv) {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -36,12 +38,13 @@ using SteamSentinel::OnlineSetup::kFallbackReleasesUrl;
 constexpr wchar_t kSingleInstanceMutexName[] = L"Local\\SteamSentinel.OnlineSetup.SingleInstance";
 constexpr wchar_t kWindowClassName[] = L"SteamSentinelOnlineSetupWindow";
 
-constexpr UINT kMsgProgress = WM_APP + 1;
-constexpr UINT kMsgLaunched = WM_APP + 2;
-constexpr UINT kMsgFinished = WM_APP + 3;
+// Single payload-free wake message; objects live strictly in the in-process queue.
+constexpr UINT kMsgDrainQueue = WM_APP + 1;
 
 constexpr UINT_PTR kCopyResetTimerId = 1;
+constexpr UINT_PTR kQueuePollTimerId = 2;
 constexpr UINT kCopyResetDelayMs = 2000;
+constexpr UINT kQueuePollIntervalMs = 250;
 constexpr ULONGLONG kProgressThrottleMs = 50;
 
 constexpr int kCtrlTitleId = 1001;
@@ -328,37 +331,58 @@ void AppendSegment(std::wstring& target, const std::wstring& segment) {
 }
 
 std::wstring FormatAttempt(const UiStrings& strings, uint32_t attemptIndex, uint32_t totalAttempts) {
-    if (attemptIndex == 0 || totalAttempts <= 1) return {};
+    // Only show backup mirror badge after the primary attempt failed to avoid confusing first-run users.
+    if (attemptIndex <= 1 || totalAttempts <= 1) return {};
     wchar_t buffer[64]{};
     if (strings.isChinese) {
-        swprintf_s(buffer, L"第 %u/%u 次", static_cast<unsigned>(attemptIndex), static_cast<unsigned>(totalAttempts));
+        swprintf_s(buffer, L"备用镜像 %u/%u", static_cast<unsigned>(attemptIndex), static_cast<unsigned>(totalAttempts));
     } else {
-        swprintf_s(buffer, L"Attempt %u/%u", static_cast<unsigned>(attemptIndex), static_cast<unsigned>(totalAttempts));
+        swprintf_s(buffer, L"Backup mirror %u/%u", static_cast<unsigned>(attemptIndex), static_cast<unsigned>(totalAttempts));
     }
     return buffer;
 }
 
-template <typename T>
-void PostOwnedMessage(HWND hwnd, UINT msg, WPARAM wParam, T value) noexcept {
-    try {
-        auto payload = std::make_unique<T>(std::move(value));
-        if (PostMessageW(hwnd, msg, wParam, reinterpret_cast<LPARAM>(payload.get()))) {
-            payload.release();
-        }
-    } catch (...) {
-    }
-}
+struct UiEvent {
+    enum class Kind {
+        Progress,
+        Launched,
+        Finished
+    };
 
-void DrainOwnedMessages(HWND hwnd) noexcept {
-    MSG msg{};
-    while (PeekMessageW(&msg, hwnd, kMsgProgress, kMsgFinished, PM_REMOVE)) {
-        if (msg.message == kMsgProgress) {
-            delete reinterpret_cast<ProgressUpdate*>(msg.lParam);
-        } else if (msg.message == kMsgLaunched) {
-            delete reinterpret_cast<std::wstring*>(msg.lParam);
-        } else if (msg.message == kMsgFinished) {
-            delete reinterpret_cast<SetupResult*>(msg.lParam);
+    Kind kind = Kind::Progress;
+    WPARAM generation = 0;
+    ProgressUpdate progress{};
+    std::wstring launchedVersion;
+    SetupResult result{};
+};
+
+struct UiEventQueue {
+    std::mutex mutex;
+    std::deque<UiEvent> events;
+};
+
+void EnqueueUiEvent(HWND hwnd, const std::shared_ptr<UiEventQueue>& queue, UiEvent event) noexcept {
+    if (!queue) return;
+    try {
+        {
+            std::lock_guard<std::mutex> lock(queue->mutex);
+            if (event.kind == UiEvent::Kind::Progress && !queue->events.empty()) {
+                UiEvent& tail = queue->events.back();
+                if (tail.kind == UiEvent::Kind::Progress &&
+                    tail.generation == event.generation &&
+                    tail.progress.stage == event.progress.stage &&
+                    tail.progress.attemptIndex == event.progress.attemptIndex) {
+                    tail = std::move(event);
+                } else {
+                    queue->events.push_back(std::move(event));
+                }
+            } else {
+                queue->events.push_back(std::move(event));
+            }
         }
+        // Best-effort wake; the fallback poll timer guarantees eventual delivery even if the queue is full.
+        PostMessageW(hwnd, kMsgDrainQueue, 0, 0);
+    } catch (...) {
     }
 }
 
@@ -424,9 +448,12 @@ struct AppState {
     bool isMarquee = true;
     bool isFailed = false;
     bool isCancelling = false;
+    bool isLaunching = false;
     bool launched = false;
     bool workerRunning = false;
     bool copyTimerActive = false;
+    bool pollTimerActive = false;
+    bool needsRelayoutOnRestore = false;
     WPARAM runGeneration = 0;
     int exitCode = 0;
 
@@ -434,6 +461,7 @@ struct AppState {
     std::wstring currentDetail;
 
     std::shared_ptr<CancelToken> cancelToken;
+    std::shared_ptr<UiEventQueue> eventQueue = std::make_shared<UiEventQueue>();
     std::thread worker;
 
     ~AppState() {
@@ -592,6 +620,12 @@ void ClampWindowToWorkArea(HWND hwnd, int& x, int& y, int width, int height) noe
 }
 
 void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool useProvidedOrigin, int providedX, int providedY) noexcept {
+    if (IsIconic(hwnd)) {
+        state.needsRelayoutOnRestore = true;
+        return;
+    }
+    state.needsRelayoutOnRestore = false;
+
     const UINT dpi = state.dpi;
     const int clientW = ScalePx(kBaseClientWidth, dpi);
     const int padX = ScalePx(kPadX, dpi);
@@ -703,10 +737,18 @@ void ResetCopyButtonLabel(HWND hwnd, AppState& state) noexcept {
     }
 }
 
+void StopQueuePollTimer(HWND hwnd, AppState& state) noexcept {
+    if (state.pollTimerActive) {
+        KillTimer(hwnd, kQueuePollTimerId);
+        state.pollTimerActive = false;
+    }
+}
+
 void EnterRunningState(HWND hwnd, AppState& state) {
     ResetCopyButtonLabel(hwnd, state);
     state.isFailed = false;
     state.isCancelling = false;
+    state.isLaunching = false;
     state.launched = false;
 
     SetLabelText(state.titleLabel, state.currentTitle, state.strings.titleChecking);
@@ -721,8 +763,8 @@ void EnterRunningState(HWND hwnd, AppState& state) {
     }
 
     LayoutControls(hwnd, state, false, false, 0, 0);
-    if (state.cancelButton != nullptr) {
-        SetFocus(state.cancelButton);
+    if (state.cancelButton != nullptr && !IsIconic(hwnd)) {
+        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(state.cancelButton), TRUE);
     }
 }
 
@@ -756,13 +798,13 @@ void EnterFailureState(HWND hwnd, AppState& state, const SetupResult& result) {
     SetLabelText(state.detailLabel, state.currentDetail, detail);
 
     LayoutControls(hwnd, state, false, false, 0, 0);
-    if (state.retryButton != nullptr) {
-        SetFocus(state.retryButton);
+    if (state.retryButton != nullptr && !IsIconic(hwnd)) {
+        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(state.retryButton), TRUE);
     }
 }
 
 void TriggerCancel(AppState& state) {
-    if (!state.workerRunning || state.launched || state.isCancelling) return;
+    if (!state.workerRunning || state.launched || state.isLaunching || state.isCancelling) return;
     state.isCancelling = true;
     if (state.cancelToken) {
         state.cancelToken->Cancel();
@@ -776,7 +818,8 @@ void TriggerCancel(AppState& state) {
 }
 
 void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
-    if (state.isFailed || state.isCancelling || state.launched) return;
+    if (state.isFailed || state.launched) return;
+    if (state.isCancelling && update.stage != SetupStage::Launching) return;
 
     const UiStrings& s = state.strings;
     std::wstring nextTitle;
@@ -828,6 +871,11 @@ void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
             break;
 
         case SetupStage::Launching:
+            state.isCancelling = false;
+            state.isLaunching = true;
+            if (state.cancelButton != nullptr) {
+                EnableWindow(state.cancelButton, FALSE);
+            }
             nextTitle = s.titleLaunching;
             if (!update.version.empty()) {
                 nextDetail = std::wstring(L"SteamSentinel ") + update.version;
@@ -856,22 +904,25 @@ void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
 
 void StartWorker(HWND hwnd, AppState& state) {
     JoinWorker(state);
+    StopQueuePollTimer(hwnd, state);
     EnterRunningState(hwnd, state);
 
     state.runGeneration += 1;
     const WPARAM generation = state.runGeneration;
     auto cancel = std::make_shared<CancelToken>();
+    auto queue = state.eventQueue;
     state.cancelToken = cancel;
     state.workerRunning = true;
+    state.pollTimerActive = SetTimer(hwnd, kQueuePollTimerId, kQueuePollIntervalMs, nullptr) != 0;
 
     try {
-        state.worker = std::thread([hwnd, generation, cancel]() {
+        state.worker = std::thread([hwnd, generation, cancel, queue]() {
             ULONGLONG lastProgressTick = 0;
             SetupStage lastStage = SetupStage::Checking;
             uint32_t lastAttempt = 0;
             bool hasSentProgress = false;
 
-            auto onProgress = [hwnd, generation, &lastProgressTick, &lastStage, &lastAttempt, &hasSentProgress](const ProgressUpdate& update) {
+            auto onProgress = [hwnd, generation, queue, &lastProgressTick, &lastStage, &lastAttempt, &hasSentProgress](const ProgressUpdate& update) {
                 const ULONGLONG now = GetTickCount64();
                 const bool stageChanged = !hasSentProgress || update.stage != lastStage || update.attemptIndex != lastAttempt;
                 const bool finishedDownload = update.totalBytes > 0 && update.bytesDownloaded >= update.totalBytes;
@@ -882,11 +933,19 @@ void StartWorker(HWND hwnd, AppState& state) {
                 lastStage = update.stage;
                 lastAttempt = update.attemptIndex;
                 hasSentProgress = true;
-                PostOwnedMessage(hwnd, kMsgProgress, generation, update);
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::Progress;
+                ev.generation = generation;
+                ev.progress = update;
+                EnqueueUiEvent(hwnd, queue, std::move(ev));
             };
 
-            auto onLaunched = [hwnd, generation](const std::wstring& version) {
-                PostOwnedMessage(hwnd, kMsgLaunched, generation, version);
+            auto onLaunched = [hwnd, generation, queue](const std::wstring& version) {
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::Launched;
+                ev.generation = generation;
+                ev.launchedVersion = version;
+                EnqueueUiEvent(hwnd, queue, std::move(ev));
             };
 
             SetupResult result;
@@ -899,9 +958,14 @@ void StartWorker(HWND hwnd, AppState& state) {
                 result.errorDetailEn = L"An unexpected internal error occurred in the online bootstrapper.";
             }
 
-            PostOwnedMessage(hwnd, kMsgFinished, generation, std::move(result));
+            UiEvent doneEvent;
+            doneEvent.kind = UiEvent::Kind::Finished;
+            doneEvent.generation = generation;
+            doneEvent.result = std::move(result);
+            EnqueueUiEvent(hwnd, queue, std::move(doneEvent));
         });
     } catch (...) {
+        StopQueuePollTimer(hwnd, state);
         state.workerRunning = false;
         SetupResult failure;
         failure.success = false;
@@ -909,6 +973,55 @@ void StartWorker(HWND hwnd, AppState& state) {
         failure.errorDetailZh = L"无法启动下载工作线程。";
         failure.errorDetailEn = L"Unable to start the download worker thread.";
         EnterFailureState(hwnd, state, failure);
+    }
+}
+
+void DrainUiEvents(HWND hwnd, AppState& state) {
+    if (!state.eventQueue) return;
+    std::deque<UiEvent> batch;
+    {
+        std::lock_guard<std::mutex> lock(state.eventQueue->mutex);
+        batch.swap(state.eventQueue->events);
+    }
+    for (UiEvent& ev : batch) {
+        if (ev.generation != state.runGeneration) {
+            continue;
+        }
+        if (ev.kind == UiEvent::Kind::Progress) {
+            ApplyProgressUpdate(state, ev.progress);
+        } else if (ev.kind == UiEvent::Kind::Launched) {
+            state.isLaunching = true;
+            state.launched = true;
+            if (state.copyTimerActive) {
+                KillTimer(hwnd, kCopyResetTimerId);
+                state.copyTimerActive = false;
+            }
+            ShowWindow(hwnd, SW_HIDE);
+        } else if (ev.kind == UiEvent::Kind::Finished) {
+            StopQueuePollTimer(hwnd, state);
+            JoinWorker(state);
+            if (state.launched) {
+                if (ev.result.hasInstallerExitCode) {
+                    state.exitCode = static_cast<int>(ev.result.installerExitCode);
+                } else {
+                    state.exitCode = ev.result.success ? 0 : 1;
+                }
+                DestroyWindow(hwnd);
+                return;
+            }
+            if (ev.result.cancelled || ev.result.errorCode == SetupErrorCode::Cancelled) {
+                state.exitCode = ERROR_CANCELLED;
+                DestroyWindow(hwnd);
+                return;
+            }
+            if (ev.result.success) {
+                state.exitCode = 0;
+                DestroyWindow(hwnd);
+                return;
+            }
+            state.exitCode = 1;
+            EnterFailureState(hwnd, state, ev.result);
+        }
     }
 }
 
@@ -1020,6 +1133,26 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             return 0;
         }
 
+        case WM_SIZE:
+            if (wParam == SIZE_RESTORED || wParam == SIZE_MAXIMIZED) {
+                if (state->needsRelayoutOnRestore) {
+                    LayoutControls(hwnd, *state, false, false, 0, 0);
+                }
+            }
+            return 0;
+
+        case WM_ACTIVATE:
+            if (LOWORD(wParam) != WA_INACTIVE && HIWORD(wParam) == 0 && !state->launched) {
+                HWND focused = GetFocus();
+                if (focused == nullptr || focused == hwnd) {
+                    HWND preferred = state->isFailed ? state->retryButton : state->cancelButton;
+                    if (preferred != nullptr && IsWindowVisible(preferred) && IsWindowEnabled(preferred)) {
+                        SendMessageW(hwnd, WM_NEXTDLGCTL, reinterpret_cast<WPARAM>(preferred), TRUE);
+                    }
+                }
+            }
+            return 0;
+
         case WM_PAINT:
             PaintWindow(hwnd, *state);
             return 0;
@@ -1087,62 +1220,19 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 ResetCopyButtonLabel(hwnd, *state);
                 return 0;
             }
+            if (wParam == kQueuePollTimerId) {
+                DrainUiEvents(hwnd, *state);
+                return 0;
+            }
             break;
 
-        case kMsgProgress: {
-            std::unique_ptr<ProgressUpdate> payload(reinterpret_cast<ProgressUpdate*>(lParam));
-            if (payload && wParam == state->runGeneration) {
-                ApplyProgressUpdate(*state, *payload);
-            }
+        case kMsgDrainQueue:
+            DrainUiEvents(hwnd, *state);
             return 0;
-        }
-
-        case kMsgLaunched: {
-            std::unique_ptr<std::wstring> payload(reinterpret_cast<std::wstring*>(lParam));
-            if (wParam == state->runGeneration) {
-                state->launched = true;
-                if (state->copyTimerActive) {
-                    KillTimer(hwnd, kCopyResetTimerId);
-                    state->copyTimerActive = false;
-                }
-                ShowWindow(hwnd, SW_HIDE);
-            }
-            return 0;
-        }
-
-        case kMsgFinished: {
-            std::unique_ptr<SetupResult> payload(reinterpret_cast<SetupResult*>(lParam));
-            if (!payload || wParam != state->runGeneration) {
-                return 0;
-            }
-            JoinWorker(*state);
-            if (state->launched) {
-                if (payload->hasInstallerExitCode) {
-                    state->exitCode = static_cast<int>(payload->installerExitCode);
-                } else {
-                    state->exitCode = payload->success ? 0 : 1;
-                }
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (payload->cancelled || payload->errorCode == SetupErrorCode::Cancelled) {
-                state->exitCode = ERROR_CANCELLED;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            if (payload->success) {
-                state->exitCode = 0;
-                DestroyWindow(hwnd);
-                return 0;
-            }
-            state->exitCode = 1;
-            EnterFailureState(hwnd, *state, *payload);
-            return 0;
-        }
 
         case WM_CLOSE:
             if (state->workerRunning) {
-                if (!state->launched) {
+                if (!state->launched && !state->isLaunching) {
                     TriggerCancel(*state);
                 }
                 return 0;
@@ -1156,11 +1246,15 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 KillTimer(hwnd, kCopyResetTimerId);
                 state->copyTimerActive = false;
             }
-            if (state->cancelToken && !state->launched) {
+            StopQueuePollTimer(hwnd, *state);
+            if (state->cancelToken && !state->launched && !state->isLaunching) {
                 state->cancelToken->Cancel();
             }
             JoinWorker(*state);
-            DrainOwnedMessages(hwnd);
+            if (state->eventQueue) {
+                std::lock_guard<std::mutex> lock(state->eventQueue->mutex);
+                state->eventQueue->events.clear();
+            }
             PostQuitMessage(state->exitCode);
             return 0;
 

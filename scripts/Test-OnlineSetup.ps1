@@ -175,11 +175,16 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         }
     }
 
-    private SteamSentinelOnlineSetupRoute MatchRoute(string path)
+    private SteamSentinelOnlineSetupRoute MatchRoute(string rawTarget, string path)
     {
         lock (_sync)
         {
             SteamSentinelOnlineSetupRoute route;
+            if (!string.IsNullOrEmpty(rawTarget) && _routes.TryGetValue(rawTarget, out route))
+            {
+                Interlocked.Increment(ref route.HitCount);
+                return route;
+            }
             if (_routes.TryGetValue(path, out route))
             {
                 Interlocked.Increment(ref route.HitCount);
@@ -219,8 +224,9 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         HttpListenerResponse resp = ctx.Response;
         try
         {
+            string rawTarget = ctx.Request.Url != null ? ctx.Request.Url.PathAndQuery : "/";
             string path = ctx.Request.Url != null ? ctx.Request.Url.AbsolutePath : "/";
-            SteamSentinelOnlineSetupRoute route = MatchRoute(path);
+            SteamSentinelOnlineSetupRoute route = MatchRoute(rawTarget, path);
             resp.KeepAlive = false;
             if (route == null)
             {
@@ -372,7 +378,7 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             int qIdx = rawTarget.IndexOf('?');
             string path = qIdx >= 0 ? rawTarget.Substring(0, qIdx) : rawTarget;
 
-            SteamSentinelOnlineSetupRoute route = MatchRoute(path);
+            SteamSentinelOnlineSetupRoute route = MatchRoute(rawTarget, path);
             if (route == null)
             {
                 byte[] nfBody = Encoding.UTF8.GetBytes("not found");
@@ -815,14 +821,40 @@ try {
     $server.RegisterRoute('/v1/updates/installers/redirect-evil-setup.exe', 302, 'text/plain; charset=utf-8', [byte[]]@(), 'https://evil.example/setup.exe', -1L, -1)
     $server.RegisterRoute('/v1/updates/installers/empty-setup.exe', 200, $binContentType, [byte[]]@(), $null, 0L, -1)
     $server.RegisterRoute('/v1/updates/installers/oversized-setup.exe', 200, $binContentType, $unsignedInstallerBytes, $null, 1073741825L, -1)
+    $server.RegisterRoute('/v1/updates/installers/oversized-4gib-setup.exe', 200, $binContentType, $unsignedInstallerBytes, $null, 4294967297L, -1)
+    $server.RegisterRoute('/v1/updates/installers/query-target.exe', 302, 'text/plain; charset=utf-8', [byte[]]@(), '?hop=1', -1L, -1)
+    $server.RegisterRoute('/v1/updates/installers/query-target.exe?hop=1', 200, $binContentType, $unsignedInstallerBytes, $null, -1L, -1)
     $server.RegisterRoute('/v1/updates/installers/signed-primary-setup.exe', 200, $binContentType, $signedInstallerBytes, $null, -1L, -1)
     $server.RegisterRoute('/v1/updates/installers/signed-wrong-setup.exe', 200, $binContentType, $wrongSignedInstallerBytes, $null, -1L, -1)
+
+    # 编译并签署无副作用的真实启动验证 exe（winexe 无黑框，写入外部标记文件记录工作目录后立即返回 0）
+    $launchMarkerPath = Join-Path $tempRoot 'live-launch-marker.txt'
+    $liveDummyCsPath = Join-Path $fixturesDir 'DummyLaunchSetup.cs'
+    $liveDummySource = "using System; using System.IO; public static class DummyLaunchSetup { public static int Main() { File.WriteAllText(@`"$launchMarkerPath`", Environment.CurrentDirectory); return 0; } }"
+    [IO.File]::WriteAllText($liveDummyCsPath, $liveDummySource, $utf8NoBom)
+    $liveDummyUnsignedPath = Join-Path $fixturesDir 'SteamSentinel-live-launch-unsigned.exe'
+    $global:LASTEXITCODE = 0
+    $cscLiveOut = & $cscPath '/nologo' '/target:winexe' '/platform:x64' '/optimize+' "/out:$liveDummyUnsignedPath" $liveDummyCsPath 2>&1
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $liveDummyUnsignedPath -PathType Leaf)) {
+        throw "Failed to compile live-launch dummy winexe (exit $LASTEXITCODE): $($cscLiveOut | Out-String)"
+    }
+    $liveDummySignedPath = Join-Path $fixturesDir 'SteamSentinel-live-launch-signed.exe'
+    Copy-Item -LiteralPath $liveDummyUnsignedPath -Destination $liveDummySignedPath -Force
+    $global:LASTEXITCODE = 0
+    $signOutLive = & $signToolPath 'sign' '/f' $primarySigner.PfxPath '/p' $primarySigner.PfxPassword '/fd' 'SHA256' $liveDummySignedPath 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "signtool.exe failed to sign live-launch dummy winexe (exit $LASTEXITCODE): $($signOutLive | Out-String)"
+    }
+    $liveDummySignedBytes = [IO.File]::ReadAllBytes($liveDummySignedPath)
+    $liveDummySignedSha256 = Get-BytesSha256Hex -Bytes $liveDummySignedBytes
+    $server.RegisterRoute('/v1/updates/installers/signed-live-launch.exe', 200, $binContentType, $liveDummySignedBytes, $null, -1L, -1)
 
     function Invoke-OnlineSetupCli {
         param(
             [Parameter(Mandatory = $true)][string]$ManifestUrl,
             [string]$CertDerPath = $primarySigner.CerPath,
             [switch]$SkipAuthenticode,
+            [switch]$NoDryRun,
             [int]$TimeoutMs = 45000
         )
 
@@ -844,7 +876,9 @@ try {
         $cliArgs.Add($ManifestUrl)
         $cliArgs.Add('--cert-der')
         $cliArgs.Add($CertDerPath)
-        $cliArgs.Add('--dry-run')
+        if (-not $NoDryRun) {
+            $cliArgs.Add('--dry-run')
+        }
         $cliArgs.Add('--allow-http-loopback')
         if ($SkipAuthenticode) {
             $cliArgs.Add('--skip-authenticode')
@@ -1206,6 +1240,75 @@ try {
         Assert-Condition (([string]$res.Json.sha256Hex).ToUpperInvariant() -ceq $signedInstallerSha256) "Signed installer SHA-256 mismatch: expected $signedInstallerSha256, got $($res.Json.sha256Hex)"
         Assert-Condition ([long]$res.Json.fileBytes -eq $signedInstallerBytes.LongLength) "Signed installer byte count mismatch: expected $($signedInstallerBytes.LongLength), got $($res.Json.fileBytes)"
     }
+
+    # 用例 16：跨 32 位边界的 Content-Length (4 GiB + 1) → 拒绝
+    Run-TestCase '16-reject-oversized-content-length-over-4gib' {
+        $over4gUrl = "$baseUrl/v1/updates/installers/oversized-4gib-setup.exe"
+        $payload = New-ManifestPayloadObject -AppDownloadUrls @($over4gUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
+        $manifestBytes = New-SignedManifestBytes -PayloadObject $payload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-oversized-4gib.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
+
+        $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-oversized-4gib.sjson" -SkipAuthenticode
+        Assert-CliRejected -Invocation $res -AllowedCodes @(9, 10) -AllowedNames @('InstallerTooLargeOrEmpty', 'DownloadFailedAllMirrors')
+    }
+
+    # 用例 17：清单缺少必填字段及修订号 1.2.3.0 > 1.2.3 版本比较 → 全部拒绝
+    Run-TestCase '17-reject-manifest-missing-required-fields-and-version-revision' {
+        $goodUrl = "$baseUrl/v1/updates/installers/good-unsigned-setup.exe"
+        foreach ($requiredField in @('minimumSupportedAppVersion', 'latestRuleVersion', 'rulePackageUrl', 'rulePackageSha256')) {
+            $payload = New-ManifestPayloadObject -AppDownloadUrls @($goodUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
+            $payload.Remove($requiredField)
+            $manifestBytes = New-SignedManifestBytes -PayloadObject $payload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+            $routePath = "/v1/updates/manifest-missing-$requiredField.sjson"
+            $server.RegisterRoute($routePath, 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
+
+            $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl$routePath" -SkipAuthenticode
+            Assert-CliRejected -Invocation $res -AllowedCodes @(6) -AllowedNames @('ManifestInvalidOrTooLarge')
+        }
+
+        $revPayload = New-ManifestPayloadObject -AppDownloadUrls @($goodUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion '1.2.3'
+        $revPayload['minimumSupportedAppVersion'] = '1.2.3.0'
+        $revManifestBytes = New-SignedManifestBytes -PayloadObject $revPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-rev-mismatch.sjson', 200, $jsonContentType, $revManifestBytes, $null, -1L, -1)
+
+        $revRes = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-rev-mismatch.sjson" -SkipAuthenticode
+        Assert-CliRejected -Invocation $revRes -AllowedCodes @(6) -AllowedNames @('ManifestInvalidOrTooLarge')
+    }
+
+    # 用例 18：非 dry-run 真实启动已签名无副作用程序，核验读锁下启动、工作目录与退出后零残留
+    Run-TestCase '18-live-launch-pinned-signed-dummy-and-wait-cleanup' {
+        if (Test-Path -LiteralPath $launchMarkerPath) {
+            Remove-Item -LiteralPath $launchMarkerPath -Force
+        }
+        $liveUrl = "$baseUrl/v1/updates/installers/signed-live-launch.exe"
+        $payload = New-ManifestPayloadObject -AppDownloadUrls @($liveUrl) -AppInstallerSha256 $liveDummySignedSha256 -AppVersion $productVersion
+        $manifestBytes = New-SignedManifestBytes -PayloadObject $payload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-live-launch.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
+
+        $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-live-launch.sjson" -NoDryRun
+        Assert-ZeroResidue -Invocation $res
+        $msgEn = Get-JsonField -JsonObject $res.Json -FieldName 'messageEn' -DefaultValue ''
+        Assert-Condition ($res.ExitCode -eq 0 -and [bool]$res.Json.ok -eq $true) "Live launch failed (exit=$($res.ExitCode)): $msgEn ($($res.Stderr))"
+        Assert-Condition (Test-Path -LiteralPath $launchMarkerPath -PathType Leaf) 'Live-launch dummy executable did not run (marker file missing).'
+        $recordedCwd = ([IO.File]::ReadAllText($launchMarkerPath, $utf8NoBom)).Trim()
+        Assert-Condition ($recordedCwd -match '\\SteamSentinel\\OnlineSetup\\Run-[0-9a-f]{32}$') "Unexpected live-launch working directory: $recordedCwd"
+        Assert-Condition (-not (Test-Path -LiteralPath $recordedCwd)) "Live-launch staging directory was not cleaned up: $recordedCwd"
+    }
+
+    # 用例 19：纯 ?query 重定向保留当前文件名
+    Run-TestCase '19-redirect-relative-query-preserves-path' {
+        $queryUrl = "$baseUrl/v1/updates/installers/query-target.exe"
+        $payload = New-ManifestPayloadObject -AppDownloadUrls @($queryUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
+        $manifestBytes = New-SignedManifestBytes -PayloadObject $payload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-query-redirect.sjson', 200, $jsonContentType, $manifestBytes, $null, -1L, -1)
+
+        $res = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-query-redirect.sjson" -SkipAuthenticode
+        Assert-ZeroResidue -Invocation $res
+        $msgEn = Get-JsonField -JsonObject $res.Json -FieldName 'messageEn' -DefaultValue ''
+        Assert-Condition ($res.ExitCode -eq 0 -and [bool]$res.Json.ok -eq $true) "Relative ?query redirect failed (exit=$($res.ExitCode)): $msgEn"
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/query-target.exe') -eq 1) 'Initial query-redirect route was not hit exactly once.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/query-target.exe?hop=1') -eq 1) 'Resolved ?hop=1 target route preserving filename was not hit.'
+    }
 }
 catch {
     $tests.Add([pscustomobject][ordered]@{
@@ -1254,6 +1357,34 @@ finally {
 }
 
 [pscustomobject]$summary
-if ($summary.failed -gt 0 -or $summary.skipped -gt 0 -or $summary.passed -lt 12) {
-    throw "Online setup end-to-end verification failed (passed=$($summary.passed), failed=$($summary.failed), skipped=$($summary.skipped)); see $ResultsPath"
+$requiredTests = @(
+    '01-production-pe-security-size-and-zero-test-surface',
+    '02-happy-path-valid-rsa-pss-manifest-and-installer',
+    '03-fallback-to-secondary-mirror-on-primary-http-500',
+    '04-fallback-to-secondary-mirror-on-primary-truncated-stream',
+    '05-reject-manifest-with-1-byte-tampered-payload',
+    '06-reject-manifest-with-forged-key-id',
+    '07-reject-expired-manifest',
+    '08-reject-duplicate-json-keys-in-manifest',
+    '09-reject-tampered-installer-sha256-mismatch-zero-residue',
+    '10-reject-302-redirect-to-unwhitelisted-domain',
+    '11-reject-non-https-untrusted-url-in-manifest',
+    '12-reject-empty-and-oversized-content-length-installer',
+    '13-authenticode-reject-unsigned-installer',
+    '14-authenticode-reject-wrong-signer-thumbprint',
+    '15-authenticode-accept-pinned-signer-installer',
+    '16-reject-oversized-content-length-over-4gib',
+    '17-reject-manifest-missing-required-fields-and-version-revision',
+    '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
+    '19-redirect-relative-query-preserves-path'
+)
+$testByName = @{}
+foreach ($item in @($tests)) {
+    $testByName[[string]$item.name] = $item
+}
+$missingOrFailed = @($requiredTests | Where-Object {
+    -not $testByName.ContainsKey($_) -or -not [bool]$testByName[$_].passed -or [bool]$testByName[$_].skipped
+})
+if ($summary.failed -gt 0 -or $summary.skipped -gt 0 -or $summary.passed -lt $requiredTests.Count -or $missingOrFailed.Count -gt 0) {
+    throw "Online setup end-to-end verification failed (passed=$($summary.passed), failed=$($summary.failed), skipped=$($summary.skipped), missing=$($missingOrFailed -join ',')); see $ResultsPath"
 }

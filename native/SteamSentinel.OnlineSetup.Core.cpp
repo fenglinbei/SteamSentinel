@@ -31,11 +31,17 @@
 namespace SteamSentinel::OnlineSetup {
 
 void CancelToken::Cancel() noexcept {
-    cancelled_.store(true, std::memory_order_release);
+    int expected = kStateRunning;
+    state_.compare_exchange_strong(expected, kStateCancelled, std::memory_order_acq_rel);
 }
 
 bool CancelToken::IsCancelled() const noexcept {
-    return cancelled_.load(std::memory_order_acquire);
+    return state_.load(std::memory_order_acquire) == kStateCancelled;
+}
+
+bool CancelToken::TryBeginLaunching() noexcept {
+    int expected = kStateRunning;
+    return state_.compare_exchange_strong(expected, kStateLaunching, std::memory_order_acq_rel);
 }
 
 namespace {
@@ -54,6 +60,7 @@ constexpr int64_t kTicksPerSecond = 10000000LL;
 constexpr int64_t kTicksPerDay = 86400LL * kTicksPerSecond;
 constexpr int64_t kWindowsToUnixEpochTicks = 116444736000000000LL;
 constexpr int kManifestTimeoutMs = 15000;
+constexpr ULONGLONG kManifestOverallTimeoutMs = 15000ULL;
 constexpr int kInstallerConnectTimeoutMs = 15000;
 constexpr int kInstallerIoTimeoutMs = 30000;
 constexpr ULONGLONG kInstallerOverallTimeoutMs = 10ULL * 60ULL * 1000ULL;
@@ -748,12 +755,20 @@ struct JsonValue {
     std::map<std::string, JsonValue> objectVal;
 };
 
+struct JsonLimits {
+    size_t maxTotalNodes = 64u;
+    size_t maxObjectEntries = 16u;
+    size_t maxArrayElements = 16u;
+    size_t maxKeyBytes = 128u;
+};
+
 class StrictJsonParser {
 public:
-    StrictJsonParser(const uint8_t* data, size_t len) noexcept
-        : data_(data), len_(len) {}
+    StrictJsonParser(const uint8_t* data, size_t len, JsonLimits limits = JsonLimits{}) noexcept
+        : data_(data), len_(len), limits_(limits) {}
 
     bool Parse(JsonValue& outRoot) {
+        nodeCount_ = 0u;
         if (data_ == nullptr || len_ == 0) {
             return false;
         }
@@ -772,6 +787,8 @@ private:
     const uint8_t* data_ = nullptr;
     size_t len_ = 0;
     size_t pos_ = 0;
+    JsonLimits limits_{};
+    size_t nodeCount_ = 0u;
 
     static bool IsJsonWhitespace(uint8_t b) noexcept {
         return b == 0x20u || b == 0x09u || b == 0x0Au || b == 0x0Du;
@@ -1002,6 +1019,9 @@ private:
             return true;
         }
         for (;;) {
+            if (out.arrayVal.size() >= limits_.maxArrayElements) {
+                return false;
+            }
             JsonValue elem;
             if (!ParseValue(elem, depth + 1u)) {
                 return false;
@@ -1040,11 +1060,14 @@ private:
             return true;
         }
         for (;;) {
+            if (out.objectVal.size() >= limits_.maxObjectEntries) {
+                return false;
+            }
             if (pos_ >= len_ || data_[pos_] != '"') {
                 return false;
             }
             std::string key;
-            if (!ParseString(key)) {
+            if (!ParseString(key) || key.size() > limits_.maxKeyBytes) {
                 return false;
             }
             SkipWhitespace();
@@ -1083,9 +1106,10 @@ private:
     }
 
     bool ParseValue(JsonValue& out, size_t depth) {
-        if (pos_ >= len_) {
+        if (pos_ >= len_ || nodeCount_ >= limits_.maxTotalNodes) {
             return false;
         }
+        ++nodeCount_;
         uint8_t c = data_[pos_];
         if (c == '{') {
             return ParseObject(out, depth);
@@ -1257,7 +1281,8 @@ int64_t GetCurrentUtcTicks100ns() noexcept {
 }
 
 struct NumericVersion {
-    int32_t parts[4] = { 0, 0, 0, 0 };
+    // Match .NET System.Version semantics: an omitted revision is -1 (< 0).
+    int32_t parts[4] = { 0, 0, 0, -1 };
     int count = 0;
 };
 
@@ -1503,9 +1528,9 @@ bool ValidateAndParseUrl(
         }
         bool allowed = false;
         if (EqualsAsciiIgnoreCaseW(rawHost, L"sentinel.yoxu.me")) {
-            allowed = StartsWithAsciiIgnoreCaseW(path, L"/v1/updates/");
+            allowed = path.rfind(L"/v1/updates/", 0) == 0;
         } else if (EqualsAsciiIgnoreCaseW(rawHost, L"github.com")) {
-            allowed = StartsWithAsciiIgnoreCaseW(path, L"/fenglinbei/SteamSentinel/releases/download/");
+            allowed = path.rfind(L"/fenglinbei/SteamSentinel/releases/download/", 0) == 0;
         } else if (isRedirect &&
                    (EqualsAsciiIgnoreCaseW(rawHost, L"objects.githubusercontent.com") ||
                     EqualsAsciiIgnoreCaseW(rawHost, L"release-assets.githubusercontent.com"))) {
@@ -1643,6 +1668,10 @@ bool ResolveRedirectUrl(const ParsedUrl& current, const std::wstring& location, 
         outResolved = current.normalizedOrigin + location;
         return true;
     }
+    if (location[0] == L'?') {
+        outResolved = current.normalizedOrigin + current.path + location;
+        return true;
+    }
     size_t lastSlash = current.path.find_last_of(L'/');
     std::wstring baseDir = (lastSlash == std::wstring::npos) ? L"/" : current.path.substr(0, lastSlash + 1u);
     outResolved = current.normalizedOrigin + baseDir + location;
@@ -1703,7 +1732,10 @@ bool VerifySignedManifest(
     }
 
     JsonValue envelopeRoot;
-    StrictJsonParser envelopeParser(envelopeBytes.data(), envelopeBytes.size());
+    StrictJsonParser envelopeParser(
+        envelopeBytes.data(),
+        envelopeBytes.size(),
+        JsonLimits{ 16u, 4u, 0u, 64u });
     if (!envelopeParser.Parse(envelopeRoot) || envelopeRoot.type != JsonValue::Type::Object) {
         outError = SetupErrorCode::ManifestInvalidOrTooLarge;
         outZh = L"更新清单签名信封 JSON 格式无效或包含重复字段。";
@@ -1776,7 +1808,10 @@ bool VerifySignedManifest(
     }
 
     JsonValue payloadRoot;
-    StrictJsonParser payloadParser(payloadBytes.data(), payloadBytes.size());
+    StrictJsonParser payloadParser(
+        payloadBytes.data(),
+        payloadBytes.size(),
+        JsonLimits{ 64u, 16u, 16u, 64u });
     if (!payloadParser.Parse(payloadRoot) || payloadRoot.type != JsonValue::Type::Object) {
         outError = SetupErrorCode::ManifestInvalidOrTooLarge;
         outZh = L"更新清单载荷 JSON 格式无效或包含重复字段。";
@@ -1850,37 +1885,39 @@ bool VerifySignedManifest(
         return false;
     }
 
-    std::string minAppVerText;
-    if (const JsonValue* minAppVal = FindObjectMember(obj, "minimumSupportedAppVersion")) {
-        NumericVersion minAppVer{};
-        if (minAppVal->type != JsonValue::Type::String ||
-            !TryParseNumericVersion(minAppVal->stringVal, 3, 4, minAppVer) ||
-            CompareNumericVersions(minAppVer, latestAppVer) > 0) {
-            outError = SetupErrorCode::ManifestInvalidOrTooLarge;
-            outZh = L"更新清单中的最低支持版本号无效或高于最新版本。";
-            outEn = L"Update manifest minimumSupportedAppVersion is invalid or greater than latestAppVersion.";
-            return false;
-        }
-        minAppVerText = minAppVal->stringVal;
+    const JsonValue* minAppVal = FindObjectMember(obj, "minimumSupportedAppVersion");
+    NumericVersion minAppVer{};
+    if (minAppVal == nullptr || minAppVal->type != JsonValue::Type::String ||
+        !TryParseNumericVersion(minAppVal->stringVal, 3, 4, minAppVer) ||
+        CompareNumericVersions(minAppVer, latestAppVer) > 0) {
+        outError = SetupErrorCode::ManifestInvalidOrTooLarge;
+        outZh = L"更新清单中的最低支持版本号缺失、无效或高于最新版本。";
+        outEn = L"Update manifest minimumSupportedAppVersion is missing, invalid, or greater than latestAppVersion.";
+        return false;
     }
+    std::string minAppVerText = minAppVal->stringVal;
 
-    std::string latestRuleVerText;
-    if (const JsonValue* ruleVerVal = FindObjectMember(obj, "latestRuleVersion")) {
-        NumericVersion ruleVer{};
-        if (ruleVerVal->type != JsonValue::Type::String ||
-            !TryParseNumericVersion(ruleVerVal->stringVal, 4, 4, ruleVer)) {
-            outError = SetupErrorCode::ManifestInvalidOrTooLarge;
-            outZh = L"更新清单中的规则库版本号格式无效。";
-            outEn = L"Update manifest latestRuleVersion is invalid.";
-            return false;
-        }
-        latestRuleVerText = ruleVerVal->stringVal;
+    const JsonValue* ruleVerVal = FindObjectMember(obj, "latestRuleVersion");
+    NumericVersion ruleVer{};
+    if (ruleVerVal == nullptr || ruleVerVal->type != JsonValue::Type::String ||
+        !TryParseNumericVersion(ruleVerVal->stringVal, 4, 4, ruleVer)) {
+        outError = SetupErrorCode::ManifestInvalidOrTooLarge;
+        outZh = L"更新清单中的规则库版本号缺失或格式无效。";
+        outEn = L"Update manifest latestRuleVersion is missing or invalid.";
+        return false;
     }
+    std::string latestRuleVerText = ruleVerVal->stringVal;
 
-    if (const JsonValue* ruleUrlVal = FindObjectMember(obj, "rulePackageUrl")) {
+    const JsonValue* ruleUrlVal = FindObjectMember(obj, "rulePackageUrl");
+    if (ruleUrlVal == nullptr || ruleUrlVal->type != JsonValue::Type::String) {
+        outError = SetupErrorCode::ManifestInvalidOrTooLarge;
+        outZh = L"更新清单中的规则包地址缺失或格式无效。";
+        outEn = L"Update manifest rulePackageUrl is missing or invalid.";
+        return false;
+    }
+    {
         std::wstring ruleUrlW;
-        if (ruleUrlVal->type != JsonValue::Type::String ||
-            !Utf8ToWide(ruleUrlVal->stringVal, ruleUrlW) ||
+        if (!Utf8ToWide(ruleUrlVal->stringVal, ruleUrlW) ||
             !ValidateRulePackageUrl(
                 ruleUrlW
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
@@ -1894,14 +1931,15 @@ bool VerifySignedManifest(
         }
     }
 
-    if (const JsonValue* ruleShaVal = FindObjectMember(obj, "rulePackageSha256")) {
+    const JsonValue* ruleShaVal = FindObjectMember(obj, "rulePackageSha256");
+    {
         std::array<uint8_t, 32> dummyRuleSha{};
         std::string dummyNorm;
-        if (ruleShaVal->type != JsonValue::Type::String ||
+        if (ruleShaVal == nullptr || ruleShaVal->type != JsonValue::Type::String ||
             !TryParseSha256Hex(ruleShaVal->stringVal, dummyRuleSha, dummyNorm)) {
             outError = SetupErrorCode::ManifestInvalidOrTooLarge;
-            outZh = L"更新清单中的规则包 SHA-256 摘要格式无效。";
-            outEn = L"Update manifest rulePackageSha256 is not a valid 64-char hex SHA-256.";
+            outZh = L"更新清单中的规则包 SHA-256 摘要缺失或格式无效。";
+            outEn = L"Update manifest rulePackageSha256 is missing or not a valid 64-char hex SHA-256.";
             return false;
         }
     }
@@ -2062,13 +2100,17 @@ bool OpenWinHttpSession(
     }
 
     DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-    WinHttpSetOption(session.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy));
+    if (!WinHttpSetOption(session.value, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+        return false;
+    }
 
     const int resolveTimeout = kManifestTimeoutMs;
     const int connectTimeout = forInstaller ? kInstallerConnectTimeoutMs : kManifestTimeoutMs;
     const int sendTimeout = forInstaller ? kInstallerIoTimeoutMs : kManifestTimeoutMs;
     const int recvTimeout = forInstaller ? kInstallerIoTimeoutMs : kManifestTimeoutMs;
-    WinHttpSetTimeouts(session.value, resolveTimeout, connectTimeout, sendTimeout, recvTimeout);
+    if (!WinHttpSetTimeouts(session.value, resolveTimeout, connectTimeout, sendTimeout, recvTimeout)) {
+        return false;
+    }
 
     outSession = std::move(session);
     return true;
@@ -2164,6 +2206,7 @@ bool SendGetWithManualRedirects(
     HINTERNET hSession,
     const std::wstring& initialUrl,
     const CancelToken& cancel,
+    ULONGLONG deadlineTick,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool allowHttpLoopback,
 #endif
@@ -2196,6 +2239,12 @@ bool SendGetWithManualRedirects(
             outError = SetupErrorCode::Cancelled;
             outZh = L"操作已由用户取消。";
             outEn = L"The setup operation was cancelled by the user.";
+            return false;
+        }
+        if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
             return false;
         }
 
@@ -2249,6 +2298,12 @@ bool SendGetWithManualRedirects(
                 0,
                 0,
                 0)) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"发送网络请求失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
@@ -2264,10 +2319,22 @@ bool SendGetWithManualRedirects(
         }
 
         if (!WinHttpReceiveResponse(request.value, nullptr)) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"接收服务器响应失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Failed to receive HTTP response (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
+            return false;
+        }
+        if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
             return false;
         }
 
@@ -2360,6 +2427,8 @@ bool FetchManifestBytes(
     std::wstring& outEn) {
     outBytes.clear();
 
+    const ULONGLONG deadlineTick = GetTickCount64() + kManifestOverallTimeoutMs;
+
     WinHttpHandle session;
     if (!OpenWinHttpSession(
             /*forInstaller=*/false,
@@ -2378,6 +2447,7 @@ bool FetchManifestBytes(
             session.value,
             manifestUrl,
             cancel,
+            deadlineTick,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -2416,8 +2486,20 @@ bool FetchManifestBytes(
             outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
+        if (GetTickCount64() >= deadlineTick) {
+            outError = SetupErrorCode::NetworkError;
+            outZh = L"读取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Reading update manifest exceeded the 15-second overall timeout.";
+            return false;
+        }
         DWORD bytesRead = 0;
         if (!WinHttpReadData(resp.request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             DWORD err = GetLastError();
             outError = SetupErrorCode::NetworkError;
             outZh = L"读取更新清单数据中断（WinHTTP=" + std::to_wstring(err) + L"）。";
@@ -2489,6 +2571,12 @@ bool IsLocalDrivePath(const std::wstring& path) noexcept {
     return isDrive && path[1] == L':' && path[2] == L'\\';
 }
 
+bool IsFixedLocalDriveRoot(const std::wstring& path) noexcept {
+    if (!IsLocalDrivePath(path)) return false;
+    wchar_t root[4] = { path[0], L':', L'\\', L'\0' };
+    return GetDriveTypeW(root) == DRIVE_FIXED;
+}
+
 bool IsRedirectingReparseTag(DWORD tag) noexcept {
     // Surrogate bit (symlinks, mount points / junctions) + AppExecLink; allows WOF/CompactOS
     return (tag & 0x20000000u) != 0u || tag == 0x8000001Bu;
@@ -2510,39 +2598,274 @@ bool VerifyOpenHandleNotRedirected(HANDLE h, bool expectDirectory) noexcept {
     return true;
 }
 
-bool CheckDirectoryComponentSafe(const std::wstring& dirPath) {
-    Handle h(CreateFileW(
-        FileSystemPath(dirPath).c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        nullptr));
-    if (!h.Valid()) {
+struct FileIdentity {
+    DWORD volumeSerial = 0;
+    DWORD indexHigh = 0;
+    DWORD indexLow = 0;
+    bool valid = false;
+
+    bool Matches(const FileIdentity& other) const noexcept {
+        return valid && other.valid &&
+               volumeSerial == other.volumeSerial &&
+               indexHigh == other.indexHigh &&
+               indexLow == other.indexLow;
+    }
+};
+
+bool QueryFileIdentity(HANDLE h, FileIdentity& outId) noexcept {
+    outId = FileIdentity{};
+    BY_HANDLE_FILE_INFORMATION info{};
+    if (!GetFileInformationByHandle(h, &info)) {
         return false;
     }
-    return VerifyOpenHandleNotRedirected(h.value, /*expectDirectory=*/true);
+    outId.volumeSerial = info.dwVolumeSerialNumber;
+    outId.indexHigh = info.nFileIndexHigh;
+    outId.indexLow = info.nFileIndexLow;
+    outId.valid = true;
+    return true;
 }
 
-bool VerifyExistingAncestorChainSafe(const std::wstring& path) {
-    if (!IsLocalDrivePath(path)) {
+bool QueryFinalDosPaths(HANDLE h, std::wstring& outExtendedPath, std::wstring& outNormalPath) {
+    outExtendedPath.clear();
+    outNormalPath.clear();
+    DWORD needed = GetFinalPathNameByHandleW(h, nullptr, 0, FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (needed == 0 || needed > 32767u) {
         return false;
     }
-    // Check drive root and every component along the path
-    for (size_t i = 3u; i <= path.size(); ++i) {
-        if (i != path.size() && path[i] != L'\\') {
-            continue;
-        }
-        std::wstring prefix = path.substr(0, i);
-        if (prefix.size() == 2u && prefix[1] == L':') {
-            continue;
-        }
-        if (!CheckDirectoryComponentSafe(prefix)) {
+    std::wstring buf(static_cast<size_t>(needed) + 2u, L'\0');
+    DWORD written = GetFinalPathNameByHandleW(
+        h, buf.data(), static_cast<DWORD>(buf.size()), FILE_NAME_NORMALIZED | VOLUME_NAME_DOS);
+    if (written == 0 || written >= buf.size()) {
+        return false;
+    }
+    buf.resize(written);
+    if (buf.rfind(L"\\\\?\\", 0) != 0 || buf.size() < 7u) {
+        return false;
+    }
+    if (StartsWithAsciiIgnoreCaseW(buf, L"\\\\?\\UNC\\")) {
+        return false;
+    }
+    std::wstring normal = buf.substr(4);
+    if (!IsFixedLocalDriveRoot(normal)) {
+        return false;
+    }
+    outExtendedPath = std::move(buf);
+    outNormalPath = std::move(normal);
+    return true;
+}
+
+// Minimal NT definitions for handle-relative creation/opening via ntdll!NtCreateFile.
+using NtStatusT = LONG;
+struct NtUnicodeString {
+    USHORT Length;
+    USHORT MaximumLength;
+    PWSTR Buffer;
+};
+struct NtObjectAttributes {
+    ULONG Length;
+    HANDLE RootDirectory;
+    NtUnicodeString* ObjectName;
+    ULONG Attributes;
+    PVOID SecurityDescriptor;
+    PVOID SecurityQualityOfService;
+};
+struct NtIoStatusBlock {
+    union {
+        NtStatusT Status;
+        PVOID Pointer;
+    };
+    ULONG_PTR Information;
+};
+using FnNtCreateFile = NtStatusT (NTAPI*)(
+    PHANDLE FileHandle,
+    ACCESS_MASK DesiredAccess,
+    NtObjectAttributes* ObjectAttributes,
+    NtIoStatusBlock* IoStatusBlock,
+    PLARGE_INTEGER AllocationSize,
+    ULONG FileAttributes,
+    ULONG ShareAccess,
+    ULONG CreateDisposition,
+    ULONG CreateOptions,
+    PVOID EaBuffer,
+    ULONG EaLength);
+
+constexpr ULONG kNtObjCaseInsensitive = 0x00000040UL;
+constexpr ULONG kNtFileDirectoryFile = 0x00000001UL;
+constexpr ULONG kNtFileSequentialOnly = 0x00000004UL;
+constexpr ULONG kNtFileSynchronousIoNonAlert = 0x00000020UL;
+constexpr ULONG kNtFileNonDirectoryFile = 0x00000040UL;
+constexpr ULONG kNtFileOpenReparsePoint = 0x00200000UL;
+constexpr ULONG kNtFileOpen = 1UL;
+constexpr ULONG kNtFileCreate = 2UL;
+constexpr NtStatusT kNtStatusObjectNameCollision = static_cast<NtStatusT>(0xC0000035L);
+constexpr NtStatusT kNtStatusObjectNameNotFound = static_cast<NtStatusT>(0xC0000034L);
+
+bool IsSafeSingleSegmentName(const std::wstring& name) noexcept {
+    if (name.empty() || name.size() > 255u) {
+        return false;
+    }
+    if (name == L"." || name == L"..") {
+        return false;
+    }
+    for (wchar_t ch : name) {
+        if (ch == L'\\' || ch == L'/' || ch == L':' || ch < 0x20) {
             return false;
         }
     }
     return true;
+}
+
+NtStatusT OpenOrCreateRelative(
+    HANDLE parentDir,
+    const std::wstring& childName,
+    ACCESS_MASK desiredAccess,
+    ULONG fileAttributes,
+    ULONG shareAccess,
+    ULONG createDisposition,
+    ULONG createOptions,
+    Handle& outHandle) {
+    outHandle.Reset();
+    if (parentDir == nullptr || parentDir == INVALID_HANDLE_VALUE || !IsSafeSingleSegmentName(childName)) {
+        return static_cast<NtStatusT>(0xC000000DL); // STATUS_INVALID_PARAMETER
+    }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+        return static_cast<NtStatusT>(0xC0000001L);
+    }
+    FARPROC proc = GetProcAddress(ntdll, "NtCreateFile");
+    if (proc == nullptr) {
+        return static_cast<NtStatusT>(0xC0000001L);
+    }
+    FnNtCreateFile fnNtCreateFile = nullptr;
+    static_assert(sizeof(fnNtCreateFile) == sizeof(proc), "Function pointer size mismatch");
+    std::memcpy(&fnNtCreateFile, &proc, sizeof(fnNtCreateFile));
+
+    const size_t byteLen = childName.size() * sizeof(wchar_t);
+    if (byteLen > 0xFFFCu) {
+        return static_cast<NtStatusT>(0xC000000DL);
+    }
+    std::wstring mutableName = childName;
+    NtUnicodeString uni{};
+    uni.Length = static_cast<USHORT>(byteLen);
+    uni.MaximumLength = static_cast<USHORT>(byteLen + sizeof(wchar_t));
+    uni.Buffer = mutableName.data();
+
+    NtObjectAttributes oa{};
+    oa.Length = sizeof(oa);
+    oa.RootDirectory = parentDir;
+    oa.ObjectName = &uni;
+    oa.Attributes = kNtObjCaseInsensitive;
+
+    NtIoStatusBlock iosb{};
+    HANDLE raw = INVALID_HANDLE_VALUE;
+    NtStatusT status = fnNtCreateFile(
+        &raw,
+        desiredAccess,
+        &oa,
+        &iosb,
+        nullptr,
+        fileAttributes,
+        shareAccess,
+        createDisposition,
+        createOptions,
+        nullptr,
+        0);
+    if (status >= 0 && raw != INVALID_HANDLE_VALUE && raw != nullptr) {
+        outHandle.Reset(raw);
+    }
+    return status;
+}
+
+bool OpenOrCreateDirectoryRelative(
+    HANDLE parentDir,
+    const std::wstring& childName,
+    bool mustCreateNew,
+    ACCESS_MASK desiredAccess,
+    Handle& outHandle) {
+    outHandle.Reset();
+    const ULONG shareFlags = FILE_SHARE_READ | FILE_SHARE_WRITE; // Block rename/delete of staging chain
+    const ULONG createOpts = kNtFileDirectoryFile | kNtFileOpenReparsePoint | kNtFileSynchronousIoNonAlert;
+
+    NtStatusT status = OpenOrCreateRelative(
+        parentDir,
+        childName,
+        desiredAccess,
+        FILE_ATTRIBUTE_NORMAL,
+        shareFlags,
+        kNtFileCreate,
+        createOpts,
+        outHandle);
+    if (status < 0 && !mustCreateNew && status == kNtStatusObjectNameCollision) {
+        status = OpenOrCreateRelative(
+            parentDir,
+            childName,
+            desiredAccess,
+            FILE_ATTRIBUTE_NORMAL,
+            shareFlags,
+            kNtFileOpen,
+            createOpts,
+            outHandle);
+    }
+    if (status < 0 || !outHandle.Valid()) {
+        return false;
+    }
+    if (!VerifyOpenHandleNotRedirected(outHandle.value, /*expectDirectory=*/true)) {
+        outHandle.Reset();
+        return false;
+    }
+    return true;
+}
+
+bool ClearReadOnlyOnHandle(HANDLE h) noexcept {
+    FILE_BASIC_INFO basic{};
+    if (!GetFileInformationByHandleEx(h, FileBasicInfo, &basic, sizeof(basic))) {
+        return false;
+    }
+    if ((basic.FileAttributes & FILE_ATTRIBUTE_READONLY) == 0u) {
+        return true;
+    }
+    FILE_BASIC_INFO updated{};
+    updated.FileAttributes = basic.FileAttributes & ~FILE_ATTRIBUTE_READONLY;
+    if (updated.FileAttributes == 0u) {
+        updated.FileAttributes = FILE_ATTRIBUTE_NORMAL;
+    }
+    return SetFileInformationByHandle(h, FileBasicInfo, &updated, sizeof(updated)) != FALSE;
+}
+
+bool MarkHandleForDelete(HANDLE h) noexcept {
+    FILE_DISPOSITION_INFO disp{};
+    disp.DeleteFile = TRUE;
+    return SetFileInformationByHandle(h, FileDispositionInfo, &disp, sizeof(disp)) != FALSE;
+}
+
+bool DeleteKnownFileByIdentity(HANDLE runDirHandle, const std::wstring& fileName, const FileIdentity& expectedId) {
+    Handle fh;
+    NtStatusT status = OpenOrCreateRelative(
+        runDirHandle,
+        fileName,
+        FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | DELETE | SYNCHRONIZE,
+        0,
+        FILE_SHARE_READ,
+        kNtFileOpen,
+        kNtFileNonDirectoryFile | kNtFileOpenReparsePoint | kNtFileSynchronousIoNonAlert,
+        fh);
+    if (status == kNtStatusObjectNameNotFound) {
+        return true;
+    }
+    if (status < 0 || !fh.Valid()) {
+        return false;
+    }
+    if (!VerifyOpenHandleNotRedirected(fh.value, /*expectDirectory=*/false)) {
+        return false;
+    }
+    FileIdentity actualId{};
+    if (!QueryFileIdentity(fh.value, actualId) || !actualId.Matches(expectedId)) {
+        return false;
+    }
+    if (!ClearReadOnlyOnHandle(fh.value)) {
+        return false;
+    }
+    return MarkHandleForDelete(fh.value);
 }
 
 bool GenerateRandomHex128W(std::wstring& outHex) {
@@ -2566,67 +2889,384 @@ std::wstring NormalizeBaseDir(std::wstring dir) {
     return dir;
 }
 
-bool TryCreateRunDirUnder(const std::wstring& baseRootRaw, std::wstring& outRunDir) {
-    outRunDir.clear();
-    std::wstring baseRoot = NormalizeBaseDir(baseRootRaw);
-    if (!IsLocalDrivePath(baseRoot) || !VerifyExistingAncestorChainSafe(baseRoot)) {
+struct KnownStagingFile {
+    std::wstring name;
+    FileIdentity identity;
+};
+
+struct TempDirGuard {
+    std::vector<Handle> heldAncestors;
+    Handle baseDir;
+    Handle steamSentinelDir;
+    Handle onlineSetupDir;
+    Handle dirHandle;
+    FileIdentity dirIdentity;
+    std::wstring runDirName;
+    std::wstring path;              // Normal DOS path (without \\?\) for ShellExecuteExW
+    std::wstring finalExtendedPath; // Normalized \\?\X:\...\Run-<rand>
+    std::vector<KnownStagingFile> knownFiles;
+    bool* cleanedUpFlag = nullptr;
+
+    ~TempDirGuard() {
+        CleanupNow();
+    }
+
+    bool VerifyRunDirIntact() const noexcept {
+        if (!dirHandle.Valid() || !dirIdentity.valid) {
+            return false;
+        }
+        if (!VerifyOpenHandleNotRedirected(dirHandle.value, /*expectDirectory=*/true)) {
+            return false;
+        }
+        FileIdentity cur{};
+        return QueryFileIdentity(dirHandle.value, cur) && cur.Matches(dirIdentity);
+    }
+
+    bool CreateTempFile(const std::wstring& fileName, Handle& outHandle, FileIdentity& outIdentity) {
+        outHandle.Reset();
+        outIdentity = FileIdentity{};
+        if (!VerifyRunDirIntact()) {
+            return false;
+        }
+        Handle fh;
+        NtStatusT status = OpenOrCreateRelative(
+            dirHandle.value,
+            fileName,
+            GENERIC_WRITE | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE,
+            FILE_ATTRIBUTE_NORMAL,
+            0, // Exclusive while writing
+            kNtFileCreate,
+            kNtFileNonDirectoryFile | kNtFileOpenReparsePoint | kNtFileSynchronousIoNonAlert,
+            fh);
+        if (status < 0 || !fh.Valid()) {
+            return false;
+        }
+        if (!VerifyOpenHandleNotRedirected(fh.value, /*expectDirectory=*/false) ||
+            !QueryFileIdentity(fh.value, outIdentity)) {
+            MarkHandleForDelete(fh.value);
+            fh.Reset();
+            return false;
+        }
+        knownFiles.push_back(KnownStagingFile{ fileName, outIdentity });
+        outHandle = std::move(fh);
+        return true;
+    }
+
+    bool OpenTempFileForVerify(const std::wstring& fileName, const FileIdentity& expectedId, Handle& outHandle) const {
+        outHandle.Reset();
+        if (!VerifyRunDirIntact() || !expectedId.valid) {
+            return false;
+        }
+        Handle fh;
+        NtStatusT status = OpenOrCreateRelative(
+            dirHandle.value,
+            fileName,
+            GENERIC_READ | DELETE | SYNCHRONIZE,
+            0,
+            FILE_SHARE_READ,
+            kNtFileOpen,
+            kNtFileNonDirectoryFile | kNtFileOpenReparsePoint | kNtFileSequentialOnly | kNtFileSynchronousIoNonAlert,
+            fh);
+        if (status < 0 || !fh.Valid()) {
+            return false;
+        }
+        if (!VerifyOpenHandleNotRedirected(fh.value, /*expectDirectory=*/false)) {
+            return false;
+        }
+        FileIdentity actualId{};
+        if (!QueryFileIdentity(fh.value, actualId) || !actualId.Matches(expectedId)) {
+            return false;
+        }
+        outHandle = std::move(fh);
+        return true;
+    }
+
+    bool LookupKnownFile(const std::wstring& fileName, FileIdentity& outId) const noexcept {
+        for (const KnownStagingFile& item : knownFiles) {
+            if (EqualsAsciiIgnoreCaseW(item.name, fileName)) {
+                outId = item.identity;
+                return item.identity.valid;
+            }
+        }
         return false;
     }
 
-    std::wstring cur = baseRoot;
-    const wchar_t* parents[] = { L"SteamSentinel", L"OnlineSetup" };
-    for (const wchar_t* sub : parents) {
-        cur = JoinPath(cur, sub);
-        if (!CreateDirectoryW(FileSystemPath(cur).c_str(), nullptr)) {
-            if (GetLastError() != ERROR_ALREADY_EXISTS) {
-                return false;
+    void RecordKnownFileRename(const std::wstring& oldName, const std::wstring& newName, const FileIdentity& id) {
+        for (KnownStagingFile& item : knownFiles) {
+            if (EqualsAsciiIgnoreCaseW(item.name, oldName)) {
+                item.name = newName;
+                item.identity = id;
+                return;
             }
         }
-        if (!CheckDirectoryComponentSafe(cur)) {
+        knownFiles.push_back(KnownStagingFile{ newName, id });
+    }
+
+    bool DeleteKnownFile(const std::wstring& fileName) {
+        auto it = std::find_if(knownFiles.begin(), knownFiles.end(), [&](const KnownStagingFile& f) {
+            return EqualsAsciiIgnoreCaseW(f.name, fileName);
+        });
+        if (it == knownFiles.end()) {
             return false;
         }
+        if (!VerifyRunDirIntact()) {
+            return false;
+        }
+        bool deleted = DeleteKnownFileByIdentity(dirHandle.value, it->name, it->identity);
+        if (deleted) {
+            knownFiles.erase(it);
+        }
+        return deleted;
+    }
+
+    bool TryCleanupOnce(bool& outDirDispositionSet) {
+        outDirDispositionSet = false;
+        if (!VerifyRunDirIntact()) {
+            return false;
+        }
+        bool hasUnknown = false;
+        bool allKnownDeleted = true;
+        std::vector<std::wstring> matchedKnownNames;
+
+        alignas(FILE_ID_BOTH_DIR_INFO) uint8_t buffer[16384]{};
+        bool firstCall = true;
+        for (;;) {
+            FILE_INFO_BY_HANDLE_CLASS infoClass =
+                firstCall ? FileIdBothDirectoryRestartInfo : FileIdBothDirectoryInfo;
+            firstCall = false;
+            if (!GetFileInformationByHandleEx(dirHandle.value, infoClass, buffer, sizeof(buffer))) {
+                DWORD err = GetLastError();
+                if (err == ERROR_NO_MORE_FILES) {
+                    break;
+                }
+                return false;
+            }
+            size_t offset = 0;
+            for (;;) {
+                if (offset + offsetof(FILE_ID_BOTH_DIR_INFO, FileName) > sizeof(buffer)) {
+                    return false;
+                }
+                const auto* entry = reinterpret_cast<const FILE_ID_BOTH_DIR_INFO*>(buffer + offset);
+                if (entry->FileNameLength % sizeof(WCHAR) != 0 ||
+                    offset + offsetof(FILE_ID_BOTH_DIR_INFO, FileName) + entry->FileNameLength > sizeof(buffer)) {
+                    return false;
+                }
+                std::wstring entryName(entry->FileName, entry->FileNameLength / sizeof(WCHAR));
+                if (entryName != L"." && entryName != L"..") {
+                    FileIdentity expectedId{};
+                    if (!LookupKnownFile(entryName, expectedId)) {
+                        hasUnknown = true;
+                    } else if (!DeleteKnownFileByIdentity(dirHandle.value, entryName, expectedId)) {
+                        allKnownDeleted = false;
+                    } else {
+                        matchedKnownNames.push_back(entryName);
+                    }
+                }
+                if (entry->NextEntryOffset == 0u) {
+                    break;
+                }
+                if (entry->NextEntryOffset > sizeof(buffer) - offset) {
+                    return false;
+                }
+                offset += entry->NextEntryOffset;
+            }
+        }
+
+        // Remove entries we verified deleted from knownFiles so retries stay minimal.
+        for (const std::wstring& removed : matchedKnownNames) {
+            knownFiles.erase(
+                std::remove_if(knownFiles.begin(), knownFiles.end(), [&](const KnownStagingFile& f) {
+                    return EqualsAsciiIgnoreCaseW(f.name, removed);
+                }),
+                knownFiles.end());
+        }
+
+        if (hasUnknown || !allKnownDeleted) {
+            return false;
+        }
+        // Only remove the run directory itself if empty and no unknown items were observed.
+        if (!MarkHandleForDelete(dirHandle.value)) {
+            return false;
+        }
+        outDirDispositionSet = true;
+        return true;
+    }
+
+    void CleanupNow() {
+        if (!dirHandle.Valid()) {
+            heldAncestors.clear();
+            baseDir.Reset();
+            steamSentinelDir.Reset();
+            onlineSetupDir.Reset();
+            path.clear();
+            finalExtendedPath.clear();
+            runDirName.clear();
+            return;
+        }
+
+        bool cleaned = false;
+        bool dirDisposed = false;
+        for (int attempt = 0; attempt < 6; ++attempt) {
+            if (TryCleanupOnce(dirDisposed)) {
+                break;
+            }
+            Sleep(150);
+        }
+
+        dirHandle.Reset();
+        if (dirDisposed && onlineSetupDir.Valid() && !runDirName.empty()) {
+            Handle verifyGone;
+            NtStatusT status = OpenOrCreateRelative(
+                onlineSetupDir.value,
+                runDirName,
+                FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                kNtFileOpen,
+                kNtFileDirectoryFile | kNtFileOpenReparsePoint | kNtFileSynchronousIoNonAlert,
+                verifyGone);
+            cleaned = (status == kNtStatusObjectNameNotFound);
+        }
+
+        if (cleanedUpFlag != nullptr) {
+            *cleanedUpFlag = cleaned;
+        }
+
+        onlineSetupDir.Reset();
+        steamSentinelDir.Reset();
+        baseDir.Reset();
+        heldAncestors.clear();
+        knownFiles.clear();
+        path.clear();
+        finalExtendedPath.clear();
+        runDirName.clear();
+    }
+};
+
+bool TryCreateRunDirUnder(const std::wstring& baseRootRaw, TempDirGuard& outGuard) {
+    outGuard.CleanupNow();
+    std::wstring baseRoot = NormalizeBaseDir(baseRootRaw);
+    if (!IsFixedLocalDriveRoot(baseRoot)) {
+        return false;
+    }
+
+    std::vector<Handle> ancestors;
+    // Open and pin the drive root itself first (no skipping C:\).
+    std::wstring driveRoot = baseRoot.substr(0, 3);
+    Handle rootHandle(CreateFileW(
+        FileSystemPath(driveRoot).c_str(),
+        FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr));
+    if (!rootHandle.Valid() || !VerifyOpenHandleNotRedirected(rootHandle.value, /*expectDirectory=*/true)) {
+        return false;
+    }
+    ancestors.push_back(std::move(rootHandle));
+
+    // Walk and pin every ancestor component down to baseRoot.
+    for (size_t i = 3u; i <= baseRoot.size(); ++i) {
+        if (i == 3u && baseRoot.size() > 3u) {
+            continue;
+        }
+        if (i != baseRoot.size() && baseRoot[i] != L'\\') {
+            continue;
+        }
+        if (baseRoot.size() == 3u) {
+            break;
+        }
+        std::wstring prefix = baseRoot.substr(0, i);
+        Handle h(CreateFileW(
+            FileSystemPath(prefix).c_str(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            nullptr,
+            OPEN_EXISTING,
+            FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            nullptr));
+        if (!h.Valid() || !VerifyOpenHandleNotRedirected(h.value, /*expectDirectory=*/true)) {
+            return false;
+        }
+        ancestors.push_back(std::move(h));
+    }
+
+    Handle baseDir(CreateFileW(
+        FileSystemPath(baseRoot).c_str(),
+        FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr,
+        OPEN_EXISTING,
+        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+        nullptr));
+    if (!baseDir.Valid() || !VerifyOpenHandleNotRedirected(baseDir.value, /*expectDirectory=*/true)) {
+        return false;
+    }
+
+    constexpr ACCESS_MASK kParentDirAccess =
+        FILE_LIST_DIRECTORY | FILE_ADD_SUBDIRECTORY | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | SYNCHRONIZE;
+    Handle steamSentinelDir;
+    if (!OpenOrCreateDirectoryRelative(baseDir.value, L"SteamSentinel", /*mustCreateNew=*/false, kParentDirAccess, steamSentinelDir)) {
+        return false;
+    }
+    Handle onlineSetupDir;
+    if (!OpenOrCreateDirectoryRelative(steamSentinelDir.value, L"OnlineSetup", /*mustCreateNew=*/false, kParentDirAccess, onlineSetupDir)) {
+        return false;
     }
 
     std::wstring randHex;
     if (!GenerateRandomHex128W(randHex)) {
         return false;
     }
-    std::wstring runDir = JoinPath(cur, L"Run-" + randHex);
-    // Must be freshly created (never reuse an existing directory)
-    if (!CreateDirectoryW(FileSystemPath(runDir).c_str(), nullptr)) {
+    std::wstring runDirName = L"Run-" + randHex;
+    constexpr ACCESS_MASK kRunDirAccess =
+        FILE_LIST_DIRECTORY | FILE_ADD_FILE | FILE_TRAVERSE | FILE_READ_ATTRIBUTES | DELETE | SYNCHRONIZE;
+    Handle runDir;
+    if (!OpenOrCreateDirectoryRelative(onlineSetupDir.value, runDirName, /*mustCreateNew=*/true, kRunDirAccess, runDir)) {
         return false;
     }
-    if (!CheckDirectoryComponentSafe(runDir)) {
-        RemoveDirectoryW(FileSystemPath(runDir).c_str());
+
+    FileIdentity runId{};
+    std::wstring extendedPath;
+    std::wstring normalPath;
+    if (!QueryFileIdentity(runDir.value, runId) ||
+        !QueryFinalDosPaths(runDir.value, extendedPath, normalPath)) {
+        MarkHandleForDelete(runDir.value);
+        runDir.Reset();
         return false;
     }
-    outRunDir = std::move(runDir);
+
+    outGuard.heldAncestors = std::move(ancestors);
+    outGuard.baseDir = std::move(baseDir);
+    outGuard.steamSentinelDir = std::move(steamSentinelDir);
+    outGuard.onlineSetupDir = std::move(onlineSetupDir);
+    outGuard.dirHandle = std::move(runDir);
+    outGuard.dirIdentity = runId;
+    outGuard.runDirName = std::move(runDirName);
+    outGuard.finalExtendedPath = std::move(extendedPath);
+    outGuard.path = std::move(normalPath);
     return true;
 }
 
-bool CreateSecureRunDirectory(std::wstring& outRunDir) {
-    outRunDir.clear();
-
-    // Canonical FOLDERID_LocalAppData ({F1B32785-6FBA-4FCF-9D55-7B8E7F157091})
+bool CreateSecureRunDirectory(TempDirGuard& outGuard) {
     static constexpr GUID kFolderIdLocalAppData = {
         0xF1B32785u, 0x6FBAu, 0x4FCFu,
         { 0x9Du, 0x55u, 0x7Bu, 0x8Eu, 0x7Fu, 0x15u, 0x70u, 0x91u }
     };
 
-    // Primary: %LOCALAPPDATA%\SteamSentinel\OnlineSetup\Run-<rand>
     PWSTR knownFolder = nullptr;
     if (SUCCEEDED(SHGetKnownFolderPath(kFolderIdLocalAppData, KF_FLAG_DEFAULT, nullptr, &knownFolder)) &&
         knownFolder != nullptr) {
         std::wstring localAppData(knownFolder);
         CoTaskMemFree(knownFolder);
-        if (TryCreateRunDirUnder(localAppData, outRunDir)) {
+        if (TryCreateRunDirUnder(localAppData, outGuard)) {
             return true;
         }
     } else if (knownFolder != nullptr) {
         CoTaskMemFree(knownFolder);
     }
 
-    // Fallback: %TEMP%\SteamSentinel\OnlineSetup\Run-<rand>
     std::vector<wchar_t> tempBuf(32768u, L'\0');
     DWORD len = GetTempPathW(static_cast<DWORD>(tempBuf.size()), tempBuf.data());
     if (len > 0 && len < tempBuf.size()) {
@@ -2636,112 +3276,12 @@ bool CreateSecureRunDirectory(std::wstring& outRunDir) {
         if (longLen > 0 && longLen < longBuf.size()) {
             tempRoot.assign(longBuf.data(), longLen);
         }
-        if (TryCreateRunDirUnder(tempRoot, outRunDir)) {
+        if (TryCreateRunDirUnder(tempRoot, outGuard)) {
             return true;
         }
     }
     return false;
 }
-
-bool DeleteDirectoryRecursiveNoFollow(const std::wstring& dirPath, unsigned depth = 0) {
-    if (dirPath.empty() || depth > 16u) {
-        return false;
-    }
-    std::wstring fsDir = FileSystemPath(dirPath);
-    Handle dirHandle(CreateFileW(
-        fsDir.c_str(),
-        FILE_READ_ATTRIBUTES,
-        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-        nullptr));
-    if (!dirHandle.Valid()) {
-        DWORD err = GetLastError();
-        return err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND;
-    }
-    FILE_ATTRIBUTE_TAG_INFO tagInfo{};
-    bool okTag = GetFileInformationByHandleEx(dirHandle.value, FileAttributeTagInfo, &tagInfo, sizeof(tagInfo)) != FALSE;
-    dirHandle.Reset();
-    if (!okTag) {
-        return false;
-    }
-    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_DIRECTORY) == 0u) {
-        return DeleteFileW(fsDir.c_str()) != FALSE;
-    }
-    if ((tagInfo.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
-        // Never recurse into a reparse point; remove the link entry itself only
-        return RemoveDirectoryW(fsDir.c_str()) != FALSE;
-    }
-
-    WIN32_FIND_DATAW fd{};
-    HANDLE hFind = FindFirstFileW(FileSystemPath(JoinPath(dirPath, L"*")).c_str(), &fd);
-    if (hFind != INVALID_HANDLE_VALUE) {
-        do {
-            if (std::wcscmp(fd.cFileName, L".") == 0 || std::wcscmp(fd.cFileName, L"..") == 0) {
-                continue;
-            }
-            std::wstring child = JoinPath(dirPath, fd.cFileName);
-            std::wstring fsChild = FileSystemPath(child);
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) {
-                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0u) {
-                    RemoveDirectoryW(fsChild.c_str());
-                } else {
-                    DeleteDirectoryRecursiveNoFollow(child, depth + 1u);
-                }
-            } else {
-                if ((fd.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0u &&
-                    (fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0u) {
-                    SetFileAttributesW(fsChild.c_str(), FILE_ATTRIBUTE_NORMAL);
-                }
-                DeleteFileW(fsChild.c_str());
-            }
-        } while (FindNextFileW(hFind, &fd));
-        FindClose(hFind);
-    }
-
-    return RemoveDirectoryW(fsDir.c_str()) != FALSE;
-}
-
-bool CleanupRunDirectoryWithRetries(const std::wstring& dirPath) {
-    if (dirPath.empty()) {
-        return true;
-    }
-    std::wstring fsDir = FileSystemPath(dirPath);
-    for (int attempt = 0; attempt < 6; ++attempt) {
-        DeleteDirectoryRecursiveNoFollow(dirPath);
-        DWORD attrs = GetFileAttributesW(fsDir.c_str());
-        if (attrs == INVALID_FILE_ATTRIBUTES) {
-            DWORD err = GetLastError();
-            if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) {
-                return true;
-            }
-        }
-        Sleep(150);
-    }
-    DWORD finalAttrs = GetFileAttributesW(fsDir.c_str());
-    return finalAttrs == INVALID_FILE_ATTRIBUTES &&
-           (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND);
-}
-
-struct TempDirGuard {
-    std::wstring path;
-    bool* cleanedUpFlag = nullptr;
-
-    ~TempDirGuard() {
-        CleanupNow();
-    }
-
-    void CleanupNow() {
-        if (!path.empty()) {
-            bool cleaned = CleanupRunDirectoryWithRetries(path);
-            if (cleanedUpFlag != nullptr) {
-                *cleanedUpFlag = cleaned;
-            }
-            path.clear();
-        }
-    }
-};
 
 // ============================================================================
 // Installer Streaming Download
@@ -2749,7 +3289,8 @@ struct TempDirGuard {
 
 bool DownloadInstallerSingleMirror(
     const std::wstring& url,
-    const std::wstring& tempFilePath,
+    TempDirGuard& runDirGuard,
+    const std::wstring& tempFileName,
     const std::wstring& versionW,
     uint32_t attemptIndex,
     uint32_t totalAttempts,
@@ -2758,12 +3299,14 @@ bool DownloadInstallerSingleMirror(
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool allowHttpLoopback,
 #endif
+    FileIdentity& outStagedIdentity,
     uint64_t& outBytesWritten,
     std::wstring& outFinalUrl,
     std::wstring& outMirrorHost,
     SetupErrorCode& outError,
     std::wstring& outZh,
     std::wstring& outEn) {
+    outStagedIdentity = FileIdentity{};
     outBytesWritten = 0;
     outFinalUrl.clear();
     outMirrorHost.clear();
@@ -2786,6 +3329,7 @@ bool DownloadInstallerSingleMirror(
             session.value,
             url,
             cancel,
+            /*deadlineTick=*/0,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -2818,28 +3362,19 @@ bool DownloadInstallerSingleMirror(
     const uint64_t expectedTotal =
         (resp.contentLengthStatus == ContentLengthParseStatus::Valid) ? resp.contentLength : 0ULL;
 
-    Handle file(CreateFileW(
-        FileSystemPath(tempFilePath).c_str(),
-        GENERIC_WRITE | DELETE,
-        0, // Exclusive while writing
-        nullptr,
-        CREATE_NEW,
-        FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
-        nullptr));
-    if (!file.Valid()) {
+    Handle file;
+    FileIdentity fileId{};
+    if (!runDirGuard.CreateTempFile(tempFileName, file, fileId)) {
         outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"无法在安全临时目录中创建安装包缓存文件。";
-        outEn = L"Failed to create staging file in the secure temporary directory.";
+        outZh = L"无法在安全临时目录中相对父句柄创建安装包缓存文件。";
+        outEn = L"Failed to create staging file relative to the locked staging directory.";
         return false;
     }
-    if (!VerifyOpenHandleNotRedirected(file.value, /*expectDirectory=*/false)) {
+
+    auto abortTempFile = [&]() {
         file.Reset();
-        DeleteFileW(FileSystemPath(tempFilePath).c_str());
-        outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"临时缓存文件被重定向，已中止写入。";
-        outEn = L"Staging file was redirected by a reparse point.";
-        return false;
-    }
+        runDirGuard.DeleteKnownFile(tempFileName);
+    };
 
     auto emitProgress = [&](uint64_t bytesDone, double speed) {
         if (!onProgress) return;
@@ -2865,8 +3400,7 @@ bool DownloadInstallerSingleMirror(
 
     for (;;) {
         if (cancel.IsCancelled()) {
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            abortTempFile();
             outError = SetupErrorCode::Cancelled;
             outZh = L"操作已由用户取消。";
             outEn = L"The setup operation was cancelled by the user.";
@@ -2874,8 +3408,7 @@ bool DownloadInstallerSingleMirror(
         }
         const ULONGLONG nowTick = GetTickCount64();
         if (nowTick - startTick > kInstallerOverallTimeoutMs) {
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            abortTempFile();
             outError = SetupErrorCode::NetworkError;
             outZh = L"下载安装包超时（超过 10 分钟）。";
             outEn = L"Installer download timed out after 10 minutes.";
@@ -2884,9 +3417,14 @@ bool DownloadInstallerSingleMirror(
 
         DWORD bytesRead = 0;
         if (!WinHttpReadData(resp.request.value, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
+            abortTempFile();
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             DWORD err = GetLastError();
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
             outError = SetupErrorCode::NetworkError;
             outZh = L"下载安装包时连接中断（WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Connection interrupted during installer download (WinHTTP=" + std::to_wstring(err) + L").";
@@ -2897,8 +3435,7 @@ bool DownloadInstallerSingleMirror(
         }
 
         if (totalWritten + static_cast<uint64_t>(bytesRead) > kMaxInstallerBytes) {
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            abortTempFile();
             outError = SetupErrorCode::InstallerTooLargeOrEmpty;
             outZh = L"下载的安装包超过 256 MiB 安全限制。";
             outEn = L"Downloaded installer exceeded the 256 MiB safety limit.";
@@ -2906,8 +3443,7 @@ bool DownloadInstallerSingleMirror(
         }
         if (resp.contentLengthStatus == ContentLengthParseStatus::Valid &&
             totalWritten + static_cast<uint64_t>(bytesRead) > resp.contentLength) {
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            abortTempFile();
             outError = SetupErrorCode::InstallerTooLargeOrEmpty;
             outZh = L"下载的数据超出服务器声明的 Content-Length。";
             outEn = L"Downloaded data exceeded declared Content-Length.";
@@ -2918,8 +3454,7 @@ bool DownloadInstallerSingleMirror(
         if (!WriteFile(file.value, buffer.data(), bytesRead, &bytesWrittenChunk, nullptr) ||
             bytesWrittenChunk != bytesRead) {
             DWORD err = GetLastError();
-            file.Reset();
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            abortTempFile();
             outError = SetupErrorCode::UnsafeLocalPath;
             outZh = L"写入本地安装包临时文件失败（Win32=" + std::to_wstring(err) + L"）。";
             outEn = L"Failed to write downloaded installer bytes to disk (Win32=" + std::to_wstring(err) + L").";
@@ -2938,16 +3473,14 @@ bool DownloadInstallerSingleMirror(
     }
 
     if (totalWritten == 0) {
-        file.Reset();
-        DeleteFileW(FileSystemPath(tempFilePath).c_str());
+        abortTempFile();
         outError = SetupErrorCode::InstallerTooLargeOrEmpty;
         outZh = L"服务器返回了 0 字节的空安装包。";
         outEn = L"Mirror returned an empty (0-byte) installer file.";
         return false;
     }
     if (resp.contentLengthStatus == ContentLengthParseStatus::Valid && totalWritten != resp.contentLength) {
-        file.Reset();
-        DeleteFileW(FileSystemPath(tempFilePath).c_str());
+        abortTempFile();
         outError = SetupErrorCode::NetworkError;
         outZh = L"安装包下载被截断，已收字节数与声明大小不符。";
         outEn = L"Installer download was truncated before reaching Content-Length.";
@@ -2962,6 +3495,7 @@ bool DownloadInstallerSingleMirror(
     double finalSpeed = (totalSec > 0.05) ? (static_cast<double>(totalWritten) / totalSec) : 0.0;
     emitProgress(totalWritten, finalSpeed);
 
+    outStagedIdentity = fileId;
     outBytesWritten = totalWritten;
     return true;
 }
@@ -3040,6 +3574,8 @@ bool VerifyOfflineAuthenticodePinned(
 
     // ReOpenFile binds a pure synchronous read handle to the exact locked kernel file object
     // without reopening any filesystem path (eliminating TOCTOU between SHA-256 and WinVerifyTrust).
+    // Match the caller's sharing boundary: verifyFile holds DELETE (blocked from external processes via
+    // verifyFile's own FILE_SHARE_READ); execLock holds pure GENERIC_READ + FILE_SHARE_READ.
     Handle sigHandle(ReOpenFile(
         lockedFileHandle,
         GENERIC_READ,
@@ -3133,28 +3669,61 @@ bool VerifyOfflineAuthenticodePinned(
     return ConstantTimeEquals(leafSha1.data(), expectedLeafCertSha1.data(), expectedLeafCertSha1.size());
 }
 
-bool RenameHandleInDirectory(HANDLE fileHandle, const std::wstring& targetName) {
-    if (targetName.empty() || targetName.size() > 32767u) {
-        return false;
+NtStatusT RenameHandleInDirectory(HANDLE fileHandle, HANDLE runDirHandle, const std::wstring& targetName) {
+    if (runDirHandle == nullptr || runDirHandle == INVALID_HANDLE_VALUE || !IsSafeSingleSegmentName(targetName)) {
+        return static_cast<NtStatusT>(0xC000000DL); // STATUS_INVALID_PARAMETER
     }
+    HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+    if (ntdll == nullptr) {
+        return static_cast<NtStatusT>(0xC0000001L);
+    }
+    FARPROC proc = GetProcAddress(ntdll, "NtSetInformationFile");
+    if (proc == nullptr) {
+        return static_cast<NtStatusT>(0xC0000001L);
+    }
+    using FnNtSetInformationFile = NtStatusT (NTAPI*)(
+        HANDLE FileHandle,
+        NtIoStatusBlock* IoStatusBlock,
+        PVOID FileInformation,
+        ULONG Length,
+        ULONG FileInformationClass);
+    FnNtSetInformationFile fnNtSetInformationFile = nullptr;
+    static_assert(sizeof(fnNtSetInformationFile) == sizeof(proc), "Function pointer size mismatch");
+    std::memcpy(&fnNtSetInformationFile, &proc, sizeof(fnNtSetInformationFile));
+
+    struct NtFileRenameInformation {
+        BOOLEAN ReplaceIfExists;
+        HANDLE RootDirectory;
+        ULONG FileNameLength;
+        WCHAR FileName[1];
+    };
+    static_assert(offsetof(NtFileRenameInformation, RootDirectory) == 8, "Unexpected RootDirectory offset");
+    static_assert(offsetof(NtFileRenameInformation, FileNameLength) == 16, "Unexpected FileNameLength offset");
+    static_assert(offsetof(NtFileRenameInformation, FileName) == 20, "Unexpected FileName offset");
+
+    constexpr ULONG kNtFileRenameInformation = 10UL;
     const size_t nameBytes = targetName.size() * sizeof(wchar_t);
-    const size_t totalBytes = offsetof(FILE_RENAME_INFO, FileName) + nameBytes + sizeof(wchar_t);
+    const size_t totalBytes = offsetof(NtFileRenameInformation, FileName) + nameBytes;
     std::vector<uint8_t> storage(totalBytes, 0);
-    auto* info = reinterpret_cast<FILE_RENAME_INFO*>(storage.data());
+    auto* info = reinterpret_cast<NtFileRenameInformation*>(storage.data());
     info->ReplaceIfExists = FALSE;
-    info->RootDirectory = nullptr;
-    info->FileNameLength = static_cast<DWORD>(nameBytes);
+    info->RootDirectory = runDirHandle;
+    info->FileNameLength = static_cast<ULONG>(nameBytes);
     std::memcpy(info->FileName, targetName.data(), nameBytes);
-    return SetFileInformationByHandle(
+
+    NtIoStatusBlock iosb{};
+    return fnNtSetInformationFile(
         fileHandle,
-        FileRenameInfo,
+        &iosb,
         info,
-        static_cast<DWORD>(totalBytes)) != FALSE;
+        static_cast<ULONG>(totalBytes),
+        kNtFileRenameInformation);
 }
 
 bool VerifyAndRenameInstallerSingleHandle(
-    const std::wstring& runDir,
-    const std::wstring& tempPath,
+    TempDirGuard& runDirGuard,
+    const std::wstring& tempFileName,
+    const FileIdentity& stagedIdentity,
     const std::wstring& finalFileName,
     const std::array<uint8_t, 32>& expectedSha256,
     const TrustedSigningKey& signingKey,
@@ -3162,43 +3731,32 @@ bool VerifyAndRenameInstallerSingleHandle(
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool skipAuthenticode,
 #endif
+    Handle& outExecLockHandle,
     uint64_t& outVerifiedBytes,
     std::string& outActualSha256Hex,
     std::wstring& outFinalPath,
     SetupErrorCode& outError,
     std::wstring& outZh,
     std::wstring& outEn) {
+    outExecLockHandle.Reset();
     outVerifiedBytes = 0;
     outActualSha256Hex.clear();
     outFinalPath.clear();
 
-    if (!CheckDirectoryComponentSafe(runDir)) {
+    if (!runDirGuard.VerifyRunDirIntact() || !IsSafeSingleSegmentName(finalFileName)) {
         outError = SetupErrorCode::UnsafeLocalPath;
         outZh = L"安全临时目录校验失败（检测到异常或重解析点）。";
         outEn = L"Secure temporary directory verification failed (missing or reparse point detected).";
         return false;
     }
 
-    // Lock the staging file with GENERIC_READ | DELETE and FILE_SHARE_READ only:
-    // no other process can open it for writing or deletion during SHA-256 -> Authenticode -> rename.
-    Handle verifyFile(CreateFileW(
-        FileSystemPath(tempPath).c_str(),
-        GENERIC_READ | DELETE,
-        FILE_SHARE_READ,
-        nullptr,
-        OPEN_EXISTING,
-        FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN,
-        nullptr));
-    if (!verifyFile.Valid()) {
+    // Open relative to the locked Run-<rand> directory handle with GENERIC_READ | DELETE
+    // and FILE_SHARE_READ only (no write/delete allowed by any other process).
+    Handle verifyFile;
+    if (!runDirGuard.OpenTempFileForVerify(tempFileName, stagedIdentity, verifyFile)) {
         outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"无法以独占读锁重新打开已下载的安装包进行安全校验。";
-        outEn = L"Failed to reopen the staged installer with a read lock for verification.";
-        return false;
-    }
-    if (!VerifyOpenHandleNotRedirected(verifyFile.value, /*expectDirectory=*/false)) {
-        outError = SetupErrorCode::UnsafeLocalPath;
-        outZh = L"已下载的安装包路径被重定向，已拒绝校验与执行。";
-        outEn = L"Staged installer file is a directory or redirecting reparse point.";
+        outZh = L"无法相对父句柄以独占读锁重新打开已下载的安装包进行安全校验。";
+        outEn = L"Failed to reopen the staged installer relative to the locked directory.";
         return false;
     }
 
@@ -3234,13 +3792,14 @@ bool VerifyAndRenameInstallerSingleHandle(
         return false;
     }
 
+    std::wstring tempNormalPath = JoinPath(runDirGuard.path, tempFileName);
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     if (!skipAuthenticode)
 #endif
     {
         LONG rawTrustStatus = 0;
         if (!VerifyOfflineAuthenticodePinned(
-                tempPath,
+                tempNormalPath,
                 verifyFile.value,
                 signingKey.expectedCertSha1,
                 rawTrustStatus)) {
@@ -3253,30 +3812,123 @@ bool VerifyAndRenameInstallerSingleHandle(
         }
     }
 
-    std::wstring finalPath = JoinPath(runDir, finalFileName);
-    // Atomic in-place rename while still holding the locked handle (zero TOCTOU)
-    bool renamed = RenameHandleInDirectory(verifyFile.value, finalFileName);
-    if (!renamed) {
-        renamed = RenameHandleInDirectory(verifyFile.value, finalPath);
+    // Strict handle-relative rename via NtSetInformationFile(FileRenameInformation)
+    // with explicit RootDirectory and bare filename (no MoveFileExW fallback).
+    NtStatusT renameStatus = RenameHandleInDirectory(verifyFile.value, runDirGuard.dirHandle.value, finalFileName);
+    if (renameStatus < 0) {
+        outError = SetupErrorCode::UnsafeLocalPath;
+        outZh = L"无法相对安全目录句柄重命名已通过校验的安装包（NTSTATUS=" +
+                FormatHexDwordW(static_cast<DWORD>(renameStatus)) + L"）。";
+        outEn = L"Failed to atomically rename verified installer within the locked directory (NTSTATUS=" +
+                FormatHexDwordW(static_cast<DWORD>(renameStatus)) + L").";
+        return false;
     }
+
+    FileIdentity renamedId{};
+    std::wstring renamedExtPath;
+    std::wstring renamedNormalPath;
+    std::wstring expectedExtPath = JoinPath(runDirGuard.finalExtendedPath, finalFileName);
+    if (!QueryFileIdentity(verifyFile.value, renamedId) ||
+        !renamedId.Matches(stagedIdentity) ||
+        !QueryFinalDosPaths(verifyFile.value, renamedExtPath, renamedNormalPath) ||
+        !EqualsAsciiIgnoreCaseW(renamedExtPath, expectedExtPath)) {
+        outError = SetupErrorCode::UnsafeLocalPath;
+        outZh = L"重命名后的安装包身份或最终路径校验失败。";
+        outEn = L"Post-rename installer file identity or final path verification failed.";
+        return false;
+    }
+
+    runDirGuard.RecordKnownFileRename(tempFileName, finalFileName, stagedIdentity);
+    // Close the DELETE-bearing handle so we can acquire a pure read/no-write/no-delete lock
+    // (DELETE conflicts with a subsequent FILE_SHARE_READ-only open).
     verifyFile.Reset();
-    if (!renamed) {
-        if (!CheckDirectoryComponentSafe(runDir)) {
-            outError = SetupErrorCode::UnsafeLocalPath;
-            outZh = L"重命名安装包前检测到临时目录异常。";
-            outEn = L"Temporary directory safety check failed before renaming installer.";
+
+    Handle execLock;
+    NtStatusT lockStatus = OpenOrCreateRelative(
+        runDirGuard.dirHandle.value,
+        finalFileName,
+        GENERIC_READ | SYNCHRONIZE,
+        0,
+        FILE_SHARE_READ,
+        kNtFileOpen,
+        kNtFileNonDirectoryFile | kNtFileOpenReparsePoint | kNtFileSequentialOnly | kNtFileSynchronousIoNonAlert,
+        execLock);
+    if (lockStatus < 0 || !execLock.Valid()) {
+        outError = SetupErrorCode::UnsafeLocalPath;
+        outZh = L"无法在启动前重新以只读锁打开最终安装包（NTSTATUS=" +
+                FormatHexDwordW(static_cast<DWORD>(lockStatus)) + L"）。";
+        outEn = L"Failed to reopen verified installer with a pure read lock (NTSTATUS=" +
+                FormatHexDwordW(static_cast<DWORD>(lockStatus)) + L").";
+        return false;
+    }
+
+    FileIdentity lockId{};
+    std::wstring lockExtPath;
+    std::wstring lockNormalPath;
+    if (!VerifyOpenHandleNotRedirected(execLock.value, /*expectDirectory=*/false) ||
+        !QueryFileIdentity(execLock.value, lockId) ||
+        !lockId.Matches(stagedIdentity) ||
+        !QueryFinalDosPaths(execLock.value, lockExtPath, lockNormalPath) ||
+        !EqualsAsciiIgnoreCaseW(lockExtPath, expectedExtPath)) {
+        outError = SetupErrorCode::UnsafeLocalPath;
+        outZh = L"只读锁定后的安装包身份或最终路径校验失败。";
+        outEn = L"Locked installer identity or final path verification failed.";
+        return false;
+    }
+
+    // Re-verify full SHA-256 and offline Authenticode directly under the final pure read lock,
+    // which stays held until ShellExecuteExW creates the installer process.
+    std::array<uint8_t, 32> finalDigest{};
+    uint64_t finalBytesRead = 0;
+    wasCancelled = false;
+    sizeInvalid = false;
+    if (!ComputeSha256OnHandle(execLock.value, cancel, finalDigest, finalBytesRead, wasCancelled, sizeInvalid)) {
+        if (wasCancelled) {
+            outError = SetupErrorCode::Cancelled;
+            outZh = L"操作已由用户取消。";
+            outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-        if (!MoveFileExW(FileSystemPath(tempPath).c_str(), FileSystemPath(finalPath).c_str(), 0)) {
-            DWORD err = GetLastError();
-            outError = SetupErrorCode::UnsafeLocalPath;
-            outZh = L"无法重命名已通过校验的安装包（Win32=" + std::to_wstring(err) + L"）。";
-            outEn = L"Failed to rename verified installer file (Win32=" + std::to_wstring(err) + L").";
+        if (sizeInvalid) {
+            outError = SetupErrorCode::InstallerTooLargeOrEmpty;
+            outZh = L"最终安装包大小异常。";
+            outEn = L"Final locked installer size is invalid.";
+            return false;
+        }
+        outError = SetupErrorCode::InternalError;
+        outZh = L"复核最终安装包 SHA-256 时发生错误。";
+        outEn = L"Failed while re-computing SHA-256 on the locked final installer.";
+        return false;
+    }
+    if (finalBytesRead != bytesRead ||
+        !ConstantTimeEquals(finalDigest.data(), expectedSha256.data(), expectedSha256.size())) {
+        outError = SetupErrorCode::Sha256Mismatch;
+        outZh = L"最终安装包复核 SHA-256 不匹配，已中止启动。";
+        outEn = L"Final locked installer SHA-256 re-verification failed.";
+        return false;
+    }
+
+#ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
+    if (!skipAuthenticode)
+#endif
+    {
+        LONG finalTrustStatus = 0;
+        if (!VerifyOfflineAuthenticodePinned(
+                lockNormalPath,
+                execLock.value,
+                signingKey.expectedCertSha1,
+                finalTrustStatus)) {
+            outError = SetupErrorCode::AuthenticodeInvalid;
+            outZh = L"最终安装包离线 Authenticode 复核失败（" +
+                    FormatHexDwordW(static_cast<DWORD>(finalTrustStatus)) + L"）。";
+            outEn = L"Final locked installer offline Authenticode re-verification failed (" +
+                    FormatHexDwordW(static_cast<DWORD>(finalTrustStatus)) + L").";
             return false;
         }
     }
 
-    outFinalPath = std::move(finalPath);
+    outExecLockHandle = std::move(execLock);
+    outFinalPath = std::move(lockNormalPath);
     return true;
 }
 
@@ -3297,7 +3949,7 @@ struct FlowConfig {
 
 SetupResult ExecuteOnlineSetupCore(
     const FlowConfig& config,
-    const CancelToken& cancel,
+    CancelToken& cancel,
     const ProgressCallback& onProgress,
     const std::function<void(const std::wstring& version)>& onLaunched) {
     auto reportStage = [&](SetupStage stage, const std::wstring& host, const std::wstring& ver,
@@ -3391,15 +4043,17 @@ SetupResult ExecuteOnlineSetupCore(
     }
 
     TempDirGuard runDirGuard;
+    // Declared AFTER runDirGuard so C++ destruction always releases the file read lock before CleanupNow().
+    Handle execLockHandle;
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     runDirGuard.cleanedUpFlag = config.outTempCleanedUp;
 #endif
-    if (!CreateSecureRunDirectory(runDirGuard.path)) {
+    if (!CreateSecureRunDirectory(runDirGuard)) {
         reportStage(SetupStage::Failed, L"", versionW, 0, 0, 0.0, 0, 0);
         return MakeFailure(
             SetupErrorCode::UnsafeLocalPath,
-            L"无法创建安全隔离临时目录（请检查 %LOCALAPPDATA% 与 %TEMP% 权限或目录符号链接）。",
-            L"Failed to create a secure isolated staging directory under %LOCALAPPDATA% or %TEMP%.");
+            L"无法创建安全隔离临时目录（请检查 %LOCALAPPDATA% 与 %TEMP% 权限、远程卷或目录符号链接）。",
+            L"Failed to create a secure isolated staging directory on a fixed local drive under %LOCALAPPDATA% or %TEMP%.");
     }
 
     const uint32_t totalAttempts = static_cast<uint32_t>(manifest.appDownloadUrls.size());
@@ -3441,11 +4095,9 @@ SetupResult ExecuteOnlineSetupCore(
             reportStage(SetupStage::FallbackMirror, candidateHost, versionW, 0, 0, 0.0, idx + 1u, totalAttempts);
         }
 
-        const std::wstring tempFilePath = JoinPath(
-            runDirGuard.path,
-            L".installer-" + std::to_wstring(idx + 1u) + L".tmp");
-        DeleteFileW(FileSystemPath(tempFilePath).c_str());
+        const std::wstring tempFileName = L".installer-" + std::to_wstring(idx + 1u) + L".tmp";
 
+        FileIdentity stagedIdentity{};
         uint64_t downloadedBytes = 0;
         std::wstring finalUrl;
         std::wstring actualHost;
@@ -3455,7 +4107,8 @@ SetupResult ExecuteOnlineSetupCore(
 
         bool dlOk = DownloadInstallerSingleMirror(
             candidateUrl,
-            tempFilePath,
+            runDirGuard,
+            tempFileName,
             versionW,
             idx + 1u,
             totalAttempts,
@@ -3464,6 +4117,7 @@ SetupResult ExecuteOnlineSetupCore(
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             config.allowHttpLoopback,
 #endif
+            stagedIdentity,
             downloadedBytes,
             finalUrl,
             actualHost,
@@ -3472,12 +4126,11 @@ SetupResult ExecuteOnlineSetupCore(
             mirrorEn);
 
         if (!dlOk) {
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            runDirGuard.DeleteKnownFile(tempFileName);
             if (mirrorErr == SetupErrorCode::Cancelled) {
                 reportStage(SetupStage::Cancelled, actualHost, versionW, 0, 0, 0.0, idx + 1u, totalAttempts);
                 return MakeCancelled();
             }
-            // Security violations and local path failures fail immediately without falling back
             if (mirrorErr == SetupErrorCode::UnsafeUrlOrRedirect ||
                 mirrorErr == SetupErrorCode::UnsafeLocalPath) {
                 reportStage(SetupStage::Failed, actualHost, versionW, 0, 0, 0.0, idx + 1u, totalAttempts);
@@ -3511,10 +4164,12 @@ SetupResult ExecuteOnlineSetupCore(
         uint64_t checkedBytes = 0;
         std::string checkedShaHex;
         std::wstring renamedPath;
+        Handle candidateExecLock;
 
         bool verifyOk = VerifyAndRenameInstallerSingleHandle(
-            runDirGuard.path,
-            tempFilePath,
+            runDirGuard,
+            tempFileName,
+            stagedIdentity,
             finalFileName,
             expectedSha256,
             config.signingKey,
@@ -3522,6 +4177,7 @@ SetupResult ExecuteOnlineSetupCore(
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             config.skipAuthenticode,
 #endif
+            candidateExecLock,
             checkedBytes,
             checkedShaHex,
             renamedPath,
@@ -3530,12 +4186,12 @@ SetupResult ExecuteOnlineSetupCore(
             verifyEn);
 
         if (!verifyOk) {
-            DeleteFileW(FileSystemPath(tempFilePath).c_str());
+            candidateExecLock.Reset();
+            runDirGuard.DeleteKnownFile(tempFileName);
             if (verifyErr == SetupErrorCode::Cancelled) {
                 reportStage(SetupStage::Cancelled, actualHost, versionW, 0, 0, 0.0, idx + 1u, totalAttempts);
                 return MakeCancelled();
             }
-            // Authenticode failure occurs only after SHA-256 already matched; retrying mirrors is pointless
             if (verifyErr == SetupErrorCode::AuthenticodeInvalid ||
                 verifyErr == SetupErrorCode::UnsafeLocalPath) {
                 reportStage(SetupStage::Failed, actualHost, versionW, checkedBytes, checkedBytes, 0.0, idx + 1u, totalAttempts);
@@ -3554,6 +4210,7 @@ SetupResult ExecuteOnlineSetupCore(
         }
 
         verified = true;
+        execLockHandle = std::move(candidateExecLock);
         verifiedFinalPath = std::move(renamedPath);
         succeededSourceUrl = candidateUrl;
         succeededMirrorHost = std::move(actualHost);
@@ -3585,6 +4242,7 @@ SetupResult ExecuteOnlineSetupCore(
 
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     if (config.dryRun) {
+        execLockHandle.Reset();
         runDirGuard.CleanupNow();
         reportStage(SetupStage::Completed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
         SetupResult ok{};
@@ -3601,17 +4259,24 @@ SetupResult ExecuteOnlineSetupCore(
     }
 #endif
 
-    if (cancel.IsCancelled()) {
+    // Atomic state transition: once Launching starts, Cancel() becomes a no-op.
+    if (!cancel.TryBeginLaunching()) {
+        execLockHandle.Reset();
         reportStage(SetupStage::Cancelled, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
         return MakeCancelled();
     }
 
     reportStage(SetupStage::Launching, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
+    if (cancel.IsCancelled()) {
+        execLockHandle.Reset();
+        reportStage(SetupStage::Cancelled, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
+        return MakeCancelled();
+    }
 
     ComInitGuard comGuard;
     SHELLEXECUTEINFOW sei{};
     sei.cbSize = sizeof(sei);
-    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
     sei.hwnd = nullptr;
     sei.lpVerb = L"open";
     sei.lpFile = verifiedFinalPath.c_str();
@@ -3621,17 +4286,37 @@ SetupResult ExecuteOnlineSetupCore(
 
     if (!ShellExecuteExW(&sei)) {
         DWORD launchErr = GetLastError();
+        execLockHandle.Reset();
         reportStage(SetupStage::Failed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
         std::wstring zh;
         std::wstring en;
         if (launchErr == ERROR_CANCELLED) {
             zh = L"管理员权限确认（UAC）已取消，未能启动安装向导。";
             en = L"Administrator elevation prompt (UAC) was cancelled; the installer was not started.";
+        } else if (launchErr == 4551u) {
+            zh = L"安装包被 Windows 智能应用控制或应用程序控制策略拦截（错误 4551），请检查系统安全设置或从官网获取最新说明。";
+            en = L"Windows Smart App Control or application control policy blocked the installer (error 4551). Check system security settings or visit the releases page.";
         } else {
             zh = L"无法启动安装向导（Win32=" + std::to_wstring(launchErr) + L"）。";
             en = L"Failed to launch the verified installer (Win32=" + std::to_wstring(launchErr) + L").";
         }
         SetupResult fail = MakeFailure(SetupErrorCode::LaunchFailed, std::move(zh), std::move(en));
+        fail.version = versionW;
+        fail.sourceUrl = succeededSourceUrl;
+        fail.fileBytes = verifiedBytes;
+        fail.sha256Hex = actualSha256Hex;
+        return fail;
+    }
+
+    // Release our pure read lock now that ShellExecuteExW has created or failed to create the process.
+    execLockHandle.Reset();
+
+    if (sei.hProcess == nullptr || sei.hProcess == INVALID_HANDLE_VALUE) {
+        reportStage(SetupStage::Failed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
+        SetupResult fail = MakeFailure(
+            SetupErrorCode::LaunchFailed,
+            L"启动安装向导未返回有效的进程句柄。",
+            L"ShellExecuteExW did not return a valid installer process handle.");
         fail.version = versionW;
         fail.sourceUrl = succeededSourceUrl;
         fail.fileBytes = verifiedBytes;
@@ -3646,6 +4331,60 @@ SetupResult ExecuteOnlineSetupCore(
         onLaunched(versionW);
     }
 
+    HANDLE waitHandles[1] = { installerProcess.value };
+    bool exitedCleanly = false;
+    DWORD lastWaitErr = ERROR_SUCCESS;
+    for (;;) {
+        DWORD waitStatus = MsgWaitForMultipleObjects(1u, waitHandles, FALSE, INFINITE, QS_ALLINPUT);
+        if (waitStatus == WAIT_OBJECT_0) {
+            exitedCleanly = true;
+            break;
+        }
+        if (waitStatus == WAIT_OBJECT_0 + 1u) {
+            MSG msg{};
+            while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            continue;
+        }
+        lastWaitErr = (waitStatus == WAIT_FAILED) ? GetLastError() : waitStatus;
+        break;
+    }
+
+    if (!exitedCleanly) {
+        installerProcess.Reset();
+        runDirGuard.CleanupNow();
+        reportStage(SetupStage::Failed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
+        SetupResult fail = MakeFailure(
+            SetupErrorCode::LaunchFailed,
+            L"等待安装向导退出时发生异常（Win32=" + std::to_wstring(lastWaitErr) + L"）。",
+            L"Failed while waiting for installer process exit (Win32=" + std::to_wstring(lastWaitErr) + L").");
+        fail.version = versionW;
+        fail.sourceUrl = succeededSourceUrl;
+        fail.fileBytes = verifiedBytes;
+        fail.sha256Hex = actualSha256Hex;
+        return fail;
+    }
+
+    DWORD exitCode = 0;
+    if (!GetExitCodeProcess(installerProcess.value, &exitCode)) {
+        DWORD err = GetLastError();
+        installerProcess.Reset();
+        runDirGuard.CleanupNow();
+        reportStage(SetupStage::Failed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
+        SetupResult fail = MakeFailure(
+            SetupErrorCode::LaunchFailed,
+            L"无法读取安装向导退出码（Win32=" + std::to_wstring(err) + L"）。",
+            L"Failed to query installer process exit code (Win32=" + std::to_wstring(err) + L").");
+        fail.version = versionW;
+        fail.sourceUrl = succeededSourceUrl;
+        fail.fileBytes = verifiedBytes;
+        fail.sha256Hex = actualSha256Hex;
+        return fail;
+    }
+    installerProcess.Reset();
+
     SetupResult result{};
     result.success = true;
     result.cancelled = false;
@@ -3655,16 +4394,8 @@ SetupResult ExecuteOnlineSetupCore(
     result.launchedFilePath = verifiedFinalPath;
     result.fileBytes = verifiedBytes;
     result.sha256Hex = actualSha256Hex;
-
-    if (installerProcess.Valid()) {
-        WaitForSingleObject(installerProcess.value, INFINITE);
-        DWORD exitCode = 0;
-        if (GetExitCodeProcess(installerProcess.value, &exitCode)) {
-            result.installerExitCode = exitCode;
-            result.hasInstallerExitCode = true;
-        }
-        installerProcess.Reset();
-    }
+    result.installerExitCode = exitCode;
+    result.hasInstallerExitCode = true;
 
     runDirGuard.CleanupNow();
     reportStage(SetupStage::Completed, succeededMirrorHost, versionW, verifiedBytes, verifiedBytes, 0.0, 1, totalAttempts);
@@ -3838,7 +4569,7 @@ std::string SerializeSelfTestResultJson(const SetupResult& result, bool tempClea
 // ============================================================================
 
 SetupResult RunOnlineSetupFlow(
-    const CancelToken& cancel,
+    CancelToken& cancel,
     const ProgressCallback& onProgress,
     const std::function<void(const std::wstring& version)>& onLaunched) {
     try {

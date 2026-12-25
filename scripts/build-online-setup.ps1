@@ -91,46 +91,67 @@ public static class SteamSentinelOnlineSetupPeInspector
         "--manifest-url",
         "--cert-der",
         "--selftest",
+        "--dry-run",
+        "--output-json",
         "--skip-authenticode",
         "--allow-http-loopback",
         "STEAMSENTINEL_ONLINESETUP_SELFTEST"
     };
 
-    private static int RvaToOffset(byte[] data, int pe, uint rva, int minBytes)
+    private static int RvaToOffsetWithBounds(byte[] data, int pe, uint rva, int minBytes, out int sectionEndOffset)
     {
         int optional = pe + 24;
-        int sectionTable = optional + BitConverter.ToUInt16(data, pe + 20);
+        int sizeOfOptional = BitConverter.ToUInt16(data, pe + 20);
+        int sectionTable = optional + sizeOfOptional;
         int sectionCount = BitConverter.ToUInt16(data, pe + 6);
+        if (sectionCount <= 0 || sectionCount > 96 || sectionTable > data.Length - sectionCount * 40)
+        {
+            throw new InvalidDataException("PE section table exceeds file bounds.");
+        }
         for (int i = 0; i < sectionCount; i++)
         {
             int s = sectionTable + i * 40;
-            if (s + 40 > data.Length)
-            {
-                throw new InvalidDataException("PE section header exceeds file bounds.");
-            }
             uint virtualAddr = BitConverter.ToUInt32(data, s + 12);
             uint rawSize = BitConverter.ToUInt32(data, s + 16);
             uint rawOffset = BitConverter.ToUInt32(data, s + 20);
             if (rva >= virtualAddr && (ulong)(rva - virtualAddr) + (ulong)minBytes <= (ulong)rawSize)
             {
                 long off = (long)rawOffset + (rva - virtualAddr);
-                if (off < 0 || off + minBytes > data.LongLength)
+                long end = (long)rawOffset + rawSize;
+                if (off < 0 || off + minBytes > data.LongLength || end > data.LongLength)
                 {
                     throw new InvalidDataException("PE mapped range is out of file bounds.");
                 }
+                sectionEndOffset = checked((int)end);
                 return checked((int)off);
             }
         }
         throw new InvalidDataException("PE RVA is not backed by section raw data: 0x" + rva.ToString("X"));
     }
 
-    private static string ReadAsciiZ(byte[] data, int offset, int maxLen)
+    private static int RvaToOffset(byte[] data, int pe, uint rva, int minBytes)
     {
+        int unused;
+        return RvaToOffsetWithBounds(data, pe, rva, minBytes, out unused);
+    }
+
+    private static string ReadAsciiZBounded(byte[] data, int pe, uint rva, int maxLen)
+    {
+        int sectionEnd;
+        int offset = RvaToOffsetWithBounds(data, pe, rva, 1, out sectionEnd);
+        int limit = Math.Min(sectionEnd, offset + maxLen);
         int end = offset;
-        int limit = Math.Min(data.Length, offset + maxLen);
         while (end < limit && data[end] != 0)
         {
             end++;
+        }
+        if (end >= limit)
+        {
+            throw new InvalidDataException("PE imported DLL name is missing a NUL terminator within section bounds.");
+        }
+        if (end == offset)
+        {
+            throw new InvalidDataException("PE imported DLL name must not be empty.");
         }
         return Encoding.ASCII.GetString(data, offset, end - offset);
     }
@@ -239,6 +260,15 @@ public static class SteamSentinelOnlineSetupPeInspector
         }
 
         int optional = pe + 24;
+        int sizeOfOptionalHeader = BitConverter.ToUInt16(data, pe + 20);
+        int sectionCount = BitConverter.ToUInt16(data, pe + 6);
+        if (sizeOfOptionalHeader < 112 || optional + sizeOfOptionalHeader > data.Length ||
+            sectionCount <= 0 || sectionCount > 96 ||
+            optional + sizeOfOptionalHeader + sectionCount * 40 > data.Length)
+        {
+            throw new InvalidDataException("Invalid PE optional header or section table bounds on " + path);
+        }
+
         ushort subsystem = BitConverter.ToUInt16(data, optional + 68);
         if (subsystem != expectedSubsystem)
         {
@@ -264,20 +294,23 @@ public static class SteamSentinelOnlineSetupPeInspector
         }
 
         uint numDataDirs = BitConverter.ToUInt32(data, optional + 108);
-        if (numDataDirs < 14)
+        if (numDataDirs < 14 || numDataDirs > 32 ||
+            112 + (long)numDataDirs * 8 > sizeOfOptionalHeader)
         {
             throw new InvalidDataException("Unexpected PE data directory count (" + numDataDirs + ") on " + path);
         }
 
         uint importRva = BitConverter.ToUInt32(data, optional + 112 + 1 * 8);
         uint importSize = BitConverter.ToUInt32(data, optional + 112 + 1 * 8 + 4);
-        if (importRva == 0 || importSize < 20)
+        if (importRva == 0 || importSize < 20 || importSize > 64 * 1024)
         {
-            throw new InvalidDataException("Missing PE import directory on " + path);
+            throw new InvalidDataException("Missing or oversized PE import directory on " + path);
         }
-        int importOffset = RvaToOffset(data, pe, importRva, 20);
+        int importOffset = RvaToOffset(data, pe, importRva, checked((int)importSize));
+        int importEnd = importOffset + checked((int)importSize);
+        bool importTerminated = false;
         List<string> imports = new List<string>();
-        for (int pos = importOffset; pos + 20 <= data.Length; pos += 20)
+        for (int pos = importOffset; pos + 20 <= importEnd; pos += 20)
         {
             uint ilt = BitConverter.ToUInt32(data, pos);
             uint ts = BitConverter.ToUInt32(data, pos + 4);
@@ -286,43 +319,81 @@ public static class SteamSentinelOnlineSetupPeInspector
             uint iat = BitConverter.ToUInt32(data, pos + 16);
             if (ilt == 0 && ts == 0 && fwd == 0 && nameRva == 0 && iat == 0)
             {
+                importTerminated = true;
                 break;
             }
             if (nameRva == 0)
             {
-                break;
+                throw new InvalidDataException("Malformed PE import descriptor with null nameRva on " + path);
             }
-            string dll = ReadAsciiZ(data, RvaToOffset(data, pe, nameRva, 1), 260);
+            string dll = ReadAsciiZBounded(data, pe, nameRva, 260);
             CheckImportedDllName(dll, path);
             imports.Add(dll);
         }
-        if (imports.Count == 0)
+        if (!importTerminated || imports.Count == 0)
         {
-            throw new InvalidDataException("PE import table is empty on " + path);
+            throw new InvalidDataException("PE import table is empty or missing null terminator within directory bounds on " + path);
         }
 
         uint delayRva = BitConverter.ToUInt32(data, optional + 112 + 13 * 8);
         uint delaySize = BitConverter.ToUInt32(data, optional + 112 + 13 * 8 + 4);
-        if (delayRva != 0 && delaySize >= 32)
+        if (delayRva != 0 || delaySize != 0)
         {
-            int delayOffset = RvaToOffset(data, pe, delayRva, 32);
-            for (int pos = delayOffset; pos + 32 <= data.Length; pos += 32)
+            if (delayRva == 0 || delaySize < 32 || delaySize > 64 * 1024)
             {
-                uint attrs = BitConverter.ToUInt32(data, pos);
-                uint dllNameRva = BitConverter.ToUInt32(data, pos + 4);
-                uint hmodRva = BitConverter.ToUInt32(data, pos + 8);
-                if (attrs == 0 && dllNameRva == 0 && hmodRva == 0)
+                throw new InvalidDataException("Invalid PE delay-import directory bounds on " + path);
+            }
+            int delayOffset = RvaToOffset(data, pe, delayRva, checked((int)delaySize));
+            int delayEnd = delayOffset + checked((int)delaySize);
+            bool delayTerminated = false;
+            for (int pos = delayOffset; pos + 32 <= delayEnd; pos += 32)
+            {
+                bool allZero = true;
+                for (int dw = 0; dw < 32; dw += 4)
                 {
+                    if (BitConverter.ToUInt32(data, pos + dw) != 0)
+                    {
+                        allZero = false;
+                        break;
+                    }
+                }
+                if (allZero)
+                {
+                    delayTerminated = true;
                     break;
                 }
+                uint dllNameRva = BitConverter.ToUInt32(data, pos + 4);
                 if (dllNameRva == 0)
                 {
-                    break;
+                    throw new InvalidDataException("Malformed PE delay-import descriptor with null dllNameRva on " + path);
                 }
-                string delayDll = ReadAsciiZ(data, RvaToOffset(data, pe, dllNameRva, 1), 260);
+                string delayDll = ReadAsciiZBounded(data, pe, dllNameRva, 260);
                 CheckImportedDllName(delayDll, path);
                 imports.Add(delayDll);
             }
+            if (!delayTerminated)
+            {
+                throw new InvalidDataException("PE delay-import table is missing null terminator within directory bounds on " + path);
+            }
+        }
+
+        // Load Config Directory (DataDirectory[10]): require DependentLoadFlags == 0x0800 (LOAD_LIBRARY_SEARCH_SYSTEM32)
+        uint loadCfgRva = BitConverter.ToUInt32(data, optional + 112 + 10 * 8);
+        uint loadCfgSize = BitConverter.ToUInt32(data, optional + 112 + 10 * 8 + 4);
+        if (loadCfgRva == 0 || loadCfgSize < 80 || loadCfgSize > 4096)
+        {
+            throw new InvalidDataException("Missing or invalid PE Load Config directory (required for /DEPENDENTLOADFLAG:0x800) on " + path);
+        }
+        int loadCfgOffset = RvaToOffset(data, pe, loadCfgRva, 80);
+        uint loadCfgStructSize = BitConverter.ToUInt32(data, loadCfgOffset);
+        if (loadCfgStructSize < 80)
+        {
+            throw new InvalidDataException("PE Load Config struct size (" + loadCfgStructSize + ") is too small for DependentLoadFlags on " + path);
+        }
+        ushort dependentLoadFlags = BitConverter.ToUInt16(data, loadCfgOffset + 78);
+        if (dependentLoadFlags != 0x0800)
+        {
+            throw new InvalidDataException("PE Load Config DependentLoadFlags must be 0x0800 (observed 0x" + dependentLoadFlags.ToString("X4") + ") on " + path);
         }
 
         uint debugRva = BitConverter.ToUInt32(data, optional + 112 + 6 * 8);
@@ -344,7 +415,7 @@ public static class SteamSentinelOnlineSetupPeInspector
                 }
                 uint size = BitConverter.ToUInt32(data, entry + 16);
                 uint offset = BitConverter.ToUInt32(data, entry + 24);
-                if (size < 4 || offset > data.Length - 4)
+                if (size < 4 || size > (uint)data.Length || (ulong)offset + 4 > (ulong)data.Length || (ulong)offset + size > (ulong)data.Length)
                 {
                     throw new InvalidDataException("Invalid extended DLL characteristics debug entry on " + path);
                 }
@@ -456,6 +527,10 @@ try {
     }
 
     $nativeDir = Join-Path $SourceRoot 'native'
+    $shadowHeaderPath = Join-Path $nativeDir 'GeneratedPinnedCert.h'
+    if (Test-Path -LiteralPath $shadowHeaderPath) {
+        throw "Forbidden shadowing header detected in native directory: $shadowHeaderPath"
+    }
     $coreHeaderPath = Join-Path $nativeDir 'SteamSentinel.OnlineSetup.Core.h'
     $coreCppPath = Join-Path $nativeDir 'SteamSentinel.OnlineSetup.Core.cpp'
     $mainCppPath = Join-Path $nativeDir 'SteamSentinel.OnlineSetup.cpp'
@@ -535,6 +610,22 @@ inline constexpr int kAppIconResourceId = 1;
 "@
     [IO.File]::WriteAllText($generatedHeaderPath, (($generatedHeaderText -replace '\r?\n', "`r`n") + "`r`n"), $utf8NoBom)
 
+    # 复核刚生成的头文件中嵌入的 DER 与 rule-signing.cer 逐字节一致
+    $headerReadback = [IO.File]::ReadAllText($generatedHeaderPath, [Text.Encoding]::UTF8)
+    if ($headerReadback -notmatch '(?s)kPinnedCertDer\[\]\s*=\s*\{([^}]+)\}') {
+        throw 'Failed to locate kPinnedCertDer array inside generated header.'
+    }
+    $hexMatches = [regex]::Matches($Matches[1], '0x([0-9A-Fa-f]{2})')
+    if ($hexMatches.Count -ne $cerBytes.Length) {
+        throw "Generated header DER byte count mismatch: $($hexMatches.Count) vs $($cerBytes.Length)."
+    }
+    for ($i = 0; $i -lt $cerBytes.Length; $i++) {
+        $parsedByte = [Convert]::ToByte($hexMatches[$i].Groups[1].Value, 16)
+        if ($parsedByte -ne $cerBytes[$i]) {
+            throw "Generated header DER byte mismatch at offset $i."
+        }
+    }
+
     $versionTuple = $version.Replace('.', ',') + ',0'
     $escapedIconPath = $iconPath.Replace('\', '\\')
 
@@ -583,7 +674,7 @@ END
 
     $commonClFlags = '/nologo /std:c++17 /W4 /WX /utf-8 /EHsc /MT /O2 /GS /guard:cf /DUNICODE /D_UNICODE /DWIN32_LEAN_AND_MEAN /DNOMINMAX'
     $commonLibs = 'winhttp.lib bcrypt.lib crypt32.lib wintrust.lib shell32.lib user32.lib gdi32.lib comctl32.lib advapi32.lib ole32.lib'
-    $commonLinkFlags = '/DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF /CETCOMPAT /INCREMENTAL:NO /MANIFEST:EMBED'
+    $commonLinkFlags = '/DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA /GUARD:CF /CETCOMPAT /DEPENDENTLOADFLAG:0x800 /INCREMENTAL:NO /MANIFEST:EMBED'
 
     $testExePath = $null
     $testHostSection = ''

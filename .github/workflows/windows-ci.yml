@@ -336,8 +336,38 @@ jobs:
             throw 'Online setup tests did not write results.'
           }
           $result = Get-Content -LiteralPath $results -Raw -Encoding UTF8 | ConvertFrom-Json
-          if ([int]$result.failed -ne 0 -or [int]$result.skipped -ne 0 -or [int]$result.passed -lt 12) {
+          if ([int]$result.failed -ne 0 -or [int]$result.skipped -ne 0 -or [int]$result.passed -lt 19) {
             throw "Online setup acceptance failed: passed=$($result.passed), failed=$($result.failed), skipped=$($result.skipped)."
+          }
+          $requiredTests = @(
+            '01-production-pe-security-size-and-zero-test-surface',
+            '02-happy-path-valid-rsa-pss-manifest-and-installer',
+            '03-fallback-to-secondary-mirror-on-primary-http-500',
+            '04-fallback-to-secondary-mirror-on-primary-truncated-stream',
+            '05-reject-manifest-with-1-byte-tampered-payload',
+            '06-reject-manifest-with-forged-key-id',
+            '07-reject-expired-manifest',
+            '08-reject-duplicate-json-keys-in-manifest',
+            '09-reject-tampered-installer-sha256-mismatch-zero-residue',
+            '10-reject-302-redirect-to-unwhitelisted-domain',
+            '11-reject-non-https-untrusted-url-in-manifest',
+            '12-reject-empty-and-oversized-content-length-installer',
+            '13-authenticode-reject-unsigned-installer',
+            '14-authenticode-reject-wrong-signer-thumbprint',
+            '15-authenticode-accept-pinned-signer-installer',
+            '16-reject-oversized-content-length-over-4gib',
+            '17-reject-manifest-missing-required-fields-and-version-revision',
+            '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
+            '19-redirect-relative-query-preserves-path'
+          )
+          $byName = @{}
+          foreach ($t in @($result.tests)) {
+            $byName[[string]$t.name] = $t
+          }
+          foreach ($req in $requiredTests) {
+            if (-not $byName.ContainsKey($req) -or -not [bool]$byName[$req].passed -or [bool]$byName[$req].skipped) {
+              throw "Required online setup test did not pass: $req"
+            }
           }
 
       - name: Upload online setup test result
