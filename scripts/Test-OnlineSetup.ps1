@@ -42,6 +42,7 @@ public sealed class SteamSentinelOnlineSetupRoute
     public int TruncateAfterBytes;
     public int HeaderDelayMs;
     public int BodyChunkDelayMs;
+    public int DrizzleIntervalMs;
     public int HitCount;
     public int FirstChunkSentCount;
     public int FullBodySentCount;
@@ -162,6 +163,21 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         int headerDelayMs,
         int bodyChunkDelayMs)
     {
+        RegisterRoute(path, statusCode, contentType, body, redirectLocation, overrideContentLength, truncateAfterBytes, headerDelayMs, bodyChunkDelayMs, 0);
+    }
+
+    public void RegisterRoute(
+        string path,
+        int statusCode,
+        string contentType,
+        byte[] body,
+        string redirectLocation,
+        long overrideContentLength,
+        int truncateAfterBytes,
+        int headerDelayMs,
+        int bodyChunkDelayMs,
+        int drizzleIntervalMs)
+    {
         if (string.IsNullOrEmpty(path) || path[0] != '/')
         {
             throw new ArgumentException("Route path must start with '/'.", "path");
@@ -175,6 +191,7 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         route.TruncateAfterBytes = truncateAfterBytes;
         route.HeaderDelayMs = headerDelayMs;
         route.BodyChunkDelayMs = bodyChunkDelayMs;
+        route.DrizzleIntervalMs = drizzleIntervalMs;
         route.HitCount = 0;
         route.FirstChunkSentCount = 0;
         route.FullBodySentCount = 0;
@@ -353,7 +370,30 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             resp.ContentLength64 = body.LongLength;
             if (body.Length > 0 && !string.Equals(ctx.Request.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
             {
-                if (route.BodyChunkDelayMs > 0)
+                if (route.DrizzleIntervalMs > 0)
+                {
+                    int offset = 0;
+                    bool firstChunkRecorded = false;
+                    while (offset < body.Length)
+                    {
+                        int chunkLen = Math.Min(1024, body.Length - offset);
+                        resp.OutputStream.Write(body, offset, chunkLen);
+                        resp.OutputStream.Flush();
+                        offset += chunkLen;
+                        if (!firstChunkRecorded)
+                        {
+                            Interlocked.Increment(ref route.FirstChunkSentCount);
+                            firstChunkRecorded = true;
+                        }
+                        if (offset < body.Length && !SleepInterruptible(route.DrizzleIntervalMs))
+                        {
+                            try { resp.Abort(); } catch { }
+                            return;
+                        }
+                    }
+                    Interlocked.Increment(ref route.FullBodySentCount);
+                }
+                else if (route.BodyChunkDelayMs > 0)
                 {
                     int firstLen = Math.Min(4096, body.Length);
                     resp.OutputStream.Write(body, 0, firstLen);
@@ -543,7 +583,29 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
 
             if (body.Length > 0 && !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
             {
-                if (route.BodyChunkDelayMs > 0)
+                if (route.DrizzleIntervalMs > 0)
+                {
+                    int offset = 0;
+                    bool firstChunkRecorded = false;
+                    while (offset < body.Length)
+                    {
+                        int chunkLen = Math.Min(1024, body.Length - offset);
+                        stream.Write(body, offset, chunkLen);
+                        stream.Flush();
+                        offset += chunkLen;
+                        if (!firstChunkRecorded)
+                        {
+                            Interlocked.Increment(ref route.FirstChunkSentCount);
+                            firstChunkRecorded = true;
+                        }
+                        if (offset < body.Length && !SleepInterruptible(route.DrizzleIntervalMs))
+                        {
+                            return;
+                        }
+                    }
+                    Interlocked.Increment(ref route.FullBodySentCount);
+                }
+                else if (route.BodyChunkDelayMs > 0)
                 {
                     int firstLen = Math.Min(4096, body.Length);
                     stream.Write(body, 0, firstLen);
@@ -989,6 +1051,7 @@ try {
             [switch]$NoDryRun,
             [switch]$DeclineConfirm,
             [int]$CancelAfterMs = 0,
+            [int]$FastFallbackMs = 0,
             [int]$TimeoutMs = 45000
         )
 
@@ -1023,6 +1086,10 @@ try {
         if ($CancelAfterMs -gt 0) {
             $cliArgs.Add('--cancel-after-ms')
             $cliArgs.Add([string]$CancelAfterMs)
+        }
+        if ($FastFallbackMs -gt 0) {
+            $cliArgs.Add('--fast-fallback-ms')
+            $cliArgs.Add([string]$FastFallbackMs)
         }
         $cliArgs.Add('--output-json')
         $cliArgs.Add($jsonOutPath)
@@ -1504,6 +1571,90 @@ try {
         Assert-Condition ($server.GetHitCount('/v1/updates/manifest-confirm-decline.sjson') -eq 1) 'Manifest route was not hit exactly once before confirmation.'
         Assert-Condition ($server.GetHitCount('/v1/updates/installers/confirm-declined-setup.exe') -eq 0) 'Installer route was unexpectedly requested after confirmation was declined.'
     }
+
+    # 用例 22：有备用镜像时快失败（响应头超时 / 首块后停顿）与低速滴水熔断自动切换备用镜像
+    Run-TestCase '22-fast-fallback-on-slow-primary-header-and-low-speed-stream' {
+        $backupGoodUrl = "$baseUrl/v1/updates/installers/backup-fast-fallback.exe"
+        $server.RegisterRoute('/v1/updates/installers/backup-fast-fallback.exe', 200, $binContentType, $unsignedInstallerBytes, $null, -1L, -1)
+
+        # 场景 A：主源响应头卡顿 8000ms → 快失败切备用源
+        $slowHdrUrl = "$baseUrl/v1/updates/installers/slow-hdr-primary.exe"
+        $server.RegisterRoute('/v1/updates/installers/slow-hdr-primary.exe', 200, $binContentType, $unsignedInstallerBytes, $null, -1L, -1, 8000, 0, 0)
+        $hdrPayload = New-ManifestPayloadObject -AppDownloadUrls @($slowHdrUrl, $backupGoodUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
+        $hdrManifestBytes = New-SignedManifestBytes -PayloadObject $hdrPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-fast-hdr.sjson', 200, $jsonContentType, $hdrManifestBytes, $null, -1L, -1)
+
+        $swHdr = [Diagnostics.Stopwatch]::StartNew()
+        $resHdr = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-fast-hdr.sjson" -SkipAuthenticode -FastFallbackMs 400 -TimeoutMs 15000
+        $swHdr.Stop()
+        Assert-ZeroResidue -Invocation $resHdr
+        Assert-Condition ($resHdr.ExitCode -eq 0 -and [bool]$resHdr.Json.ok -eq $true) "Fast header fallback failed (exit=$($resHdr.ExitCode)): $(Get-JsonField -JsonObject $resHdr.Json -FieldName 'messageEn' -DefaultValue '')"
+        Assert-Condition ([string]$resHdr.Json.sourceUrl -ceq $backupGoodUrl) "Expected backup mirror after slow header, got: $($resHdr.Json.sourceUrl)"
+        Assert-Condition ($swHdr.ElapsedMilliseconds -lt 3500) "Slow header fallback took too long: $($swHdr.ElapsedMilliseconds) ms."
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/slow-hdr-primary.exe') -eq 1) 'Slow header primary mirror was not hit exactly once.'
+        Assert-Condition ($server.GetFullBodySentCount('/v1/updates/installers/slow-hdr-primary.exe') -eq 0) 'Slow header primary unexpectedly completed before fallback.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/backup-fast-fallback.exe') -eq 1) 'Backup mirror was not hit after slow header fallback.'
+
+        # 场景 B：主源首块后卡顿 8000ms → 读超时快切备用源
+        $backupStallUrl = "$baseUrl/v1/updates/installers/backup-fast-stall.exe"
+        $server.RegisterRoute('/v1/updates/installers/backup-fast-stall.exe', 200, $binContentType, $liveDummySignedBytes, $null, -1L, -1)
+        $stallPrimaryUrl = "$baseUrl/v1/updates/installers/stall-primary-ff.exe"
+        $server.RegisterRoute('/v1/updates/installers/stall-primary-ff.exe', 200, $binContentType, $liveDummySignedBytes, $null, -1L, -1, 0, 8000, 0)
+        $stallPayload = New-ManifestPayloadObject -AppDownloadUrls @($stallPrimaryUrl, $backupStallUrl) -AppInstallerSha256 $liveDummySignedSha256 -AppVersion $productVersion
+        $stallManifestBytes = New-SignedManifestBytes -PayloadObject $stallPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-fast-stall.sjson', 200, $jsonContentType, $stallManifestBytes, $null, -1L, -1)
+
+        $swStall = [Diagnostics.Stopwatch]::StartNew()
+        $resStall = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-fast-stall.sjson" -SkipAuthenticode -FastFallbackMs 400 -TimeoutMs 15000
+        $swStall.Stop()
+        Assert-ZeroResidue -Invocation $resStall
+        Assert-Condition ($resStall.ExitCode -eq 0 -and [bool]$resStall.Json.ok -eq $true) "Fast stalled-read fallback failed (exit=$($resStall.ExitCode)): $(Get-JsonField -JsonObject $resStall.Json -FieldName 'messageEn' -DefaultValue '')"
+        Assert-Condition ([string]$resStall.Json.sourceUrl -ceq $backupStallUrl) "Expected backup mirror after stalled read, got: $($resStall.Json.sourceUrl)"
+        Assert-Condition ($swStall.ElapsedMilliseconds -lt 3500) "Stalled-read fallback took too long: $($swStall.ElapsedMilliseconds) ms."
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/stall-primary-ff.exe') -eq 1) 'Stalled primary mirror was not hit exactly once.'
+        Assert-Condition ($server.GetFirstChunkSentCount('/v1/updates/installers/stall-primary-ff.exe') -eq 1) 'Stalled primary did not send its first chunk before fallback.'
+        Assert-Condition ($server.GetFullBodySentCount('/v1/updates/installers/stall-primary-ff.exe') -eq 0) 'Stalled primary unexpectedly completed before fallback.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/backup-fast-stall.exe') -eq 1) 'Backup mirror was not hit after stalled-read fallback.'
+
+        # 场景 C：主源每 100ms 持续滴水 1024B（≈10 KB/s << 150 KB/s），不触发单次读超时 → 精准命中低速熔断切备用源
+        $drizzleBytes = [byte[]]::new(24576)
+        [Array]::Copy($unsignedInstallerBytes, $drizzleBytes, [Math]::Min($unsignedInstallerBytes.Length, $drizzleBytes.Length))
+        $drizzleSha256 = Get-BytesSha256Hex -Bytes $drizzleBytes
+        $drizzlePrimaryUrl = "$baseUrl/v1/updates/installers/drizzle-primary.exe"
+        $drizzleBackupUrl = "$baseUrl/v1/updates/installers/drizzle-backup.exe"
+        $server.RegisterRoute('/v1/updates/installers/drizzle-primary.exe', 200, $binContentType, $drizzleBytes, $null, -1L, -1, 0, 0, 100)
+        $server.RegisterRoute('/v1/updates/installers/drizzle-backup.exe', 200, $binContentType, $drizzleBytes, $null, -1L, -1)
+        $drizzlePayload = New-ManifestPayloadObject -AppDownloadUrls @($drizzlePrimaryUrl, $drizzleBackupUrl) -AppInstallerSha256 $drizzleSha256 -AppVersion $productVersion
+        $drizzleManifestBytes = New-SignedManifestBytes -PayloadObject $drizzlePayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-fast-drizzle.sjson', 200, $jsonContentType, $drizzleManifestBytes, $null, -1L, -1)
+
+        $swDrizzle = [Diagnostics.Stopwatch]::StartNew()
+        $resDrizzle = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-fast-drizzle.sjson" -SkipAuthenticode -FastFallbackMs 400 -TimeoutMs 15000
+        $swDrizzle.Stop()
+        Assert-ZeroResidue -Invocation $resDrizzle
+        Assert-Condition ($resDrizzle.ExitCode -eq 0 -and [bool]$resDrizzle.Json.ok -eq $true) "Low-speed drizzle fallback failed (exit=$($resDrizzle.ExitCode)): $(Get-JsonField -JsonObject $resDrizzle.Json -FieldName 'messageEn' -DefaultValue '')"
+        Assert-Condition ([string]$resDrizzle.Json.sourceUrl -ceq $drizzleBackupUrl) "Expected backup mirror after low-speed drizzle, got: $($resDrizzle.Json.sourceUrl)"
+        Assert-Condition ($swDrizzle.ElapsedMilliseconds -lt 3500) "Low-speed drizzle fallback took too long: $($swDrizzle.ElapsedMilliseconds) ms."
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/drizzle-primary.exe') -eq 1) 'Drizzle primary mirror was not hit exactly once.'
+        Assert-Condition ($server.GetFirstChunkSentCount('/v1/updates/installers/drizzle-primary.exe') -eq 1) 'Drizzle primary did not flush its first chunk before fallback.'
+        Assert-Condition ($server.GetFullBodySentCount('/v1/updates/installers/drizzle-primary.exe') -eq 0) 'Drizzle primary unexpectedly sent full body before low-speed cutoff.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/drizzle-backup.exe') -eq 1) 'Backup mirror was not hit after low-speed drizzle fallback.'
+    }
+
+    # 用例 23：清单中国内源在前、GitHub 在后时，确认阶段首选镜像自动重排为 GitHub
+    Run-TestCase '23-prefer-github-mirror-order-before-domestic' {
+        $domesticUrl = 'https://sentinel.yoxu.me/v1/updates/installers/SteamSentinel-0.5.5-setup.exe'
+        $githubUrl = 'https://github.com/fenglinbei/SteamSentinel/releases/download/v0.5.5/SteamSentinel-0.5.5-setup.exe'
+        $orderPayload = New-ManifestPayloadObject -AppDownloadUrls @($domesticUrl, $githubUrl) -AppInstallerSha256 $signedInstallerSha256 -AppVersion $productVersion
+        $orderManifestBytes = New-SignedManifestBytes -PayloadObject $orderPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-prefer-github.sjson', 200, $jsonContentType, $orderManifestBytes, $null, -1L, -1)
+
+        $resOrder = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-prefer-github.sjson" -NoDryRun -DeclineConfirm
+        Assert-CliRejected -Invocation $resOrder -AllowedCodes @(1) -AllowedNames @('Cancelled')
+        Assert-ZeroResidue -Invocation $resOrder
+        Assert-Condition ($server.GetHitCount('/v1/updates/manifest-prefer-github.sjson') -eq 1) 'Prefer-GitHub manifest route was not hit exactly once.'
+        Assert-Condition ([string]$resOrder.Json.sourceUrl -ceq $githubUrl) "Expected GitHub URL to be prioritized first, got: $($resOrder.Json.sourceUrl)"
+    }
 }
 catch {
     $tests.Add([pscustomobject][ordered]@{
@@ -1573,7 +1724,9 @@ $requiredTests = @(
     '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
     '19-redirect-relative-query-preserves-path',
     '20-cancel-inflight-slow-manifest-and-stalled-download',
-    '21-decline-confirmation-skips-download-zero-residue'
+    '21-decline-confirmation-skips-download-zero-residue',
+    '22-fast-fallback-on-slow-primary-header-and-low-speed-stream',
+    '23-prefer-github-mirror-order-before-domestic'
 )
 $testByName = @{}
 foreach ($item in @($tests)) {

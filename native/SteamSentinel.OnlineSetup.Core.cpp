@@ -84,6 +84,25 @@ constexpr ULONGLONG kManifestOverallTimeoutMs = 15000ULL;
 constexpr int kInstallerConnectTimeoutMs = 15000;
 constexpr int kInstallerIoTimeoutMs = 30000;
 constexpr ULONGLONG kInstallerOverallTimeoutMs = 10ULL * 60ULL * 1000ULL;
+constexpr int kFastFallbackConnectTimeoutMs = 5000;
+constexpr ULONGLONG kFastFallbackHeaderDeadlineMs = 8000ULL;
+constexpr int kFastFallbackReadTimeoutMs = 8000;
+constexpr ULONGLONG kFastFallbackMinSpeedGraceMs = 8000ULL;
+constexpr uint64_t kFastFallbackMinBytesPerSec = 150ULL * 1024ULL; // 150 KiB/s
+
+enum class HttpTimeoutProfile {
+    Manifest,
+    InstallerWithFallback,
+    InstallerFinal
+};
+
+struct FastFallbackPolicy {
+    int connectTimeoutMs = kFastFallbackConnectTimeoutMs;
+    ULONGLONG headerDeadlineMs = kFastFallbackHeaderDeadlineMs;
+    int readTimeoutMs = kFastFallbackReadTimeoutMs;
+    ULONGLONG minSpeedGraceMs = kFastFallbackMinSpeedGraceMs;
+    uint64_t minBytesPerSec = kFastFallbackMinBytesPerSec;
+};
 
 // ============================================================================
 // RAII Wrappers
@@ -2088,7 +2107,8 @@ bool VerifySignedManifest(
 // ============================================================================
 
 bool OpenWinHttpSession(
-    bool forInstaller,
+    HttpTimeoutProfile profile,
+    const FastFallbackPolicy& fastFallback,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool bypassProxyForLoopback,
 #endif
@@ -2133,10 +2153,21 @@ bool OpenWinHttpSession(
         return false;
     }
 
-    const int resolveTimeout = kManifestTimeoutMs;
-    const int connectTimeout = forInstaller ? kInstallerConnectTimeoutMs : kManifestTimeoutMs;
-    const int sendTimeout = forInstaller ? kInstallerIoTimeoutMs : kManifestTimeoutMs;
-    const int recvTimeout = forInstaller ? kInstallerIoTimeoutMs : kManifestTimeoutMs;
+    int resolveTimeout = kManifestTimeoutMs;
+    int connectTimeout = kManifestTimeoutMs;
+    int sendTimeout = kManifestTimeoutMs;
+    int recvTimeout = kManifestTimeoutMs;
+    if (profile == HttpTimeoutProfile::InstallerWithFallback) {
+        resolveTimeout = std::max(1, fastFallback.connectTimeoutMs);
+        connectTimeout = std::max(1, fastFallback.connectTimeoutMs);
+        sendTimeout = std::max(1, fastFallback.connectTimeoutMs);
+        recvTimeout = std::max(1, fastFallback.readTimeoutMs);
+    } else if (profile == HttpTimeoutProfile::InstallerFinal) {
+        resolveTimeout = kManifestTimeoutMs;
+        connectTimeout = kInstallerConnectTimeoutMs;
+        sendTimeout = kInstallerIoTimeoutMs;
+        recvTimeout = kInstallerIoTimeoutMs;
+    }
     if (!WinHttpSetTimeouts(session.value, resolveTimeout, connectTimeout, sendTimeout, recvTimeout)) {
         return false;
     }
@@ -2304,7 +2335,10 @@ void CALLBACK AsyncWinHttpStatusCallback(
     }
 }
 
-bool ApplyRemainingManifestTimeouts(HINTERNET hRequest, ULONGLONG deadlineTick) noexcept {
+bool ApplyRemainingRequestTimeouts(
+    HINTERNET hRequest,
+    ULONGLONG deadlineTick,
+    int maxConnectTimeoutMs = 0) noexcept {
     if (hRequest == nullptr) {
         return false;
     }
@@ -2315,8 +2349,40 @@ bool ApplyRemainingManifestTimeouts(HINTERNET hRequest, ULONGLONG deadlineTick) 
     const ULONGLONG remMs = std::min<ULONGLONG>(
         deadlineTick - now,
         static_cast<ULONGLONG>(std::numeric_limits<int>::max()));
-    const int timeoutMs = std::max(1, static_cast<int>(remMs));
-    return WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs) != FALSE;
+    const int ioMs = std::max(1, static_cast<int>(remMs));
+    const int connectMs = (maxConnectTimeoutMs > 0) ? std::min(ioMs, maxConnectTimeoutMs) : ioMs;
+    return WinHttpSetTimeouts(hRequest, connectMs, connectMs, ioMs, ioMs) != FALSE;
+}
+
+std::vector<std::wstring> OrderDownloadMirrorsPreferGitHub(
+    const std::vector<std::wstring>& urls
+#ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
+    , bool allowHttpLoopback
+#endif
+) {
+    std::vector<std::wstring> preferred;
+    std::vector<std::wstring> others;
+    preferred.reserve(urls.size());
+    others.reserve(urls.size());
+    for (const std::wstring& url : urls) {
+        ParsedUrl parsed{};
+        if (ValidateAndParseUrl(
+                url,
+                /*isRedirect=*/false,
+                /*disallowHttpDowngrade=*/false,
+#ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
+                allowHttpLoopback,
+#endif
+                parsed) &&
+            parsed.isHttps &&
+            EqualsAsciiIgnoreCaseW(parsed.host, L"github.com")) {
+            preferred.push_back(url);
+        } else {
+            others.push_back(url);
+        }
+    }
+    preferred.insert(preferred.end(), others.begin(), others.end());
+    return preferred;
 }
 
 // Single-owner async WinHTTP request wrapper. Only the worker thread calls API methods
@@ -2745,6 +2811,8 @@ bool SendGetWithManualRedirects(
     const std::wstring& initialUrl,
     const CancelToken& cancel,
     ULONGLONG deadlineTick,
+    bool isManifest,
+    int maxConnectTimeoutMs,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool allowHttpLoopback,
 #endif
@@ -2755,6 +2823,17 @@ bool SendGetWithManualRedirects(
     std::wstring& outEn) {
     outResp = OpenedHttpResponse{};
     outFatalSessionLeak = false;
+
+    auto setHeaderTimeoutError = [&]() {
+        outError = SetupErrorCode::NetworkError;
+        if (isManifest) {
+            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+        } else {
+            outZh = L"连接下载镜像超时，准备尝试备用镜像。";
+            outEn = L"Timed out connecting to download mirror; trying backup mirror.";
+        }
+    };
 
     auto setFatalCloseError = [&](DWORD closeErr) {
         outFatalSessionLeak = true;
@@ -2798,9 +2877,7 @@ bool SendGetWithManualRedirects(
             return false;
         }
         if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            setHeaderTimeoutError();
             return false;
         }
 
@@ -2861,7 +2938,7 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(http.request, deadlineTick)) {
+        if (deadlineTick != 0 && !ApplyRemainingRequestTimeouts(http.request, deadlineTick, maxConnectTimeoutMs)) {
             if (!closeOrFail(http)) {
                 return false;
             }
@@ -2871,9 +2948,7 @@ bool SendGetWithManualRedirects(
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            setHeaderTimeoutError();
             return false;
         }
 
@@ -2896,9 +2971,7 @@ bool SendGetWithManualRedirects(
                 return false;
             }
             if (wasTimedOut) {
-                outError = SetupErrorCode::NetworkError;
-                outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-                outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+                setHeaderTimeoutError();
                 return false;
             }
             outError = SetupErrorCode::NetworkError;
@@ -2907,7 +2980,7 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(http.request, deadlineTick)) {
+        if (deadlineTick != 0 && !ApplyRemainingRequestTimeouts(http.request, deadlineTick, maxConnectTimeoutMs)) {
             if (!closeOrFail(http)) {
                 return false;
             }
@@ -2917,9 +2990,7 @@ bool SendGetWithManualRedirects(
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            setHeaderTimeoutError();
             return false;
         }
 
@@ -2938,9 +3009,7 @@ bool SendGetWithManualRedirects(
                 return false;
             }
             if (wasTimedOut) {
-                outError = SetupErrorCode::NetworkError;
-                outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-                outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+                setHeaderTimeoutError();
                 return false;
             }
             outError = SetupErrorCode::NetworkError;
@@ -3077,8 +3146,10 @@ bool FetchManifestBytes(
     const ULONGLONG deadlineTick = GetTickCount64() + kManifestOverallTimeoutMs;
 
     WinHttpHandle session;
+    FastFallbackPolicy unusedPolicy{};
     if (!OpenWinHttpSession(
-            /*forInstaller=*/false,
+            HttpTimeoutProfile::Manifest,
+            unusedPolicy,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -3096,6 +3167,8 @@ bool FetchManifestBytes(
             manifestUrl,
             cancel,
             deadlineTick,
+            /*isManifest=*/true,
+            /*maxConnectTimeoutMs=*/0,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -3179,7 +3252,7 @@ bool FetchManifestBytes(
             outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-        if (!ApplyRemainingManifestTimeouts(resp.http.request, deadlineTick)) {
+        if (!ApplyRemainingRequestTimeouts(resp.http.request, deadlineTick)) {
             if (!closeRespOrFail()) {
                 return false;
             }
@@ -4070,6 +4143,8 @@ bool DownloadInstallerSingleMirror(
     uint32_t totalAttempts,
     const CancelToken& cancel,
     const ProgressCallback& onProgress,
+    bool hasFallbackMirror,
+    const FastFallbackPolicy& fastFallback,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool allowHttpLoopback,
 #endif
@@ -4087,7 +4162,8 @@ bool DownloadInstallerSingleMirror(
 
     WinHttpHandle session;
     if (!OpenWinHttpSession(
-            /*forInstaller=*/true,
+            hasFallbackMirror ? HttpTimeoutProfile::InstallerWithFallback : HttpTimeoutProfile::InstallerFinal,
+            fastFallback,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -4098,13 +4174,20 @@ bool DownloadInstallerSingleMirror(
         return false;
     }
 
+    const ULONGLONG headerDeadlineTick = hasFallbackMirror
+        ? (GetTickCount64() + fastFallback.headerDeadlineMs)
+        : 0ULL;
+    const int headerConnectCapMs = hasFallbackMirror ? std::max(1, fastFallback.connectTimeoutMs) : 0;
+
     OpenedHttpResponse resp;
     bool fatalSessionLeak = false;
     if (!SendGetWithManualRedirects(
             session.value,
             url,
             cancel,
-            /*deadlineTick=*/0,
+            headerDeadlineTick,
+            /*isManifest=*/false,
+            headerConnectCapMs,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             allowHttpLoopback,
 #endif
@@ -4241,6 +4324,11 @@ bool DownloadInstallerSingleMirror(
             return false;
         }
 
+        const ULONGLONG overallDeadlineTick = startTick + kInstallerOverallTimeoutMs;
+        const ULONGLONG readDeadlineTick = hasFallbackMirror
+            ? std::min(overallDeadlineTick, nowTick + static_cast<ULONGLONG>(std::max(1, fastFallback.readTimeoutMs)))
+            : overallDeadlineTick;
+
         const uint8_t* chunkData = nullptr;
         DWORD bytesRead = 0;
         DWORD opErr = ERROR_SUCCESS;
@@ -4252,7 +4340,7 @@ bool DownloadInstallerSingleMirror(
                 chunkData,
                 bytesRead,
                 cancel,
-                /*deadlineTick=*/startTick + kInstallerOverallTimeoutMs,
+                readDeadlineTick,
                 opErr,
                 wasCancelled,
                 wasTimedOut,
@@ -4273,8 +4361,13 @@ bool DownloadInstallerSingleMirror(
             }
             if (wasTimedOut) {
                 outError = SetupErrorCode::NetworkError;
-                outZh = L"下载安装包超时（超过 10 分钟）。";
-                outEn = L"Installer download timed out after 10 minutes.";
+                if (hasFallbackMirror && GetTickCount64() < overallDeadlineTick) {
+                    outZh = L"下载镜像响应超时，准备切换备用镜像。";
+                    outEn = L"Mirror read timed out; switching to backup mirror.";
+                } else {
+                    outZh = L"下载安装包超时（超过 10 分钟）。";
+                    outEn = L"Installer download timed out after 10 minutes.";
+                }
                 return false;
             }
             outError = SetupErrorCode::NetworkError;
@@ -4324,6 +4417,23 @@ bool DownloadInstallerSingleMirror(
 
         totalWritten += static_cast<uint64_t>(bytesWrittenChunk);
         const ULONGLONG postTick = GetTickCount64();
+        const ULONGLONG elapsedMs = postTick - startTick;
+        if (hasFallbackMirror &&
+            elapsedMs >= fastFallback.minSpeedGraceMs &&
+            (expectedTotal == 0ULL || totalWritten < expectedTotal)) {
+            const double avgBytesPerSec =
+                (static_cast<double>(totalWritten) * 1000.0) / static_cast<double>(elapsedMs);
+            if (avgBytesPerSec < static_cast<double>(fastFallback.minBytesPerSec)) {
+                abortTempFile();
+                if (!closeRespOrFail()) {
+                    return false;
+                }
+                outError = SetupErrorCode::NetworkError;
+                outZh = L"当前镜像下载速度过慢，正在切换备用镜像。";
+                outEn = L"Current download mirror is too slow; switching to backup mirror.";
+                return false;
+            }
+        }
         if (postTick - lastReportTick >= 80ULL || totalWritten - lastReportBytes >= 65536ULL) {
             double elapsedSec = static_cast<double>(postTick - startTick) / 1000.0;
             double speed = (elapsedSec > 0.05) ? (static_cast<double>(totalWritten) / elapsedSec) : 0.0;
@@ -4836,6 +4946,7 @@ bool VerifyAndRenameInstallerSingleHandle(
 struct FlowConfig {
     std::wstring manifestUrl;
     TrustedSigningKey signingKey;
+    FastFallbackPolicy fastFallback{};
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
     bool dryRun = false;
     bool skipAuthenticode = false;
@@ -4942,15 +5053,22 @@ SetupResult ExecuteOnlineSetupCore(
             L"Update manifest version contains invalid characters.");
     }
 
+    const std::vector<std::wstring> orderedUrls = OrderDownloadMirrorsPreferGitHub(
+        manifest.appDownloadUrls
+#ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
+        , config.allowHttpLoopback
+#endif
+    );
+
     if (onConfirmDownload) {
         DownloadConfirmationInfo confirmInfo{};
         confirmInfo.version = versionW;
         confirmInfo.manifestHost = manifestHost;
-        confirmInfo.mirrorCount = static_cast<uint32_t>(manifest.appDownloadUrls.size());
+        confirmInfo.mirrorCount = static_cast<uint32_t>(orderedUrls.size());
         ParsedUrl primaryParsed{};
-        if (!manifest.appDownloadUrls.empty() &&
+        if (!orderedUrls.empty() &&
             ValidateAndParseUrl(
-                manifest.appDownloadUrls[0],
+                orderedUrls[0],
                 /*isRedirect=*/false,
                 /*disallowHttpDowngrade=*/false,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
@@ -4995,7 +5113,12 @@ SetupResult ExecuteOnlineSetupCore(
                 0.0,
                 1,
                 confirmInfo.mirrorCount);
-            return MakeCancelled();
+            SetupResult declined = MakeCancelled();
+            declined.version = versionW;
+            if (!orderedUrls.empty()) {
+                declined.sourceUrl = orderedUrls[0];
+            }
+            return declined;
         }
         if (manifestExpiresUtcTicks > 0 && GetCurrentUtcTicks100ns() >= manifestExpiresUtcTicks) {
             reportStage(
@@ -5028,7 +5151,7 @@ SetupResult ExecuteOnlineSetupCore(
             L"Failed to create a secure isolated staging directory on a fixed local drive under %LOCALAPPDATA% or %TEMP%.");
     }
 
-    const uint32_t totalAttempts = static_cast<uint32_t>(manifest.appDownloadUrls.size());
+    const uint32_t totalAttempts = static_cast<uint32_t>(orderedUrls.size());
     const std::wstring finalFileName = L"SteamSentinel-" + versionW + L"-setup.exe";
 
     bool verified = false;
@@ -5049,7 +5172,8 @@ SetupResult ExecuteOnlineSetupCore(
             return MakeCancelled();
         }
 
-        const std::wstring& candidateUrl = manifest.appDownloadUrls[idx];
+        const std::wstring& candidateUrl = orderedUrls[idx];
+        const bool hasFallbackMirror = (idx + 1u) < totalAttempts;
         ParsedUrl candidateParsed{};
         std::wstring candidateHost;
         if (ValidateAndParseUrl(
@@ -5086,6 +5210,8 @@ SetupResult ExecuteOnlineSetupCore(
             totalAttempts,
             cancel,
             onProgress,
+            hasFallbackMirror,
+            config.fastFallback,
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
             config.allowHttpLoopback,
 #endif
@@ -5627,6 +5753,7 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
         bool allowHttpLoopback = false;
         bool declineConfirm = false;
         DWORD cancelAfterMs = 0;
+        DWORD fastFallbackMs = 0;
 
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = (argv[i] != nullptr) ? std::wstring(argv[i]) : std::wstring();
@@ -5647,6 +5774,39 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
             }
             if (arg == L"--decline-confirm") {
                 declineConfirm = true;
+                continue;
+            }
+            if (arg == L"--fast-fallback-ms") {
+                if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --fast-fallback-ms 缺少毫秒值。",
+                        L"Missing value for --fast-fallback-ms."));
+                }
+                const std::wstring val = argv[++i];
+                uint64_t parsedMs = 0;
+                if (val.empty() || val.size() > 8u) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --fast-fallback-ms 数值无效。",
+                        L"Invalid value for --fast-fallback-ms."));
+                }
+                for (wchar_t ch : val) {
+                    if (ch < L'0' || ch > L'9') {
+                        return emitAndReturn(MakeFailure(
+                            SetupErrorCode::InternalError,
+                            L"参数 --fast-fallback-ms 数值无效。",
+                            L"Invalid value for --fast-fallback-ms."));
+                    }
+                    parsedMs = parsedMs * 10ULL + static_cast<uint64_t>(ch - L'0');
+                }
+                if (parsedMs < 100ULL || parsedMs > 30000ULL) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --fast-fallback-ms 超出范围（100..30000）。",
+                        L"--fast-fallback-ms must be within 100..30000."));
+                }
+                fastFallbackMs = static_cast<DWORD>(parsedMs);
                 continue;
             }
             if (arg == L"--cancel-after-ms") {
@@ -5727,6 +5887,12 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
 
         FlowConfig config{};
         config.manifestUrl = std::move(manifestUrl);
+        if (fastFallbackMs > 0u) {
+            config.fastFallback.connectTimeoutMs = static_cast<int>(fastFallbackMs);
+            config.fastFallback.headerDeadlineMs = static_cast<ULONGLONG>(fastFallbackMs);
+            config.fastFallback.readTimeoutMs = static_cast<int>(fastFallbackMs);
+            config.fastFallback.minSpeedGraceMs = static_cast<ULONGLONG>(fastFallbackMs);
+        }
         config.dryRun = dryRun;
         config.skipAuthenticode = skipAuthenticode;
         config.allowHttpLoopback = allowHttpLoopback;
