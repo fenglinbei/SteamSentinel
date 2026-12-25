@@ -599,9 +599,8 @@ bool ImportRsaPublicKeyFromCertDer(const uint8_t* der, size_t derLen, TrustedSig
 }
 
 bool LoadEmbeddedPinnedSigningKey(TrustedSigningKey& outKey) {
-    if (kPinnedCertDerLen == 0 || kPinnedCertDerLen > kMaxCertDerBytes) {
-        return false;
-    }
+    static_assert(kPinnedCertDerLen > 0 && kPinnedCertDerLen <= kMaxCertDerBytes,
+        "Pinned certificate DER length out of range.");
     std::array<uint8_t, 20> computedSha1{};
     if (!ComputeSha1(kPinnedCertDer, kPinnedCertDerLen, computedSha1)) {
         return false;

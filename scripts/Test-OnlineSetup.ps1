@@ -543,7 +543,7 @@ function New-EphemeralCodeSigningMaterial([string]$WorkDir, [string]$Prefix, [st
     $lengthProp = [System.Security.Cryptography.CngProperty]::new('Length', [byte[]]$lengthBytes, [System.Security.Cryptography.CngPropertyOptions]::None)
     $keyParams.Parameters.Add($lengthProp)
 
-    $cngKey = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, $null, $keyParams)
+    $cngKey = [System.Security.Cryptography.CngKey]::Create([System.Security.Cryptography.CngAlgorithm]::Rsa, [NullString]::Value, $keyParams)
     $rsa = [System.Security.Cryptography.RSACng]::new($cngKey)
     if ($rsa.KeySize -ne 3072) {
         $rsa.Dispose()
