@@ -14,6 +14,7 @@ int wmain(int argc, wchar_t** argv) {
 #include <commctrl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -27,6 +28,8 @@ int wmain(int argc, wchar_t** argv) {
 namespace {
 
 using SteamSentinel::OnlineSetup::CancelToken;
+using SteamSentinel::OnlineSetup::ConfirmDownloadCallback;
+using SteamSentinel::OnlineSetup::DownloadConfirmationInfo;
 using SteamSentinel::OnlineSetup::ProgressUpdate;
 using SteamSentinel::OnlineSetup::SetupErrorCode;
 using SteamSentinel::OnlineSetup::SetupResult;
@@ -50,6 +53,7 @@ constexpr int kCtrlTitleId = 1001;
 constexpr int kCtrlDetailId = 1002;
 constexpr int kCtrlProgressId = 1003;
 constexpr int kBtnCancelId = IDCANCEL;
+constexpr int kBtnInstallId = IDOK;
 constexpr int kBtnRetryId = 1004;
 constexpr int kBtnCopyLinkId = 1005;
 constexpr int kBtnCloseId = 1006;
@@ -68,6 +72,7 @@ constexpr int kFooterHeight = 56;
 constexpr int kButtonHeight = 30;
 constexpr int kButtonGapX = 8;
 constexpr int kCancelButtonWidth = 88;
+constexpr int kInstallButtonWidth = 104;
 constexpr int kRetryButtonWidth = 84;
 constexpr int kCopyButtonWidth = 144;
 constexpr int kCloseButtonWidth = 84;
@@ -138,6 +143,7 @@ struct UiStrings {
     bool isChinese = false;
     const wchar_t* windowTitle;
     const wchar_t* titleChecking;
+    const wchar_t* titleConfirmPrefix;
     const wchar_t* titleDownloadingPrefix;
     const wchar_t* titleDownloadingFallback;
     const wchar_t* titleFallbackMirror;
@@ -146,12 +152,18 @@ struct UiStrings {
     const wchar_t* titleCancelling;
     const wchar_t* titleFailed;
     const wchar_t* detailConnecting;
+    const wchar_t* detailPreparingDownload;
     const wchar_t* detailVerifying;
     const wchar_t* detailPleaseWait;
     const wchar_t* detailCancelling;
     const wchar_t* detailFallbackFailed;
+    const wchar_t* confirmSourcePrefix;
+    const wchar_t* confirmSourceSuffix;
+    const wchar_t* confirmNotesPrefix;
+    const wchar_t* confirmPrompt;
     const wchar_t* errorCodePrefix;
     const wchar_t* btnCancel;
+    const wchar_t* btnInstall;
     const wchar_t* btnRetry;
     const wchar_t* btnCopyLink;
     const wchar_t* btnCopied;
@@ -167,6 +179,7 @@ UiStrings SelectUiStrings() noexcept {
             true,
             L"SteamSentinel 在线安装",
             L"检查最新版本",
+            L"发现最新版本 SteamSentinel ",
             L"正在下载 SteamSentinel ",
             L"正在下载 SteamSentinel",
             L"切换备用镜像重试中",
@@ -175,12 +188,18 @@ UiStrings SelectUiStrings() noexcept {
             L"正在取消",
             L"安装未能完成",
             L"正在连接更新服务器...",
+            L"正在连接下载服务器...",
             L"正在校验 SHA-256 与数字签名...",
             L"请稍候...",
             L"正在停止下载并清理临时文件...",
             L"无法下载或验证安装包，请重试或前往官网手动下载。",
+            L"来源：",
+            L"（已通过官方数字签名验证）",
+            L"更新说明：",
+            L"点击“开始安装”后将自动下载、校验并启动安装向导。",
             L"错误代码：",
             L"取消",
+            L"开始安装",
             L"重试",
             L"复制官网下载链接",
             L"已复制",
@@ -193,6 +212,7 @@ UiStrings SelectUiStrings() noexcept {
         false,
         L"SteamSentinel Online Setup",
         L"Checking for the latest version",
+        L"Ready to install SteamSentinel ",
         L"Downloading SteamSentinel ",
         L"Downloading SteamSentinel",
         L"Switching to backup mirror",
@@ -201,12 +221,18 @@ UiStrings SelectUiStrings() noexcept {
         L"Cancelling",
         L"Setup could not continue",
         L"Connecting to update server...",
+        L"Connecting to download server...",
         L"Verifying SHA-256 hash and digital signature...",
         L"Please wait...",
         L"Stopping download and cleaning up temporary files...",
         L"Unable to download or verify the installer. Retry or download it from the official releases page.",
+        L"Source: ",
+        L" (verified official signature)",
+        L"Release notes: ",
+        L"Click \"Install\" to download, verify, and launch the setup wizard.",
         L"Error code: ",
         L"Cancel",
+        L"Install",
         L"Retry",
         L"Copy release link",
         L"Copied",
@@ -343,9 +369,50 @@ std::wstring FormatAttempt(const UiStrings& strings, uint32_t attemptIndex, uint
     return buffer;
 }
 
+std::wstring FormatReleaseNotesPreview(const std::wstring& raw) {
+    auto isSpace = [](wchar_t ch) noexcept {
+        return ch == L' ' || ch == L'\t' || ch == L'\r' || ch == L'\n';
+    };
+    std::wstring collapsed;
+    collapsed.reserve(std::min<size_t>(raw.size(), 200u));
+    bool prevSpace = true;
+    for (wchar_t ch : raw) {
+        if (isSpace(ch)) {
+            if (!prevSpace) {
+                collapsed.push_back(L' ');
+                prevSpace = true;
+            }
+        } else {
+            collapsed.push_back(ch);
+            prevSpace = false;
+        }
+    }
+    while (!collapsed.empty() && collapsed.back() == L' ') {
+        collapsed.pop_back();
+    }
+    constexpr size_t kMaxPreviewChars = 180u;
+    if (collapsed.size() > kMaxPreviewChars) {
+        collapsed.resize(kMaxPreviewChars);
+        collapsed.append(L"...");
+    }
+    return collapsed;
+}
+
+enum class UiMode {
+    Running,
+    AwaitingConfirm,
+    Failed
+};
+
+struct ConfirmSync {
+    UniqueHandle decisionEvent;
+    std::atomic<int> decision{ 0 }; // 0=pending, 1=approved, 2=declined
+};
+
 struct UiEvent {
     enum class Kind {
         Progress,
+        ConfirmRequired,
         Launched,
         Finished
     };
@@ -353,6 +420,7 @@ struct UiEvent {
     Kind kind = Kind::Progress;
     WPARAM generation = 0;
     ProgressUpdate progress{};
+    DownloadConfirmationInfo confirmInfo{};
     std::wstring launchedVersion;
     SetupResult result{};
 };
@@ -433,6 +501,7 @@ struct AppState {
     HWND detailLabel = nullptr;
     HWND progressBar = nullptr;
     HWND cancelButton = nullptr;
+    HWND installButton = nullptr;
     HWND retryButton = nullptr;
     HWND copyLinkButton = nullptr;
     HWND closeButton = nullptr;
@@ -452,8 +521,8 @@ struct AppState {
     UniqueIcon smallIcon;
     UniqueIcon headerIcon;
 
+    UiMode mode = UiMode::Running;
     bool isMarquee = true;
-    bool isFailed = false;
     bool isCancelling = false;
     bool isLaunching = false;
     bool launched = false;
@@ -466,12 +535,20 @@ struct AppState {
 
     std::wstring currentTitle;
     std::wstring currentDetail;
+    DownloadConfirmationInfo pendingConfirm{};
 
     std::shared_ptr<CancelToken> cancelToken;
+    std::shared_ptr<ConfirmSync> confirmSync;
     std::shared_ptr<UiEventQueue> eventQueue = std::make_shared<UiEventQueue>();
     std::thread worker;
 
     ~AppState() {
+        if (confirmSync) {
+            confirmSync->decision.store(2, std::memory_order_release);
+            if (confirmSync->decisionEvent.value != nullptr && confirmSync->decisionEvent.value != INVALID_HANDLE_VALUE) {
+                SetEvent(confirmSync->decisionEvent.value);
+            }
+        }
         if (cancelToken) {
             cancelToken->Cancel();
         }
@@ -480,6 +557,15 @@ struct AppState {
         }
     }
 };
+
+void RejectPendingConfirm(AppState& state) noexcept {
+    if (!state.confirmSync) return;
+    state.confirmSync->decision.store(2, std::memory_order_release);
+    if (state.confirmSync->decisionEvent.value != nullptr &&
+        state.confirmSync->decisionEvent.value != INVALID_HANDLE_VALUE) {
+        SetEvent(state.confirmSync->decisionEvent.value);
+    }
+}
 
 void JoinWorker(AppState& state) noexcept {
     if (state.worker.joinable()) {
@@ -532,6 +618,7 @@ void ApplyFonts(AppState& state) noexcept {
     HWND bodyControls[] = {
         state.detailLabel,
         state.cancelButton,
+        state.installButton,
         state.retryButton,
         state.copyLinkButton,
         state.closeButton
@@ -649,6 +736,7 @@ void RefreshThemeResources(AppState& state) noexcept {
 void SyncDefaultButtonStyle(AppState& state, HWND defaultBtn) noexcept {
     HWND buttons[] = {
         state.cancelButton,
+        state.installButton,
         state.retryButton,
         state.copyLinkButton,
         state.closeButton
@@ -669,16 +757,27 @@ void FocusControlWithDefault(AppState& state, HWND target) noexcept {
     if (target == nullptr || !IsWindowVisible(target) || !IsWindowEnabled(target)) {
         return;
     }
-    if (state.isFailed) {
+    if (state.mode == UiMode::Failed) {
         const bool isActionButton =
             target == state.retryButton ||
             target == state.copyLinkButton ||
             target == state.closeButton;
         SyncDefaultButtonStyle(state, isActionButton ? target : state.retryButton);
+    } else if (state.mode == UiMode::AwaitingConfirm) {
+        const bool isActionButton =
+            target == state.installButton ||
+            target == state.cancelButton;
+        SyncDefaultButtonStyle(state, isActionButton ? target : state.installButton);
     } else {
         SyncDefaultButtonStyle(state, nullptr);
     }
     SetFocus(target);
+}
+
+HWND PreferredFocusButton(const AppState& state) noexcept {
+    if (state.mode == UiMode::Failed) return state.retryButton;
+    if (state.mode == UiMode::AwaitingConfirm) return state.installButton;
+    return state.cancelButton;
 }
 
 void ClampRectToWorkArea(const RECT& refRect, int& x, int& y, int width, int height) noexcept {
@@ -738,7 +837,8 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
     int detailH = ScalePx(kDetailMinRunningHeight, dpi);
     int clientH = ScalePx(kBaseClientHeight, dpi);
 
-    if (state.isFailed) {
+    const bool showExpandedDetail = (state.mode == UiMode::Failed || state.mode == UiMode::AwaitingConfirm);
+    if (showExpandedDetail) {
         detailH = MeasureDetailTextHeight(hwnd, state, contentW);
         const int bodyBottomPad = ScalePx(20, dpi);
         RECT ncProbe{ 0, 0, clientW, ScalePx(kBaseClientHeight, dpi) };
@@ -791,13 +891,21 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
     }
     if (state.progressBar != nullptr) {
         MoveWindow(state.progressBar, padX, progressY, contentW, progressH, TRUE);
-        ShowWindow(state.progressBar, state.isFailed ? SW_HIDE : SW_SHOW);
+        ShowWindow(state.progressBar, state.mode == UiMode::Running ? SW_SHOW : SW_HIDE);
     }
 
+    const int cancelW = ScalePx(kCancelButtonWidth, dpi);
+    const int cancelX = clientW - padX - cancelW;
     if (state.cancelButton != nullptr) {
-        const int cancelW = ScalePx(kCancelButtonWidth, dpi);
-        MoveWindow(state.cancelButton, clientW - padX - cancelW, btnY, cancelW, btnH, TRUE);
-        ShowWindow(state.cancelButton, state.isFailed ? SW_HIDE : SW_SHOW);
+        MoveWindow(state.cancelButton, cancelX, btnY, cancelW, btnH, TRUE);
+        ShowWindow(state.cancelButton, state.mode == UiMode::Failed ? SW_HIDE : SW_SHOW);
+    }
+
+    const int installW = ScalePx(kInstallButtonWidth, dpi);
+    const int installX = cancelX - btnGap - installW;
+    if (state.installButton != nullptr) {
+        MoveWindow(state.installButton, installX, btnY, installW, btnH, TRUE);
+        ShowWindow(state.installButton, state.mode == UiMode::AwaitingConfirm ? SW_SHOW : SW_HIDE);
     }
 
     const int closeW = ScalePx(kCloseButtonWidth, dpi);
@@ -809,15 +917,15 @@ void LayoutControls(HWND hwnd, AppState& state, bool centerOnMonitor, bool usePr
 
     if (state.closeButton != nullptr) {
         MoveWindow(state.closeButton, closeX, btnY, closeW, btnH, TRUE);
-        ShowWindow(state.closeButton, state.isFailed ? SW_SHOW : SW_HIDE);
+        ShowWindow(state.closeButton, state.mode == UiMode::Failed ? SW_SHOW : SW_HIDE);
     }
     if (state.copyLinkButton != nullptr) {
         MoveWindow(state.copyLinkButton, copyX, btnY, copyW, btnH, TRUE);
-        ShowWindow(state.copyLinkButton, state.isFailed ? SW_SHOW : SW_HIDE);
+        ShowWindow(state.copyLinkButton, state.mode == UiMode::Failed ? SW_SHOW : SW_HIDE);
     }
     if (state.retryButton != nullptr) {
         MoveWindow(state.retryButton, retryX, btnY, retryW, btnH, TRUE);
-        ShowWindow(state.retryButton, state.isFailed ? SW_SHOW : SW_HIDE);
+        ShowWindow(state.retryButton, state.mode == UiMode::Failed ? SW_SHOW : SW_HIDE);
     }
 
     InvalidateRect(hwnd, nullptr, TRUE);
@@ -842,7 +950,8 @@ void StopQueuePollTimer(HWND hwnd, AppState& state) noexcept {
 
 void EnterRunningState(HWND hwnd, AppState& state) {
     ResetCopyButtonLabel(hwnd, state);
-    state.isFailed = false;
+    state.mode = UiMode::Running;
+    state.pendingConfirm = DownloadConfirmationInfo{};
     state.isCancelling = false;
     state.isLaunching = false;
     state.launched = false;
@@ -864,9 +973,100 @@ void EnterRunningState(HWND hwnd, AppState& state) {
     }
 }
 
+void EnterConfirmState(HWND hwnd, AppState& state, const DownloadConfirmationInfo& info) {
+    ResetCopyButtonLabel(hwnd, state);
+    state.mode = UiMode::AwaitingConfirm;
+    state.pendingConfirm = info;
+    state.isCancelling = false;
+    state.isLaunching = false;
+
+    if (state.progressBar != nullptr && state.isMarquee) {
+        SendMessageW(state.progressBar, PBM_SETMARQUEE, FALSE, 0);
+        state.isMarquee = false;
+    }
+    if (state.installButton != nullptr) {
+        EnableWindow(state.installButton, TRUE);
+    }
+    if (state.cancelButton != nullptr) {
+        EnableWindow(state.cancelButton, TRUE);
+    }
+
+    const UiStrings& s = state.strings;
+    std::wstring nextTitle = std::wstring(s.titleConfirmPrefix) + info.version;
+
+    std::wstring sourceHost = !info.primaryMirrorHost.empty() ? info.primaryMirrorHost : info.manifestHost;
+    std::wstring detail = std::wstring(s.confirmSourcePrefix) + sourceHost + s.confirmSourceSuffix;
+    const std::wstring& rawNotes = s.isChinese
+        ? (!info.releaseNotesZh.empty() ? info.releaseNotesZh : info.releaseNotesEn)
+        : (!info.releaseNotesEn.empty() ? info.releaseNotesEn : info.releaseNotesZh);
+    const std::wstring notesPreview = FormatReleaseNotesPreview(rawNotes);
+    if (!notesPreview.empty()) {
+        detail.append(L"\r\n");
+        detail.append(s.confirmNotesPrefix);
+        detail.append(notesPreview);
+    }
+    detail.append(L"\r\n");
+    detail.append(s.confirmPrompt);
+
+    SetLabelText(state.titleLabel, state.currentTitle, nextTitle);
+    SetLabelText(state.detailLabel, state.currentDetail, detail);
+
+    LayoutControls(hwnd, state, false, false, 0, 0);
+    if (state.installButton != nullptr && !IsIconic(hwnd)) {
+        FocusControlWithDefault(state, state.installButton);
+    }
+}
+
+void ApproveConfirmAndResume(HWND hwnd, AppState& state) {
+    if (state.mode != UiMode::AwaitingConfirm || !state.workerRunning ||
+        state.isCancelling || state.launched || !state.confirmSync) {
+        return;
+    }
+
+    const UiStrings& s = state.strings;
+    const std::wstring version = state.pendingConfirm.version;
+    const std::wstring mirrorHost = !state.pendingConfirm.primaryMirrorHost.empty()
+        ? state.pendingConfirm.primaryMirrorHost
+        : state.pendingConfirm.manifestHost;
+
+    state.mode = UiMode::Running;
+    std::wstring nextTitle = !version.empty()
+        ? (std::wstring(s.titleDownloadingPrefix) + version)
+        : std::wstring(s.titleDownloadingFallback);
+    std::wstring nextDetail;
+    AppendSegment(nextDetail, mirrorHost);
+    AppendSegment(nextDetail, s.detailPreparingDownload);
+
+    SetLabelText(state.titleLabel, state.currentTitle, nextTitle);
+    SetLabelText(state.detailLabel, state.currentDetail, nextDetail);
+
+    if (state.installButton != nullptr) {
+        EnableWindow(state.installButton, FALSE);
+    }
+    if (state.cancelButton != nullptr) {
+        EnableWindow(state.cancelButton, TRUE);
+    }
+    if (state.progressBar != nullptr) {
+        state.isMarquee = false;
+        SetProgressMarquee(state, true);
+    }
+
+    LayoutControls(hwnd, state, false, false, 0, 0);
+    if (state.cancelButton != nullptr && !IsIconic(hwnd)) {
+        FocusControlWithDefault(state, state.cancelButton);
+    }
+
+    state.confirmSync->decision.store(1, std::memory_order_release);
+    if (state.confirmSync->decisionEvent.value != nullptr &&
+        state.confirmSync->decisionEvent.value != INVALID_HANDLE_VALUE) {
+        SetEvent(state.confirmSync->decisionEvent.value);
+    }
+}
+
 void EnterFailureState(HWND hwnd, AppState& state, const SetupResult& result) {
     ResetCopyButtonLabel(hwnd, state);
-    state.isFailed = true;
+    state.mode = UiMode::Failed;
+    state.pendingConfirm = DownloadConfirmationInfo{};
     state.isCancelling = false;
     state.isLaunching = false;
     if (state.cancelButton != nullptr) {
@@ -906,22 +1106,31 @@ void EnterFailureState(HWND hwnd, AppState& state, const SetupResult& result) {
     }
 }
 
-void TriggerCancel(AppState& state) {
+void TriggerCancel(HWND hwnd, AppState& state) {
     if (!state.workerRunning || state.launched || state.isLaunching || state.isCancelling) return;
+    const bool wasConfirming = (state.mode == UiMode::AwaitingConfirm);
     state.isCancelling = true;
+    state.mode = UiMode::Running;
+    RejectPendingConfirm(state);
     if (state.cancelToken) {
         state.cancelToken->Cancel();
+    }
+    if (state.installButton != nullptr) {
+        EnableWindow(state.installButton, FALSE);
     }
     if (state.cancelButton != nullptr) {
         EnableWindow(state.cancelButton, FALSE);
     }
     SetLabelText(state.titleLabel, state.currentTitle, state.strings.titleCancelling);
     SetLabelText(state.detailLabel, state.currentDetail, state.strings.detailCancelling);
+    if (wasConfirming) {
+        LayoutControls(hwnd, state, false, false, 0, 0);
+    }
     SetProgressMarquee(state, true);
 }
 
 void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
-    if (state.isFailed || state.launched) return;
+    if (state.mode == UiMode::Failed || state.launched) return;
     if (state.isCancelling && update.stage != SetupStage::Launching) return;
 
     const UiStrings& s = state.strings;
@@ -934,6 +1143,9 @@ void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
             nextDetail = update.mirrorHost.empty() ? s.detailConnecting : update.mirrorHost;
             SetProgressMarquee(state, true);
             break;
+
+        case SetupStage::AwaitingConfirmation:
+            return;
 
         case SetupStage::Downloading:
             if (!update.version.empty()) {
@@ -1006,6 +1218,7 @@ void ApplyProgressUpdate(AppState& state, const ProgressUpdate& update) {
 }
 
 void StartWorker(HWND hwnd, AppState& state) {
+    RejectPendingConfirm(state);
     JoinWorker(state);
     StopQueuePollTimer(hwnd, state);
     EnterRunningState(hwnd, state);
@@ -1013,13 +1226,26 @@ void StartWorker(HWND hwnd, AppState& state) {
     state.runGeneration += 1;
     const WPARAM generation = state.runGeneration;
     auto cancel = std::make_shared<CancelToken>();
+    auto confirmSync = std::make_shared<ConfirmSync>();
+    confirmSync->decisionEvent.reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+    if (confirmSync->decisionEvent.value == nullptr) {
+        SetupResult failure;
+        failure.success = false;
+        failure.errorCode = SetupErrorCode::InternalError;
+        failure.errorDetailZh = L"无法初始化安装确认同步事件。";
+        failure.errorDetailEn = L"Unable to initialize the confirmation sync event.";
+        EnterFailureState(hwnd, state, failure);
+        return;
+    }
+
     auto queue = state.eventQueue;
     state.cancelToken = cancel;
+    state.confirmSync = confirmSync;
     state.workerRunning = true;
     state.pollTimerActive = SetTimer(hwnd, kQueuePollTimerId, kQueuePollIntervalMs, nullptr) != 0;
 
     try {
-        state.worker = std::thread([hwnd, generation, cancel, queue]() {
+        state.worker = std::thread([hwnd, generation, cancel, confirmSync, queue]() {
             ULONGLONG lastProgressTick = 0;
             SetupStage lastStage = SetupStage::Checking;
             uint32_t lastAttempt = 0;
@@ -1043,6 +1269,34 @@ void StartWorker(HWND hwnd, AppState& state) {
                 EnqueueUiEvent(hwnd, queue, std::move(ev));
             };
 
+            auto onConfirmDownload = [hwnd, generation, cancel, confirmSync, queue](const DownloadConfirmationInfo& info) -> bool {
+                if (cancel->IsCancelled()) {
+                    return false;
+                }
+                UiEvent ev;
+                ev.kind = UiEvent::Kind::ConfirmRequired;
+                ev.generation = generation;
+                ev.confirmInfo = info;
+                EnqueueUiEvent(hwnd, queue, std::move(ev));
+
+                HANDLE waitHandles[2] = { confirmSync->decisionEvent.value, cancel->CancelEventHandle() };
+                const DWORD handleCount = (waitHandles[1] != nullptr) ? 2u : 1u;
+                for (;;) {
+                    const DWORD waitMs = (handleCount == 2u) ? INFINITE : 50u;
+                    const DWORD ws = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitMs);
+                    if (ws == WAIT_OBJECT_0) {
+                        return confirmSync->decision.load(std::memory_order_acquire) == 1 && !cancel->IsCancelled();
+                    }
+                    if (ws == WAIT_TIMEOUT) {
+                        if (cancel->IsCancelled()) {
+                            return false;
+                        }
+                        continue;
+                    }
+                    return false;
+                }
+            };
+
             auto onLaunched = [hwnd, generation, queue](const std::wstring& version) {
                 UiEvent ev;
                 ev.kind = UiEvent::Kind::Launched;
@@ -1053,7 +1307,7 @@ void StartWorker(HWND hwnd, AppState& state) {
 
             SetupResult result;
             try {
-                result = SteamSentinel::OnlineSetup::RunOnlineSetupFlow(*cancel, onProgress, onLaunched);
+                result = SteamSentinel::OnlineSetup::RunOnlineSetupFlow(*cancel, onProgress, onLaunched, onConfirmDownload);
             } catch (...) {
                 result.success = false;
                 result.errorCode = SetupErrorCode::InternalError;
@@ -1069,6 +1323,7 @@ void StartWorker(HWND hwnd, AppState& state) {
         });
     } catch (...) {
         StopQueuePollTimer(hwnd, state);
+        RejectPendingConfirm(state);
         state.workerRunning = false;
         SetupResult failure;
         failure.success = false;
@@ -1092,6 +1347,10 @@ void DrainUiEvents(HWND hwnd, AppState& state) {
         }
         if (ev.kind == UiEvent::Kind::Progress) {
             ApplyProgressUpdate(state, ev.progress);
+        } else if (ev.kind == UiEvent::Kind::ConfirmRequired) {
+            if (!state.isCancelling && !state.launched && state.mode == UiMode::Running) {
+                EnterConfirmState(hwnd, state, ev.confirmInfo);
+            }
         } else if (ev.kind == UiEvent::Kind::Launched) {
             state.isLaunching = true;
             state.launched = true;
@@ -1102,6 +1361,7 @@ void DrainUiEvents(HWND hwnd, AppState& state) {
             ShowWindow(hwnd, SW_HIDE);
         } else if (ev.kind == UiEvent::Kind::Finished) {
             StopQueuePollTimer(hwnd, state);
+            RejectPendingConfirm(state);
             JoinWorker(state);
             if (state.launched) {
                 if (ev.result.hasInstallerExitCode) {
@@ -1153,6 +1413,11 @@ void CreateChildControls(HWND hwnd, AppState& state) {
         0, L"BUTTON", state.strings.btnCancel,
         WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
         0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBtnCancelId)), inst, nullptr);
+
+    state.installButton = CreateWindowExW(
+        0, L"BUTTON", state.strings.btnInstall,
+        WS_CHILD | WS_TABSTOP | BS_DEFPUSHBUTTON,
+        0, 0, 10, 10, hwnd, reinterpret_cast<HMENU>(static_cast<INT_PTR>(kBtnInstallId)), inst, nullptr);
 
     state.retryButton = CreateWindowExW(
         0, L"BUTTON", state.strings.btnRetry,
@@ -1250,15 +1515,17 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 if (state->needsRelayoutOnRestore) {
                     LayoutControls(hwnd, *state, false, false, 0, 0);
                     if (GetActiveWindow() == hwnd && !state->launched) {
-                        HWND preferred = state->isFailed ? state->retryButton : state->cancelButton;
-                        FocusControlWithDefault(*state, preferred);
+                        FocusControlWithDefault(*state, PreferredFocusButton(*state));
                     }
                 }
             }
             return 0;
 
         case DM_GETDEFID:
-            if (state->isFailed) {
+            if (state->mode == UiMode::AwaitingConfirm) {
+                return MAKELRESULT(kBtnInstallId, DC_HASDEFID);
+            }
+            if (state->mode == UiMode::Failed) {
                 return MAKELRESULT(kBtnRetryId, DC_HASDEFID);
             }
             return 0;
@@ -1282,8 +1549,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             if (LOWORD(wParam) != WA_INACTIVE && HIWORD(wParam) == 0 && !state->launched) {
                 HWND focused = GetFocus();
                 if (focused == nullptr || focused == hwnd) {
-                    HWND preferred = state->isFailed ? state->retryButton : state->cancelButton;
-                    FocusControlWithDefault(*state, preferred);
+                    FocusControlWithDefault(*state, PreferredFocusButton(*state));
                 }
             }
             return result;
@@ -1302,9 +1568,9 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             SetBkMode(hdc, OPAQUE);
             SetBkColor(hdc, state->windowBgColor);
             if (control == state->titleLabel) {
-                SetTextColor(hdc, state->isFailed ? state->errorTitleColor : state->titleTextColor);
+                SetTextColor(hdc, state->mode == UiMode::Failed ? state->errorTitleColor : state->titleTextColor);
             } else {
-                SetTextColor(hdc, state->isFailed ? state->errorDetailColor : state->detailTextColor);
+                SetTextColor(hdc, state->mode == UiMode::Failed ? state->errorDetailColor : state->detailTextColor);
             }
             return reinterpret_cast<LRESULT>(state->bgBrush.value);
         }
@@ -1312,23 +1578,29 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_COMMAND: {
             const int controlId = LOWORD(wParam);
             switch (controlId) {
+                case kBtnInstallId:
+                    if (state->mode == UiMode::AwaitingConfirm && state->workerRunning) {
+                        ApproveConfirmAndResume(hwnd, *state);
+                    }
+                    return 0;
+
                 case kBtnCancelId:
                     if (state->workerRunning) {
-                        TriggerCancel(*state);
-                    } else if (state->isFailed) {
+                        TriggerCancel(hwnd, *state);
+                    } else if (state->mode == UiMode::Failed) {
                         state->exitCode = 1;
                         DestroyWindow(hwnd);
                     }
                     return 0;
 
                 case kBtnRetryId:
-                    if (state->isFailed && !state->workerRunning) {
+                    if (state->mode == UiMode::Failed && !state->workerRunning) {
                         StartWorker(hwnd, *state);
                     }
                     return 0;
 
                 case kBtnCopyLinkId:
-                    if (state->isFailed) {
+                    if (state->mode == UiMode::Failed) {
                         const bool copied = CopyTextToClipboard(hwnd, kFallbackReleasesUrl);
                         SetWindowTextW(state->copyLinkButton, copied ? state->strings.btnCopied : state->strings.btnCopyFailed);
                         if (state->copyTimerActive) {
@@ -1369,11 +1641,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
         case WM_CLOSE:
             if (state->workerRunning) {
                 if (!state->launched && !state->isLaunching) {
-                    TriggerCancel(*state);
+                    TriggerCancel(hwnd, *state);
                 }
                 return 0;
             }
-            state->exitCode = state->isFailed ? 1 : 0;
+            state->exitCode = state->mode == UiMode::Failed ? 1 : 0;
             DestroyWindow(hwnd);
             return 0;
 
@@ -1383,6 +1655,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                 state->copyTimerActive = false;
             }
             StopQueuePollTimer(hwnd, *state);
+            RejectPendingConfirm(*state);
             if (state->cancelToken && !state->launched && !state->isLaunching) {
                 state->cancelToken->Cancel();
             }
@@ -1494,7 +1767,7 @@ int WINAPI wWinMain(HINSTANCE hInstance, HINSTANCE, PWSTR, int nCmdShow) {
 
     MSG msg{};
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (state.isFailed && !state.workerRunning &&
+        if (state.mode == UiMode::Failed && !state.workerRunning &&
             msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
             SendMessageW(hwnd, WM_CLOSE, 0, 0);
             continue;

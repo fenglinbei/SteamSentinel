@@ -1744,11 +1744,13 @@ bool VerifySignedManifest(
 #endif
     VerifiedManifest& outManifest,
     std::array<uint8_t, 32>& outExpectedInstallerSha256,
+    int64_t& outExpiresUtcTicks,
     SetupErrorCode& outError,
     std::wstring& outZh,
     std::wstring& outEn) {
     outManifest = VerifiedManifest{};
     outExpectedInstallerSha256.fill(0);
+    outExpiresUtcTicks = 0;
 
     if (envelopeBytes.empty() || envelopeBytes.size() > kMaxManifestBytes) {
         outError = SetupErrorCode::ManifestInvalidOrTooLarge;
@@ -2077,6 +2079,7 @@ bool VerifySignedManifest(
     outManifest.appInstallerSha256 = std::move(normalizedInstallerSha);
     outManifest.releaseNotesZh = std::move(notesZh);
     outManifest.releaseNotesEn = std::move(notesEn);
+    outExpiresUtcTicks = expiresTicks;
     return true;
 }
 
@@ -4845,7 +4848,8 @@ SetupResult ExecuteOnlineSetupCore(
     const FlowConfig& config,
     CancelToken& cancel,
     const ProgressCallback& onProgress,
-    const std::function<void(const std::wstring& version)>& onLaunched) {
+    const std::function<void(const std::wstring& version)>& onLaunched,
+    const ConfirmDownloadCallback& onConfirmDownload) {
     auto reportStage = [&](SetupStage stage, const std::wstring& host, const std::wstring& ver,
                            uint64_t done, uint64_t total, double speed, uint32_t attempt, uint32_t attempts) {
         if (!onProgress) return;
@@ -4912,6 +4916,7 @@ SetupResult ExecuteOnlineSetupCore(
 
     VerifiedManifest manifest{};
     std::array<uint8_t, 32> expectedSha256{};
+    int64_t manifestExpiresUtcTicks = 0;
     if (!VerifySignedManifest(
             manifestBytes,
             config.signingKey,
@@ -4920,6 +4925,7 @@ SetupResult ExecuteOnlineSetupCore(
 #endif
             manifest,
             expectedSha256,
+            manifestExpiresUtcTicks,
             errCode,
             errZh,
             errEn)) {
@@ -4934,6 +4940,78 @@ SetupResult ExecuteOnlineSetupCore(
             SetupErrorCode::ManifestInvalidOrTooLarge,
             L"更新清单版本号包含无效字符。",
             L"Update manifest version contains invalid characters.");
+    }
+
+    if (onConfirmDownload) {
+        DownloadConfirmationInfo confirmInfo{};
+        confirmInfo.version = versionW;
+        confirmInfo.manifestHost = manifestHost;
+        confirmInfo.mirrorCount = static_cast<uint32_t>(manifest.appDownloadUrls.size());
+        ParsedUrl primaryParsed{};
+        if (!manifest.appDownloadUrls.empty() &&
+            ValidateAndParseUrl(
+                manifest.appDownloadUrls[0],
+                /*isRedirect=*/false,
+                /*disallowHttpDowngrade=*/false,
+#ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
+                config.allowHttpLoopback,
+#endif
+                primaryParsed)) {
+            confirmInfo.primaryMirrorHost = primaryParsed.displayHost;
+        } else {
+            confirmInfo.primaryMirrorHost = manifestHost;
+        }
+        if (!manifest.releaseNotesZh.empty()) {
+            std::wstring notesZhW;
+            if (Utf8ToWide(manifest.releaseNotesZh, notesZhW)) {
+                confirmInfo.releaseNotesZh = std::move(notesZhW);
+            }
+        }
+        if (!manifest.releaseNotesEn.empty()) {
+            std::wstring notesEnW;
+            if (Utf8ToWide(manifest.releaseNotesEn, notesEnW)) {
+                confirmInfo.releaseNotesEn = std::move(notesEnW);
+            }
+        }
+
+        reportStage(
+            SetupStage::AwaitingConfirmation,
+            confirmInfo.primaryMirrorHost,
+            versionW,
+            0,
+            0,
+            0.0,
+            1,
+            confirmInfo.mirrorCount);
+
+        const bool approved = onConfirmDownload(confirmInfo);
+        if (!approved || cancel.IsCancelled()) {
+            reportStage(
+                SetupStage::Cancelled,
+                confirmInfo.primaryMirrorHost,
+                versionW,
+                0,
+                0,
+                0.0,
+                1,
+                confirmInfo.mirrorCount);
+            return MakeCancelled();
+        }
+        if (manifestExpiresUtcTicks > 0 && GetCurrentUtcTicks100ns() >= manifestExpiresUtcTicks) {
+            reportStage(
+                SetupStage::Failed,
+                confirmInfo.primaryMirrorHost,
+                versionW,
+                0,
+                0,
+                0.0,
+                1,
+                confirmInfo.mirrorCount);
+            return MakeFailure(
+                SetupErrorCode::ManifestExpired,
+                L"等待确认期间更新清单已过期，请点击重试获取最新版本。",
+                L"The signed update manifest expired while awaiting confirmation. Please retry to fetch the latest version.");
+        }
     }
 
     TempDirGuard runDirGuard;
@@ -5483,7 +5561,8 @@ std::string SerializeSelfTestResultJson(const SetupResult& result, bool tempClea
 SetupResult RunOnlineSetupFlow(
     CancelToken& cancel,
     const ProgressCallback& onProgress,
-    const std::function<void(const std::wstring& version)>& onLaunched) {
+    const std::function<void(const std::wstring& version)>& onLaunched,
+    const ConfirmDownloadCallback& onConfirmDownload) {
     try {
         FlowConfig config{};
         config.manifestUrl = kDefaultManifestUrl;
@@ -5498,7 +5577,7 @@ SetupResult RunOnlineSetupFlow(
                 L"内置发布者证书自检失败，程序完整性可能已受损。",
                 L"Embedded publisher certificate integrity check failed.");
         }
-        return ExecuteOnlineSetupCore(config, cancel, onProgress, onLaunched);
+        return ExecuteOnlineSetupCore(config, cancel, onProgress, onLaunched, onConfirmDownload);
     } catch (const std::exception&) {
         if (onProgress) {
             ProgressUpdate failUpd{};
@@ -5546,6 +5625,7 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
         bool dryRun = false;
         bool skipAuthenticode = false;
         bool allowHttpLoopback = false;
+        bool declineConfirm = false;
         DWORD cancelAfterMs = 0;
 
         for (int i = 1; i < argc; ++i) {
@@ -5563,6 +5643,10 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
             }
             if (arg == L"--allow-http-loopback") {
                 allowHttpLoopback = true;
+                continue;
+            }
+            if (arg == L"--decline-confirm") {
+                declineConfirm = true;
                 continue;
             }
             if (arg == L"--cancel-after-ms") {
@@ -5722,8 +5806,29 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
             }
         }
 
-        SetupResult result = ExecuteOnlineSetupCore(config, cancel, nullptr, nullptr);
+        bool confirmCallbackInvoked = false;
+        bool confirmMetadataValid = false;
+        ConfirmDownloadCallback confirmCb;
+        if (declineConfirm) {
+            confirmCb = [&](const DownloadConfirmationInfo& info) -> bool {
+                confirmCallbackInvoked = true;
+                confirmMetadataValid =
+                    !info.version.empty() &&
+                    !info.primaryMirrorHost.empty() &&
+                    info.mirrorCount >= 1u;
+                return false;
+            };
+        }
+
+        SetupResult result = ExecuteOnlineSetupCore(config, cancel, nullptr, nullptr, confirmCb);
         cancelTimer.StopAndJoin();
+        if (declineConfirm && result.errorCode == SetupErrorCode::Cancelled &&
+            (!confirmCallbackInvoked || !confirmMetadataValid)) {
+            return emitAndReturn(MakeFailure(
+                SetupErrorCode::InternalError,
+                L"确认回调未被触发或版本来源信息缺失。",
+                L"Confirmation callback was not invoked or lacked required metadata."));
+        }
         return emitAndReturn(result);
     } catch (...) {
         return emitAndReturn(MakeFailure(

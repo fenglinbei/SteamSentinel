@@ -26,7 +26,8 @@ enum class SetupStage {
     Launching = 4,
     Completed = 5,
     Cancelled = 6,
-    Failed = 7
+    Failed = 7,
+    AwaitingConfirmation = 8
 };
 
 enum class SetupErrorCode {
@@ -105,12 +106,24 @@ private:
     HANDLE cancelEvent_ = nullptr;
 };
 
+struct DownloadConfirmationInfo {
+    std::wstring version;
+    std::wstring manifestHost;
+    std::wstring primaryMirrorHost;
+    uint32_t mirrorCount = 0;
+    std::wstring releaseNotesZh;
+    std::wstring releaseNotesEn;
+};
+
 using ProgressCallback = std::function<void(const ProgressUpdate&)>;
+// Returns true to proceed with downloading and launching the installer, false to cancel.
+using ConfirmDownloadCallback = std::function<bool(const DownloadConfirmationInfo&)>;
 
 SetupResult RunOnlineSetupFlow(
     CancelToken& cancel,
     const ProgressCallback& onProgress,
-    const std::function<void(const std::wstring& version)>& onLaunched);
+    const std::function<void(const std::wstring& version)>& onLaunched,
+    const ConfirmDownloadCallback& onConfirmDownload = {});
 
 #ifdef STEAMSENTINEL_ONLINESETUP_SELFTEST
 int RunSelfTestCli(int argc, wchar_t** argv);

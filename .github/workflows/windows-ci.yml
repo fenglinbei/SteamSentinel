@@ -340,7 +340,7 @@ jobs:
             throw 'Online setup tests did not write results.'
           }
           $result = Get-Content -LiteralPath $results -Raw -Encoding UTF8 | ConvertFrom-Json
-          if ([int]$result.failed -ne 0 -or [int]$result.skipped -ne 0 -or [int]$result.passed -lt 20) {
+          if ([int]$result.failed -ne 0 -or [int]$result.skipped -ne 0 -or [int]$result.passed -lt 21) {
             throw "Online setup acceptance failed: passed=$($result.passed), failed=$($result.failed), skipped=$($result.skipped)."
           }
           $requiredTests = @(
@@ -363,7 +363,8 @@ jobs:
             '17-reject-manifest-missing-required-fields-and-version-revision',
             '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
             '19-redirect-relative-query-preserves-path',
-            '20-cancel-inflight-slow-manifest-and-stalled-download'
+            '20-cancel-inflight-slow-manifest-and-stalled-download',
+            '21-decline-confirmation-skips-download-zero-residue'
           )
           $byName = @{}
           foreach ($t in @($result.tests)) {

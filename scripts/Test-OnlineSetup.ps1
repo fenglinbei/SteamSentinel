@@ -987,6 +987,7 @@ try {
             [string]$CertDerPath = $primarySigner.CerPath,
             [switch]$SkipAuthenticode,
             [switch]$NoDryRun,
+            [switch]$DeclineConfirm,
             [int]$CancelAfterMs = 0,
             [int]$TimeoutMs = 45000
         )
@@ -1015,6 +1016,9 @@ try {
         $cliArgs.Add('--allow-http-loopback')
         if ($SkipAuthenticode) {
             $cliArgs.Add('--skip-authenticode')
+        }
+        if ($DeclineConfirm) {
+            $cliArgs.Add('--decline-confirm')
         }
         if ($CancelAfterMs -gt 0) {
             $cliArgs.Add('--cancel-after-ms')
@@ -1485,6 +1489,21 @@ try {
         Assert-Condition ($server.GetFullBodySentCount('/v1/updates/installers/stalled-live-launch.exe') -eq 0) 'Stalled installer unexpectedly finished sending full body before cancellation.'
         Assert-Condition (-not (Test-Path -LiteralPath $launchMarkerPath)) 'Cancelled download unexpectedly launched installer.'
     }
+
+    # 用例 21：查到签名清单后在确认步骤拒绝 → 立即返回 Cancelled、绝对不请求安装包且零残留
+    Run-TestCase '21-decline-confirmation-skips-download-zero-residue' {
+        $server.RegisterRoute('/v1/updates/installers/confirm-declined-setup.exe', 200, $binContentType, $signedInstallerBytes, $null, -1L, -1)
+        $declinedUrl = "$baseUrl/v1/updates/installers/confirm-declined-setup.exe"
+        $declinedPayload = New-ManifestPayloadObject -AppDownloadUrls @($declinedUrl) -AppInstallerSha256 $signedInstallerSha256 -AppVersion $productVersion
+        $declinedManifestBytes = New-SignedManifestBytes -PayloadObject $declinedPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-confirm-decline.sjson', 200, $jsonContentType, $declinedManifestBytes, $null, -1L, -1)
+
+        $resDeclined = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-confirm-decline.sjson" -NoDryRun -DeclineConfirm
+        Assert-CliRejected -Invocation $resDeclined -AllowedCodes @(1) -AllowedNames @('Cancelled')
+        Assert-ZeroResidue -Invocation $resDeclined
+        Assert-Condition ($server.GetHitCount('/v1/updates/manifest-confirm-decline.sjson') -eq 1) 'Manifest route was not hit exactly once before confirmation.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/confirm-declined-setup.exe') -eq 0) 'Installer route was unexpectedly requested after confirmation was declined.'
+    }
 }
 catch {
     $tests.Add([pscustomobject][ordered]@{
@@ -1553,7 +1572,8 @@ $requiredTests = @(
     '17-reject-manifest-missing-required-fields-and-version-revision',
     '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
     '19-redirect-relative-query-preserves-path',
-    '20-cancel-inflight-slow-manifest-and-stalled-download'
+    '20-cancel-inflight-slow-manifest-and-stalled-download',
+    '21-decline-confirmation-skips-download-zero-residue'
 )
 $testByName = @{}
 foreach ($item in @($tests)) {
