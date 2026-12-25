@@ -2256,37 +2256,46 @@ void CALLBACK AsyncWinHttpStatusCallback(
     auto* state = reinterpret_cast<AsyncRequestState*>(dwContext);
     switch (dwStatus) {
     case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
-    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE: {
+        const HANDLE doneEv = state->opDoneEvent.value;
         state->opSucceeded.store(true, std::memory_order_release);
-        if (state->opDoneEvent.Valid()) {
-            SetEvent(state->opDoneEvent.value);
+        if (doneEv != INVALID_HANDLE_VALUE && doneEv != nullptr) {
+            SetEvent(doneEv);
         }
         break;
-    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+    }
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE: {
+        const HANDLE doneEv = state->opDoneEvent.value;
         state->bytesRead.store(dwStatusInfoLen, std::memory_order_release);
         state->opSucceeded.store(true, std::memory_order_release);
-        if (state->opDoneEvent.Valid()) {
-            SetEvent(state->opDoneEvent.value);
+        if (doneEv != INVALID_HANDLE_VALUE && doneEv != nullptr) {
+            SetEvent(doneEv);
         }
         break;
+    }
     case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: {
         DWORD err = ERROR_WINHTTP_OPERATION_CANCELLED;
         if (lpvStatusInfo != nullptr && dwStatusInfoLen >= sizeof(WINHTTP_ASYNC_RESULT)) {
             err = reinterpret_cast<const WINHTTP_ASYNC_RESULT*>(lpvStatusInfo)->dwError;
         }
+        const HANDLE doneEv = state->opDoneEvent.value;
         state->asyncError.store(err, std::memory_order_release);
         state->opFailed.store(true, std::memory_order_release);
-        if (state->opDoneEvent.Valid()) {
-            SetEvent(state->opDoneEvent.value);
+        if (doneEv != INVALID_HANDLE_VALUE && doneEv != nullptr) {
+            SetEvent(doneEv);
         }
         break;
     }
-    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING: {
+        // Capture closingEvent into a local variable BEFORE signaling handleClosed so that
+        // once SetEvent runs, this callback never touches `state` again.
+        const HANDLE closingEv = state->closingEvent.value;
         state->handleClosed.store(true, std::memory_order_release);
-        if (state->closingEvent.Valid()) {
-            SetEvent(state->closingEvent.value);
+        if (closingEv != INVALID_HANDLE_VALUE && closingEv != nullptr) {
+            SetEvent(closingEv);
         }
         break;
+    }
     default:
         break;
     }
@@ -2439,7 +2448,9 @@ struct AsyncHttpRequest {
             if (outErr != nullptr) {
                 *outErr = err;
             }
-            if (callbackBound && state && !state->handleClosed.load(std::memory_order_acquire)) {
+            if (callbackBound && state) {
+                // Unconditionally retain ownership on close failure when a callback is bound;
+                // never skip based on handleClosed and never block on INFINITE wait here.
                 (void)state.release();
                 (void)connect.Release();
                 request = nullptr;
@@ -2454,29 +2465,30 @@ struct AsyncHttpRequest {
         }
 
         if (callbackBound && state) {
-            if (!state->handleClosed.load(std::memory_order_acquire)) {
-                if (!state->closingEvent.Valid()) {
-                    if (outErr != nullptr) {
-                        *outErr = ERROR_INVALID_HANDLE;
-                    }
-                    (void)state.release();
-                    (void)connect.Release();
-                    request = nullptr;
-                    callbackBound = false;
-                    return false;
+            // Always wait on the manual-reset closingEvent before freeing `state` so the
+            // callback can never be preempted between handleClosed=true and SetEvent(closingEv)
+            // and later resume onto freed memory.
+            if (!state->closingEvent.Valid()) {
+                if (outErr != nullptr) {
+                    *outErr = ERROR_INVALID_HANDLE;
                 }
-                const DWORD ws = WaitForSingleObject(state->closingEvent.value, INFINITE);
-                if (ws != WAIT_OBJECT_0 || !state->handleClosed.load(std::memory_order_acquire)) {
-                    const DWORD err = (ws == WAIT_FAILED) ? GetLastError() : ERROR_INVALID_STATE;
-                    if (outErr != nullptr) {
-                        *outErr = err;
-                    }
-                    (void)state.release();
-                    (void)connect.Release();
-                    request = nullptr;
-                    callbackBound = false;
-                    return false;
+                (void)state.release();
+                (void)connect.Release();
+                request = nullptr;
+                callbackBound = false;
+                return false;
+            }
+            const DWORD ws = WaitForSingleObject(state->closingEvent.value, INFINITE);
+            if (ws != WAIT_OBJECT_0 || !state->handleClosed.load(std::memory_order_acquire)) {
+                const DWORD err = (ws == WAIT_FAILED) ? GetLastError() : ERROR_INVALID_STATE;
+                if (outErr != nullptr) {
+                    *outErr = err;
                 }
+                (void)state.release();
+                (void)connect.Release();
+                request = nullptr;
+                callbackBound = false;
+                return false;
             }
         }
 
