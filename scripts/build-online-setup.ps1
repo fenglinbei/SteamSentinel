@@ -95,6 +95,7 @@ public static class SteamSentinelOnlineSetupPeInspector
         "--output-json",
         "--skip-authenticode",
         "--allow-http-loopback",
+        "--cancel-after-ms",
         "STEAMSENTINEL_ONLINESETUP_SELFTEST"
     };
 

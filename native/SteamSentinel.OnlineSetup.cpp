@@ -1277,7 +1277,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
             }
             return 0;
 
-        case WM_ACTIVATE:
+        case WM_ACTIVATE: {
+            const LRESULT result = DefWindowProcW(hwnd, msg, wParam, lParam);
             if (LOWORD(wParam) != WA_INACTIVE && HIWORD(wParam) == 0 && !state->launched) {
                 HWND focused = GetFocus();
                 if (focused == nullptr || focused == hwnd) {
@@ -1285,7 +1286,8 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
                     FocusControlWithDefault(*state, preferred);
                 }
             }
-            break;
+            return result;
+        }
 
         case WM_PAINT:
             PaintWindow(hwnd, *state);

@@ -11,7 +11,6 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <mutex>
 #include <string>
 #include <vector>
 
@@ -88,19 +87,22 @@ struct VerifiedManifest {
 
 class CancelToken {
 public:
+    CancelToken() noexcept;
+    ~CancelToken();
+    CancelToken(const CancelToken&) = delete;
+    CancelToken& operator=(const CancelToken&) = delete;
+
     void Cancel() noexcept;
     bool IsCancelled() const noexcept;
     bool TryBeginLaunching() noexcept;
-    void SetAbortCallback(std::function<void()> cb) const noexcept;
-    void ClearAbortCallback() const noexcept;
+    HANDLE CancelEventHandle() const noexcept;
 
 private:
     static constexpr int kStateRunning = 0;
     static constexpr int kStateCancelled = 1;
     static constexpr int kStateLaunching = 2;
     std::atomic<int> state_{ kStateRunning };
-    mutable std::mutex abortMutex_;
-    mutable std::function<void()> abortCallback_;
+    HANDLE cancelEvent_ = nullptr;
 };
 
 using ProgressCallback = std::function<void(const ProgressUpdate&)>;

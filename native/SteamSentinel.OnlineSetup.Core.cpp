@@ -31,21 +31,23 @@
 
 namespace SteamSentinel::OnlineSetup {
 
+CancelToken::CancelToken() noexcept
+    : cancelEvent_(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+CancelToken::~CancelToken() {
+    if (cancelEvent_ != nullptr) {
+        CloseHandle(cancelEvent_);
+        cancelEvent_ = nullptr;
+    }
+}
+
 void CancelToken::Cancel() noexcept {
     int expected = kStateRunning;
     if (!state_.compare_exchange_strong(expected, kStateCancelled, std::memory_order_acq_rel)) {
         return;
     }
-    std::function<void()> cb;
-    {
-        std::lock_guard<std::mutex> lock(abortMutex_);
-        cb.swap(abortCallback_);
-    }
-    if (cb) {
-        try {
-            cb();
-        } catch (...) {
-        }
+    if (cancelEvent_ != nullptr) {
+        SetEvent(cancelEvent_);
     }
 }
 
@@ -58,32 +60,8 @@ bool CancelToken::TryBeginLaunching() noexcept {
     return state_.compare_exchange_strong(expected, kStateLaunching, std::memory_order_acq_rel);
 }
 
-void CancelToken::SetAbortCallback(std::function<void()> cb) const noexcept {
-    bool invokeNow = false;
-    try {
-        std::lock_guard<std::mutex> lock(abortMutex_);
-        if (IsCancelled()) {
-            invokeNow = true;
-        } else {
-            abortCallback_ = std::move(cb);
-        }
-    } catch (...) {
-        return;
-    }
-    if (invokeNow && cb) {
-        try {
-            cb();
-        } catch (...) {
-        }
-    }
-}
-
-void CancelToken::ClearAbortCallback() const noexcept {
-    try {
-        std::lock_guard<std::mutex> lock(abortMutex_);
-        abortCallback_ = nullptr;
-    } catch (...) {
-    }
+HANDLE CancelToken::CancelEventHandle() const noexcept {
+    return cancelEvent_;
 }
 
 namespace {
@@ -2119,7 +2097,7 @@ bool OpenWinHttpSession(
         accessType,
         WINHTTP_NO_PROXY_NAME,
         WINHTTP_NO_PROXY_BYPASS,
-        0));
+        WINHTTP_FLAG_ASYNC));
     if (!session.Valid() && accessType == WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY &&
         GetLastError() == ERROR_INVALID_PARAMETER) {
         session.Reset(WinHttpOpen(
@@ -2127,7 +2105,7 @@ bool OpenWinHttpSession(
             WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
             WINHTTP_NO_PROXY_NAME,
             WINHTTP_NO_PROXY_BYPASS,
-            0));
+            WINHTTP_FLAG_ASYNC));
     }
     if (!session.Valid()) {
         return false;
@@ -2233,56 +2211,79 @@ bool IsRedirectStatusCode(DWORD code) noexcept {
     return code == 301u || code == 302u || code == 303u || code == 307u || code == 308u;
 }
 
-struct SafeWinHttpHandle {
-    std::mutex mutex;
-    HINTERNET value = nullptr;
+struct AsyncRequestState {
+    Handle opDoneEvent;
+    Handle closingEvent;
+    std::atomic<bool> opSucceeded{ false };
+    std::atomic<bool> opFailed{ false };
+    std::atomic<DWORD> asyncError{ ERROR_SUCCESS };
+    std::atomic<DWORD> bytesRead{ 0 };
+    std::atomic<bool> handleClosed{ false };
 
-    SafeWinHttpHandle() = default;
-    explicit SafeWinHttpHandle(HINTERNET h) noexcept : value(h) {}
-    ~SafeWinHttpHandle() { Close(); }
-
-    SafeWinHttpHandle(const SafeWinHttpHandle&) = delete;
-    SafeWinHttpHandle& operator=(const SafeWinHttpHandle&) = delete;
-
-    HINTERNET Get() noexcept {
-        std::lock_guard<std::mutex> lock(mutex);
-        return value;
+    bool Initialize() noexcept {
+        opDoneEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        closingEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+        return opDoneEvent.Valid() && closingEvent.Valid();
     }
 
-    void Close() noexcept {
-        HINTERNET toClose = nullptr;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            toClose = value;
-            value = nullptr;
-        }
-        if (toClose != nullptr) {
-            WinHttpCloseHandle(toClose);
+    void ResetOp() noexcept {
+        opSucceeded.store(false, std::memory_order_relaxed);
+        opFailed.store(false, std::memory_order_relaxed);
+        asyncError.store(ERROR_SUCCESS, std::memory_order_relaxed);
+        bytesRead.store(0u, std::memory_order_relaxed);
+        if (opDoneEvent.Valid()) {
+            ResetEvent(opDoneEvent.value);
         }
     }
 };
 
-struct WinHttpAbortGuard {
-    const CancelToken& cancel;
-
-    WinHttpAbortGuard(
-        const CancelToken& c,
-        const std::shared_ptr<SafeWinHttpHandle>& conn,
-        const std::shared_ptr<SafeWinHttpHandle>& req) noexcept
-        : cancel(c) {
-        cancel.SetAbortCallback([conn, req]() {
-            if (req) req->Close();
-            if (conn) conn->Close();
-        });
+void CALLBACK AsyncWinHttpStatusCallback(
+    HINTERNET,
+    DWORD_PTR dwContext,
+    DWORD dwStatus,
+    LPVOID lpvStatusInfo,
+    DWORD dwStatusInfoLen) noexcept {
+    if (dwContext == 0) {
+        return;
     }
-
-    ~WinHttpAbortGuard() {
-        cancel.ClearAbortCallback();
+    auto* state = reinterpret_cast<AsyncRequestState*>(dwContext);
+    switch (dwStatus) {
+    case WINHTTP_CALLBACK_STATUS_SENDREQUEST_COMPLETE:
+    case WINHTTP_CALLBACK_STATUS_HEADERS_AVAILABLE:
+        state->opSucceeded.store(true, std::memory_order_release);
+        if (state->opDoneEvent.Valid()) {
+            SetEvent(state->opDoneEvent.value);
+        }
+        break;
+    case WINHTTP_CALLBACK_STATUS_READ_COMPLETE:
+        state->bytesRead.store(dwStatusInfoLen, std::memory_order_release);
+        state->opSucceeded.store(true, std::memory_order_release);
+        if (state->opDoneEvent.Valid()) {
+            SetEvent(state->opDoneEvent.value);
+        }
+        break;
+    case WINHTTP_CALLBACK_STATUS_REQUEST_ERROR: {
+        DWORD err = ERROR_WINHTTP_OPERATION_CANCELLED;
+        if (lpvStatusInfo != nullptr && dwStatusInfoLen >= sizeof(WINHTTP_ASYNC_RESULT)) {
+            err = reinterpret_cast<const WINHTTP_ASYNC_RESULT*>(lpvStatusInfo)->dwError;
+        }
+        state->asyncError.store(err, std::memory_order_release);
+        state->opFailed.store(true, std::memory_order_release);
+        if (state->opDoneEvent.Valid()) {
+            SetEvent(state->opDoneEvent.value);
+        }
+        break;
     }
-
-    WinHttpAbortGuard(const WinHttpAbortGuard&) = delete;
-    WinHttpAbortGuard& operator=(const WinHttpAbortGuard&) = delete;
-};
+    case WINHTTP_CALLBACK_STATUS_HANDLE_CLOSING:
+        state->handleClosed.store(true, std::memory_order_release);
+        if (state->closingEvent.Valid()) {
+            SetEvent(state->closingEvent.value);
+        }
+        break;
+    default:
+        break;
+    }
+}
 
 bool ApplyRemainingManifestTimeouts(HINTERNET hRequest, ULONGLONG deadlineTick) noexcept {
     if (hRequest == nullptr) {
@@ -2299,25 +2300,316 @@ bool ApplyRemainingManifestTimeouts(HINTERNET hRequest, ULONGLONG deadlineTick) 
     return WinHttpSetTimeouts(hRequest, timeoutMs, timeoutMs, timeoutMs, timeoutMs) != FALSE;
 }
 
+// Single-owner async WinHTTP request wrapper. Only the worker thread calls API methods
+// and CloseAndWait(); UI cancellation signals CancelToken's kernel event and never closes HINTERNET.
+struct AsyncHttpRequest {
+    // Member order ensures destructor calls CloseAndWait() before releasing state or connect.
+    WinHttpHandle connect;
+    std::unique_ptr<AsyncRequestState> state;
+    HINTERNET request = nullptr;
+    bool callbackBound = false;
+
+    AsyncHttpRequest() = default;
+    ~AsyncHttpRequest() {
+        CloseAndWait();
+    }
+
+    AsyncHttpRequest(const AsyncHttpRequest&) = delete;
+    AsyncHttpRequest& operator=(const AsyncHttpRequest&) = delete;
+
+    AsyncHttpRequest(AsyncHttpRequest&& other) noexcept
+        : connect(std::move(other.connect)),
+          state(std::move(other.state)),
+          request(other.request),
+          callbackBound(other.callbackBound) {
+        other.request = nullptr;
+        other.callbackBound = false;
+    }
+
+    AsyncHttpRequest& operator=(AsyncHttpRequest&& other) noexcept {
+        if (this != &other) {
+            CloseAndWait();
+            connect = std::move(other.connect);
+            state = std::move(other.state);
+            request = other.request;
+            callbackBound = other.callbackBound;
+            other.request = nullptr;
+            other.callbackBound = false;
+        }
+        return *this;
+    }
+
+    bool Open(HINTERNET hSession, const ParsedUrl& parsed, DWORD& outErr, bool& outInternalErr) {
+        CloseAndWait();
+        outErr = ERROR_SUCCESS;
+        outInternalErr = false;
+
+        WinHttpHandle conn(WinHttpConnect(hSession, parsed.host.c_str(), parsed.port, 0));
+        if (!conn.Valid()) {
+            outErr = GetLastError();
+            return false;
+        }
+
+        DWORD reqFlags = parsed.isHttps ? WINHTTP_FLAG_SECURE : 0u;
+        HINTERNET rawReq = WinHttpOpenRequest(
+            conn.value,
+            L"GET",
+            parsed.pathAndQuery.c_str(),
+            nullptr,
+            WINHTTP_NO_REFERER,
+            WINHTTP_DEFAULT_ACCEPT_TYPES,
+            reqFlags);
+        if (rawReq == nullptr) {
+            outErr = GetLastError();
+            return false;
+        }
+
+        auto reqState = std::make_unique<AsyncRequestState>();
+        if (!reqState->Initialize()) {
+            outErr = GetLastError();
+            outInternalErr = true;
+            WinHttpCloseHandle(rawReq);
+            return false;
+        }
+
+        DWORD_PTR ctxVal = reinterpret_cast<DWORD_PTR>(reqState.get());
+        if (!WinHttpSetOption(rawReq, WINHTTP_OPTION_CONTEXT_VALUE, &ctxVal, sizeof(ctxVal))) {
+            outErr = GetLastError();
+            outInternalErr = true;
+            WinHttpCloseHandle(rawReq);
+            return false;
+        }
+
+        const DWORD callbackMask =
+            WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
+            WINHTTP_CALLBACK_FLAG_READ_COMPLETE |
+            WINHTTP_CALLBACK_FLAG_REQUEST_ERROR |
+            WINHTTP_CALLBACK_FLAG_HANDLES;
+        if (WinHttpSetStatusCallback(rawReq, &AsyncWinHttpStatusCallback, callbackMask, 0) ==
+            WINHTTP_INVALID_STATUS_CALLBACK) {
+            outErr = GetLastError();
+            outInternalErr = true;
+            WinHttpCloseHandle(rawReq);
+            return false;
+        }
+
+        connect = std::move(conn);
+        state = std::move(reqState);
+        request = rawReq;
+        callbackBound = true;
+        return true;
+    }
+
+    void CloseAndWait() noexcept {
+        if (request != nullptr) {
+            HINTERNET h = request;
+            request = nullptr;
+            WinHttpCloseHandle(h);
+            // Keep AsyncRequestState alive until WinHTTP confirms HANDLE_CLOSING.
+            if (callbackBound && state && state->closingEvent.Valid()) {
+                WaitForSingleObject(state->closingEvent.value, INFINITE);
+            }
+            callbackBound = false;
+        }
+        state.reset();
+        connect.Reset();
+    }
+
+    bool WaitForAsyncOp(
+        const CancelToken& cancel,
+        ULONGLONG deadlineTick,
+        DWORD& outWinHttpErr,
+        bool& outCancelled,
+        bool& outTimedOut) {
+        outWinHttpErr = ERROR_SUCCESS;
+        outCancelled = false;
+        outTimedOut = false;
+
+        if (!state || !state->opDoneEvent.Valid()) {
+            outWinHttpErr = ERROR_INVALID_HANDLE;
+            CloseAndWait();
+            return false;
+        }
+
+        HANDLE waitHandles[2] = { state->opDoneEvent.value, cancel.CancelEventHandle() };
+        const DWORD handleCount = (waitHandles[1] != nullptr) ? 2u : 1u;
+
+        for (;;) {
+            DWORD waitMs = (handleCount == 2u) ? INFINITE : 50u;
+            if (deadlineTick != 0) {
+                const ULONGLONG now = GetTickCount64();
+                if (now >= deadlineTick) {
+                    CloseAndWait();
+                    outTimedOut = true;
+                    return false;
+                }
+                const ULONGLONG rem = deadlineTick - now;
+                DWORD cappedRem = (rem > static_cast<ULONGLONG>(0x7FFFFFFFu))
+                    ? static_cast<DWORD>(0x7FFFFFFFu)
+                    : static_cast<DWORD>(rem);
+                waitMs = (handleCount == 2u) ? cappedRem : std::min<DWORD>(waitMs, cappedRem);
+            }
+
+            DWORD ws = WaitForMultipleObjects(handleCount, waitHandles, FALSE, waitMs);
+            if (ws == WAIT_OBJECT_0) {
+                if (state->opFailed.load(std::memory_order_acquire)) {
+                    outWinHttpErr = state->asyncError.load(std::memory_order_acquire);
+                    if (cancel.IsCancelled()) {
+                        outCancelled = true;
+                    }
+                    return false;
+                }
+                if (cancel.IsCancelled()) {
+                    CloseAndWait();
+                    outCancelled = true;
+                    return false;
+                }
+                if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
+                    CloseAndWait();
+                    outTimedOut = true;
+                    return false;
+                }
+                return state->opSucceeded.load(std::memory_order_acquire);
+            }
+            if (handleCount == 2u && ws == WAIT_OBJECT_0 + 1u) {
+                CloseAndWait();
+                outCancelled = true;
+                return false;
+            }
+            if (ws == WAIT_TIMEOUT) {
+                if (cancel.IsCancelled()) {
+                    CloseAndWait();
+                    outCancelled = true;
+                    return false;
+                }
+                if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
+                    CloseAndWait();
+                    outTimedOut = true;
+                    return false;
+                }
+                continue;
+            }
+            outWinHttpErr = GetLastError();
+            CloseAndWait();
+            return false;
+        }
+    }
+
+    bool SendRequest(
+        const CancelToken& cancel,
+        ULONGLONG deadlineTick,
+        DWORD& outErr,
+        bool& outCancelled,
+        bool& outTimedOut) {
+        outErr = ERROR_SUCCESS;
+        outCancelled = false;
+        outTimedOut = false;
+        if (cancel.IsCancelled()) {
+            CloseAndWait();
+            outCancelled = true;
+            return false;
+        }
+        if (request == nullptr || !state) {
+            outErr = ERROR_INVALID_HANDLE;
+            return false;
+        }
+        state->ResetOp();
+        if (!WinHttpSendRequest(
+                request,
+                WINHTTP_NO_ADDITIONAL_HEADERS,
+                0,
+                WINHTTP_NO_REQUEST_DATA,
+                0,
+                0,
+                reinterpret_cast<DWORD_PTR>(state.get()))) {
+            outErr = GetLastError();
+            if (cancel.IsCancelled()) {
+                CloseAndWait();
+                outCancelled = true;
+            }
+            return false;
+        }
+        return WaitForAsyncOp(cancel, deadlineTick, outErr, outCancelled, outTimedOut);
+    }
+
+    bool ReceiveResponse(
+        const CancelToken& cancel,
+        ULONGLONG deadlineTick,
+        DWORD& outErr,
+        bool& outCancelled,
+        bool& outTimedOut) {
+        outErr = ERROR_SUCCESS;
+        outCancelled = false;
+        outTimedOut = false;
+        if (cancel.IsCancelled()) {
+            CloseAndWait();
+            outCancelled = true;
+            return false;
+        }
+        if (request == nullptr || !state) {
+            outErr = ERROR_INVALID_HANDLE;
+            return false;
+        }
+        state->ResetOp();
+        if (!WinHttpReceiveResponse(request, nullptr)) {
+            outErr = GetLastError();
+            if (cancel.IsCancelled()) {
+                CloseAndWait();
+                outCancelled = true;
+            }
+            return false;
+        }
+        return WaitForAsyncOp(cancel, deadlineTick, outErr, outCancelled, outTimedOut);
+    }
+
+    bool ReadData(
+        void* buffer,
+        DWORD bufferLen,
+        DWORD& outBytesRead,
+        const CancelToken& cancel,
+        ULONGLONG deadlineTick,
+        DWORD& outErr,
+        bool& outCancelled,
+        bool& outTimedOut) {
+        outBytesRead = 0;
+        outErr = ERROR_SUCCESS;
+        outCancelled = false;
+        outTimedOut = false;
+        if (cancel.IsCancelled()) {
+            CloseAndWait();
+            outCancelled = true;
+            return false;
+        }
+        if (request == nullptr || !state) {
+            outErr = ERROR_INVALID_HANDLE;
+            return false;
+        }
+        state->ResetOp();
+        // In WINHTTP_FLAG_ASYNC mode, lpdwNumberOfBytesRead MUST be nullptr; count arrives via READ_COMPLETE.
+        if (!WinHttpReadData(request, buffer, bufferLen, nullptr)) {
+            outErr = GetLastError();
+            if (cancel.IsCancelled()) {
+                CloseAndWait();
+                outCancelled = true;
+            }
+            return false;
+        }
+        if (!WaitForAsyncOp(cancel, deadlineTick, outErr, outCancelled, outTimedOut)) {
+            return false;
+        }
+        outBytesRead = state->bytesRead.load(std::memory_order_acquire);
+        return true;
+    }
+};
+
 struct OpenedHttpResponse {
-    std::shared_ptr<SafeWinHttpHandle> connect;
-    std::shared_ptr<SafeWinHttpHandle> request;
+    AsyncHttpRequest http;
     std::wstring finalUrl;
     ParsedUrl finalParsed;
     DWORD statusCode = 0;
     ContentLengthParseStatus contentLengthStatus = ContentLengthParseStatus::Absent;
     uint64_t contentLength = 0;
-
-    ~OpenedHttpResponse() {
-        if (request) request->Close();
-        if (connect) connect->Close();
-    }
-
-    OpenedHttpResponse() = default;
-    OpenedHttpResponse(OpenedHttpResponse&&) = default;
-    OpenedHttpResponse& operator=(OpenedHttpResponse&&) = default;
-    OpenedHttpResponse(const OpenedHttpResponse&) = delete;
-    OpenedHttpResponse& operator=(const OpenedHttpResponse&) = delete;
 };
 
 bool SendGetWithManualRedirects(
@@ -2366,45 +2658,30 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        auto connect = std::make_shared<SafeWinHttpHandle>(
-            WinHttpConnect(hSession, currentParsed.host.c_str(), currentParsed.port, 0));
-        if (connect->Get() == nullptr) {
-            DWORD err = GetLastError();
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"无法连接到服务器（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Failed to connect to server (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
-            return false;
-        }
-
-        DWORD reqFlags = currentParsed.isHttps ? WINHTTP_FLAG_SECURE : 0u;
-        auto request = std::make_shared<SafeWinHttpHandle>(WinHttpOpenRequest(
-            connect->Get(),
-            L"GET",
-            currentParsed.pathAndQuery.c_str(),
-            nullptr,
-            WINHTTP_NO_REFERER,
-            WINHTTP_DEFAULT_ACCEPT_TYPES,
-            reqFlags));
-        if (request->Get() == nullptr) {
-            DWORD err = GetLastError();
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"无法创建网络请求（WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Failed to create HTTP request (WinHTTP=" + std::to_wstring(err) + L").";
-            return false;
-        }
-
-        WinHttpAbortGuard abortGuard(cancel, connect, request);
-
-        HINTERNET hReq = request->Get();
-        if (hReq == nullptr || cancel.IsCancelled()) {
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
+        AsyncHttpRequest http;
+        DWORD openErr = ERROR_SUCCESS;
+        bool openInternal = false;
+        if (!http.Open(hSession, currentParsed, openErr, openInternal)) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
+            outError = openInternal ? SetupErrorCode::InternalError : SetupErrorCode::NetworkError;
+            outZh = L"无法连接到服务器（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(openErr) + L"）。";
+            outEn = L"Failed to connect to server (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(openErr) + L").";
             return false;
         }
 
         DWORD disableFeatures = WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_REDIRECTS;
-        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_DISABLE_FEATURE, &disableFeatures, sizeof(disableFeatures))) {
+        if (!WinHttpSetOption(http.request, WINHTTP_OPTION_DISABLE_FEATURE, &disableFeatures, sizeof(disableFeatures))) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::InternalError;
             outZh = L"无法配置无 Cookie 与手动重定向策略。";
             outEn = L"Failed to configure no-cookie and manual-redirect WinHTTP options.";
@@ -2412,14 +2689,20 @@ bool SendGetWithManualRedirects(
         }
 
         DWORD redirectPolicy = WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
-        if (!WinHttpSetOption(hReq, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+        if (!WinHttpSetOption(http.request, WINHTTP_OPTION_REDIRECT_POLICY, &redirectPolicy, sizeof(redirectPolicy))) {
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::InternalError;
             outZh = L"无法禁用自动重定向策略。";
             outEn = L"Failed to disable automatic HTTP redirection.";
             return false;
         }
 
-        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(hReq, deadlineTick)) {
+        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(http.request, deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
@@ -2432,34 +2715,29 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        if (!WinHttpSendRequest(
-                hReq,
-                WINHTTP_NO_ADDITIONAL_HEADERS,
-                0,
-                WINHTTP_NO_REQUEST_DATA,
-                0,
-                0,
-                0)) {
-            DWORD err = GetLastError();
-            if (cancel.IsCancelled()) {
+        DWORD opErr = ERROR_SUCCESS;
+        bool wasCancelled = false;
+        bool wasTimedOut = false;
+        if (!http.SendRequest(cancel, deadlineTick, opErr, wasCancelled, wasTimedOut)) {
+            if (wasCancelled || cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            if (wasTimedOut) {
+                outError = SetupErrorCode::NetworkError;
+                outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+                outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
-            outZh = L"发送网络请求失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Failed to send HTTP request (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
+            outZh = L"发送网络请求失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(opErr) + L"）。";
+            outEn = L"Failed to send HTTP request (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(opErr) + L").";
             return false;
         }
 
-        if (cancel.IsCancelled()) {
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
-            return false;
-        }
-        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(request->Get(), deadlineTick)) {
+        if (deadlineTick != 0 && !ApplyRemainingManifestTimeouts(http.request, deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
@@ -2472,43 +2750,41 @@ bool SendGetWithManualRedirects(
             return false;
         }
 
-        hReq = request->Get();
-        if (hReq == nullptr || !WinHttpReceiveResponse(hReq, nullptr)) {
-            DWORD err = GetLastError();
-            if (cancel.IsCancelled()) {
+        if (!http.ReceiveResponse(cancel, deadlineTick, opErr, wasCancelled, wasTimedOut)) {
+            if (wasCancelled || cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            if (wasTimedOut) {
+                outError = SetupErrorCode::NetworkError;
+                outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
+                outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
-            outZh = L"接收服务器响应失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Failed to receive HTTP response (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(err) + L").";
-            return false;
-        }
-        if (cancel.IsCancelled()) {
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
-            return false;
-        }
-        if (deadlineTick != 0 && GetTickCount64() >= deadlineTick) {
-            outError = SetupErrorCode::NetworkError;
-            outZh = L"拉取更新清单超时（超过 15 秒总时限）。";
-            outEn = L"Fetching update manifest exceeded the 15-second overall timeout.";
+            outZh = L"接收服务器响应失败（" + currentParsed.displayHost + L"，WinHTTP=" + std::to_wstring(opErr) + L"）。";
+            outEn = L"Failed to receive HTTP response (" + currentParsed.displayHost + L", WinHTTP=" + std::to_wstring(opErr) + L").";
             return false;
         }
 
         DWORD statusCode = 0;
         DWORD statusSize = sizeof(statusCode);
         if (!WinHttpQueryHeaders(
-                hReq,
+                http.request,
                 WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
                 WINHTTP_HEADER_NAME_BY_INDEX,
                 &statusCode,
                 &statusSize,
                 WINHTTP_NO_HEADER_INDEX)) {
             DWORD err = GetLastError();
+            if (cancel.IsCancelled()) {
+                outError = SetupErrorCode::Cancelled;
+                outZh = L"操作已由用户取消。";
+                outEn = L"The setup operation was cancelled by the user.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
             outZh = L"无法读取 HTTP 状态码（WinHTTP=" + std::to_wstring(err) + L"）。";
             outEn = L"Failed to read HTTP status code (WinHTTP=" + std::to_wstring(err) + L").";
@@ -2524,7 +2800,7 @@ bool SendGetWithManualRedirects(
             }
             std::wstring location;
             DWORD locErr = ERROR_SUCCESS;
-            if (!QueryHeaderStringW(hReq, WINHTTP_QUERY_LOCATION, location, locErr) || location.empty()) {
+            if (!QueryHeaderStringW(http.request, WINHTTP_QUERY_LOCATION, location, locErr) || location.empty()) {
                 outError = SetupErrorCode::UnsafeUrlOrRedirect;
                 outZh = L"服务器返回重定向但缺少有效的 Location 地址。";
                 outEn = L"HTTP redirect response is missing a valid Location header.";
@@ -2558,10 +2834,9 @@ bool SendGetWithManualRedirects(
         }
 
         uint64_t contentLen = 0;
-        ContentLengthParseStatus lenStatus = QueryContentLength64(hReq, contentLen);
+        ContentLengthParseStatus lenStatus = QueryContentLength64(http.request, contentLen);
 
-        outResp.connect = std::move(connect);
-        outResp.request = std::move(request);
+        outResp.http = std::move(http);
         outResp.finalUrl = std::move(currentUrl);
         outResp.finalParsed = std::move(currentParsed);
         outResp.statusCode = statusCode;
@@ -2619,8 +2894,6 @@ bool FetchManifestBytes(
         return false;
     }
 
-    WinHttpAbortGuard abortGuard(cancel, resp.connect, resp.request);
-
     if (resp.statusCode != 200u) {
         outError = SetupErrorCode::HttpError;
         outZh = L"拉取更新清单失败，服务器返回 HTTP " + std::to_wstring(resp.statusCode) + L"。";
@@ -2649,14 +2922,7 @@ bool FetchManifestBytes(
             outEn = L"The setup operation was cancelled by the user.";
             return false;
         }
-        HINTERNET hReq = resp.request ? resp.request->Get() : nullptr;
-        if (hReq == nullptr) {
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
-            return false;
-        }
-        if (!ApplyRemainingManifestTimeouts(hReq, deadlineTick)) {
+        if (!ApplyRemainingManifestTimeouts(resp.http.request, deadlineTick)) {
             if (cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
@@ -2669,26 +2935,36 @@ bool FetchManifestBytes(
             return false;
         }
         DWORD bytesRead = 0;
-        if (!WinHttpReadData(hReq, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
-            DWORD err = GetLastError();
-            if (cancel.IsCancelled()) {
+        DWORD opErr = ERROR_SUCCESS;
+        bool wasCancelled = false;
+        bool wasTimedOut = false;
+        if (!resp.http.ReadData(
+                buffer.data(),
+                static_cast<DWORD>(buffer.size()),
+                bytesRead,
+                cancel,
+                deadlineTick,
+                opErr,
+                wasCancelled,
+                wasTimedOut)) {
+            if (wasCancelled || cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            if (wasTimedOut) {
+                outError = SetupErrorCode::NetworkError;
+                outZh = L"读取更新清单超时（超过 15 秒总时限）。";
+                outEn = L"Reading update manifest exceeded the 15-second overall timeout.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
-            outZh = L"读取更新清单数据中断（WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Interrupted while reading update manifest (WinHTTP=" + std::to_wstring(err) + L").";
+            outZh = L"读取更新清单数据中断（WinHTTP=" + std::to_wstring(opErr) + L"）。";
+            outEn = L"Interrupted while reading update manifest (WinHTTP=" + std::to_wstring(opErr) + L").";
             return false;
         }
-        if (cancel.IsCancelled()) {
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
-            return false;
-        }
-        // Re-check overall deadline right after WinHttpReadData returns, including on EOF (bytesRead == 0).
+        // Re-check overall deadline right after async read completes, including on EOF (bytesRead == 0).
         if (GetTickCount64() >= deadlineTick) {
             outError = SetupErrorCode::NetworkError;
             outZh = L"读取更新清单超时（超过 15 秒总时限）。";
@@ -3555,8 +3831,6 @@ bool DownloadInstallerSingleMirror(
         return false;
     }
 
-    WinHttpAbortGuard abortGuard(cancel, resp.connect, resp.request);
-
     outFinalUrl = resp.finalUrl;
     outMirrorHost = resp.finalParsed.displayHost;
 
@@ -3633,26 +3907,34 @@ bool DownloadInstallerSingleMirror(
         }
 
         DWORD bytesRead = 0;
-        HINTERNET hReq = resp.request ? resp.request->Get() : nullptr;
-        if (hReq == nullptr) {
+        DWORD opErr = ERROR_SUCCESS;
+        bool wasCancelled = false;
+        bool wasTimedOut = false;
+        if (!resp.http.ReadData(
+                buffer.data(),
+                static_cast<DWORD>(buffer.size()),
+                bytesRead,
+                cancel,
+                /*deadlineTick=*/startTick + kInstallerOverallTimeoutMs,
+                opErr,
+                wasCancelled,
+                wasTimedOut)) {
             abortTempFile();
-            outError = SetupErrorCode::Cancelled;
-            outZh = L"操作已由用户取消。";
-            outEn = L"The setup operation was cancelled by the user.";
-            return false;
-        }
-        if (!WinHttpReadData(hReq, buffer.data(), static_cast<DWORD>(buffer.size()), &bytesRead)) {
-            const DWORD err = GetLastError();
-            abortTempFile();
-            if (cancel.IsCancelled()) {
+            if (wasCancelled || cancel.IsCancelled()) {
                 outError = SetupErrorCode::Cancelled;
                 outZh = L"操作已由用户取消。";
                 outEn = L"The setup operation was cancelled by the user.";
                 return false;
             }
+            if (wasTimedOut) {
+                outError = SetupErrorCode::NetworkError;
+                outZh = L"下载安装包超时（超过 10 分钟）。";
+                outEn = L"Installer download timed out after 10 minutes.";
+                return false;
+            }
             outError = SetupErrorCode::NetworkError;
-            outZh = L"下载安装包时连接中断（WinHTTP=" + std::to_wstring(err) + L"）。";
-            outEn = L"Connection interrupted during installer download (WinHTTP=" + std::to_wstring(err) + L").";
+            outZh = L"下载安装包时连接中断（WinHTTP=" + std::to_wstring(opErr) + L"）。";
+            outEn = L"Connection interrupted during installer download (WinHTTP=" + std::to_wstring(opErr) + L").";
             return false;
         }
         if (bytesRead == 0) {
@@ -4907,6 +5189,7 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
         bool dryRun = false;
         bool skipAuthenticode = false;
         bool allowHttpLoopback = false;
+        DWORD cancelAfterMs = 0;
 
         for (int i = 1; i < argc; ++i) {
             std::wstring arg = (argv[i] != nullptr) ? std::wstring(argv[i]) : std::wstring();
@@ -4923,6 +5206,39 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
             }
             if (arg == L"--allow-http-loopback") {
                 allowHttpLoopback = true;
+                continue;
+            }
+            if (arg == L"--cancel-after-ms") {
+                if (i + 1 >= argc || argv[i + 1] == nullptr) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --cancel-after-ms 缺少毫秒值。",
+                        L"Missing value for --cancel-after-ms."));
+                }
+                const std::wstring val = argv[++i];
+                uint64_t parsedMs = 0;
+                if (val.empty() || val.size() > 8u) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --cancel-after-ms 数值无效。",
+                        L"Invalid value for --cancel-after-ms."));
+                }
+                for (wchar_t ch : val) {
+                    if (ch < L'0' || ch > L'9') {
+                        return emitAndReturn(MakeFailure(
+                            SetupErrorCode::InternalError,
+                            L"参数 --cancel-after-ms 数值无效。",
+                            L"Invalid value for --cancel-after-ms."));
+                    }
+                    parsedMs = parsedMs * 10ULL + static_cast<uint64_t>(ch - L'0');
+                }
+                if (parsedMs < 1ULL || parsedMs > 60000ULL) {
+                    return emitAndReturn(MakeFailure(
+                        SetupErrorCode::InternalError,
+                        L"参数 --cancel-after-ms 超出范围（1..60000）。",
+                        L"--cancel-after-ms must be within 1..60000."));
+                }
+                cancelAfterMs = static_cast<DWORD>(parsedMs);
                 continue;
             }
             if (arg == L"--manifest-url") {
@@ -4986,7 +5302,51 @@ int RunSelfTestCli(int argc, wchar_t** argv) {
         }
 
         CancelToken cancel;
+        struct CancelTimerContext {
+            CancelToken* token = nullptr;
+            HANDLE stopEvent = nullptr;
+            DWORD delayMs = 0;
+            static DWORD WINAPI Run(LPVOID param) {
+                auto* ctx = static_cast<CancelTimerContext*>(param);
+                if (ctx != nullptr && ctx->stopEvent != nullptr && ctx->token != nullptr) {
+                    if (WaitForSingleObject(ctx->stopEvent, ctx->delayMs) == WAIT_TIMEOUT) {
+                        ctx->token->Cancel();
+                    }
+                }
+                return 0;
+            }
+        };
+
+        Handle stopTimerEvent;
+        Handle timerThread;
+        CancelTimerContext timerCtx{};
+        if (cancelAfterMs > 0u) {
+            stopTimerEvent.Reset(CreateEventW(nullptr, TRUE, FALSE, nullptr));
+            if (!stopTimerEvent.Valid()) {
+                return emitAndReturn(MakeFailure(
+                    SetupErrorCode::InternalError,
+                    L"无法创建自测取消定时器事件。",
+                    L"Failed to create cancel timer stop event."));
+            }
+            timerCtx.token = &cancel;
+            timerCtx.stopEvent = stopTimerEvent.value;
+            timerCtx.delayMs = cancelAfterMs;
+            timerThread.Reset(CreateThread(nullptr, 0, &CancelTimerContext::Run, &timerCtx, 0, nullptr));
+            if (!timerThread.Valid()) {
+                return emitAndReturn(MakeFailure(
+                    SetupErrorCode::InternalError,
+                    L"无法创建自测取消定时器线程。",
+                    L"Failed to create cancel timer thread."));
+            }
+        }
+
         SetupResult result = ExecuteOnlineSetupCore(config, cancel, nullptr, nullptr);
+        if (stopTimerEvent.Valid()) {
+            SetEvent(stopTimerEvent.value);
+        }
+        if (timerThread.Valid()) {
+            WaitForSingleObject(timerThread.value, INFINITE);
+        }
         return emitAndReturn(result);
     } catch (...) {
         return emitAndReturn(MakeFailure(

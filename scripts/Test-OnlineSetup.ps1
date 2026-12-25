@@ -40,6 +40,8 @@ public sealed class SteamSentinelOnlineSetupRoute
     public string RedirectLocation;
     public long OverrideContentLength;
     public int TruncateAfterBytes;
+    public int HeaderDelayMs;
+    public int BodyChunkDelayMs;
     public int HitCount;
 }
 
@@ -144,6 +146,20 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         long overrideContentLength,
         int truncateAfterBytes)
     {
+        RegisterRoute(path, statusCode, contentType, body, redirectLocation, overrideContentLength, truncateAfterBytes, 0, 0);
+    }
+
+    public void RegisterRoute(
+        string path,
+        int statusCode,
+        string contentType,
+        byte[] body,
+        string redirectLocation,
+        long overrideContentLength,
+        int truncateAfterBytes,
+        int headerDelayMs,
+        int bodyChunkDelayMs)
+    {
         if (string.IsNullOrEmpty(path) || path[0] != '/')
         {
             throw new ArgumentException("Route path must start with '/'.", "path");
@@ -155,6 +171,8 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         route.RedirectLocation = redirectLocation;
         route.OverrideContentLength = overrideContentLength;
         route.TruncateAfterBytes = truncateAfterBytes;
+        route.HeaderDelayMs = headerDelayMs;
+        route.BodyChunkDelayMs = bodyChunkDelayMs;
         route.HitCount = 0;
         lock (_sync)
         {
@@ -192,6 +210,22 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             }
             return null;
         }
+    }
+
+    private bool SleepInterruptible(int totalMs)
+    {
+        int remaining = totalMs;
+        while (remaining > 0)
+        {
+            if (_stopped)
+            {
+                return false;
+            }
+            int slice = remaining > 50 ? 50 : remaining;
+            Thread.Sleep(slice);
+            remaining -= slice;
+        }
+        return !_stopped;
     }
 
     private void HttpListenerAcceptLoop()
@@ -239,6 +273,15 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                 return;
             }
 
+            if (route.HeaderDelayMs > 0)
+            {
+                if (!SleepInterruptible(route.HeaderDelayMs))
+                {
+                    try { resp.Abort(); } catch { }
+                    return;
+                }
+            }
+
             resp.StatusCode = route.StatusCode;
             if (!string.IsNullOrEmpty(route.ContentType))
             {
@@ -247,6 +290,14 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             if (!string.IsNullOrEmpty(route.RedirectLocation))
             {
                 resp.Headers["Location"] = route.RedirectLocation;
+            }
+
+            if (route.HeaderDelayMs > 0)
+            {
+                if (!SleepInterruptible(route.HeaderDelayMs))
+                {
+                    return;
+                }
             }
 
             byte[] body = route.Body ?? new byte[0];
@@ -280,7 +331,25 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             resp.ContentLength64 = body.LongLength;
             if (body.Length > 0 && !string.Equals(ctx.Request.HttpMethod, "HEAD", StringComparison.OrdinalIgnoreCase))
             {
-                resp.OutputStream.Write(body, 0, body.Length);
+                if (route.BodyChunkDelayMs > 0)
+                {
+                    int firstLen = Math.Min(4096, body.Length);
+                    resp.OutputStream.Write(body, 0, firstLen);
+                    resp.OutputStream.Flush();
+                    if (!SleepInterruptible(route.BodyChunkDelayMs))
+                    {
+                        try { resp.Abort(); } catch { }
+                        return;
+                    }
+                    if (body.Length > firstLen)
+                    {
+                        resp.OutputStream.Write(body, firstLen, body.Length - firstLen);
+                    }
+                }
+                else
+                {
+                    resp.OutputStream.Write(body, 0, body.Length);
+                }
             }
             resp.Close();
         }
@@ -391,6 +460,14 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                 return;
             }
 
+            if (route.HeaderDelayMs > 0)
+            {
+                if (!SleepInterruptible(route.HeaderDelayMs))
+                {
+                    return;
+                }
+            }
+
             byte[] body = route.Body ?? new byte[0];
             long advertisedLength = route.OverrideContentLength >= 0 ? route.OverrideContentLength : body.LongLength;
 
@@ -436,7 +513,24 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
 
             if (body.Length > 0 && !string.Equals(method, "HEAD", StringComparison.OrdinalIgnoreCase))
             {
-                stream.Write(body, 0, body.Length);
+                if (route.BodyChunkDelayMs > 0)
+                {
+                    int firstLen = Math.Min(4096, body.Length);
+                    stream.Write(body, 0, firstLen);
+                    stream.Flush();
+                    if (!SleepInterruptible(route.BodyChunkDelayMs))
+                    {
+                        return;
+                    }
+                    if (body.Length > firstLen)
+                    {
+                        stream.Write(body, firstLen, body.Length - firstLen);
+                    }
+                }
+                else
+                {
+                    stream.Write(body, 0, body.Length);
+                }
             }
             stream.Flush();
         }
@@ -855,6 +949,7 @@ try {
             [string]$CertDerPath = $primarySigner.CerPath,
             [switch]$SkipAuthenticode,
             [switch]$NoDryRun,
+            [int]$CancelAfterMs = 0,
             [int]$TimeoutMs = 45000
         )
 
@@ -882,6 +977,10 @@ try {
         $cliArgs.Add('--allow-http-loopback')
         if ($SkipAuthenticode) {
             $cliArgs.Add('--skip-authenticode')
+        }
+        if ($CancelAfterMs -gt 0) {
+            $cliArgs.Add('--cancel-after-ms')
+            $cliArgs.Add([string]$CancelAfterMs)
         }
         $cliArgs.Add('--output-json')
         $cliArgs.Add($jsonOutPath)
@@ -1309,6 +1408,36 @@ try {
         Assert-Condition ($server.GetHitCount('/v1/updates/installers/query-target.exe') -eq 1) 'Initial query-redirect route was not hit exactly once.'
         Assert-Condition ($server.GetHitCount('/v1/updates/installers/query-target.exe?hop=1') -eq 1) 'Resolved ?hop=1 target route preserving filename was not hit.'
     }
+
+    # 用例 20：慢清单响应与下载读取停顿期间在途异步取消 → 迅速返回 Cancelled、零残留、绝不启动安装包
+    Run-TestCase '20-cancel-inflight-slow-manifest-and-stalled-download' {
+        $goodUrl = "$baseUrl/v1/updates/installers/good-unsigned-setup.exe"
+        $slowManifestPayload = New-ManifestPayloadObject -AppDownloadUrls @($goodUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
+        $slowManifestBytes = New-SignedManifestBytes -PayloadObject $slowManifestPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-slow-cancel.sjson', 200, $jsonContentType, $slowManifestBytes, $null, -1L, -1, 8000, 0)
+
+        $swManifest = [Diagnostics.Stopwatch]::StartNew()
+        $resManifest = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-slow-cancel.sjson" -SkipAuthenticode -CancelAfterMs 300 -TimeoutMs 15000
+        $swManifest.Stop()
+        Assert-CliRejected -Invocation $resManifest -AllowedCodes @(1) -AllowedNames @('Cancelled')
+        Assert-Condition ($swManifest.ElapsedMilliseconds -lt 2500) "In-flight manifest cancel took too long: $($swManifest.ElapsedMilliseconds) ms."
+
+        if (Test-Path -LiteralPath $launchMarkerPath) {
+            Remove-Item -LiteralPath $launchMarkerPath -Force
+        }
+        $server.RegisterRoute('/v1/updates/installers/stalled-live-launch.exe', 200, $binContentType, $liveDummySignedBytes, $null, -1L, -1, 0, 8000)
+        $stalledUrl = "$baseUrl/v1/updates/installers/stalled-live-launch.exe"
+        $stalledPayload = New-ManifestPayloadObject -AppDownloadUrls @($stalledUrl) -AppInstallerSha256 $liveDummySignedSha256 -AppVersion $productVersion
+        $stalledManifestBytes = New-SignedManifestBytes -PayloadObject $stalledPayload -KeyId $primarySigner.KeyId -RsaKey $primarySigner.Rsa
+        $server.RegisterRoute('/v1/updates/manifest-stalled-cancel.sjson', 200, $jsonContentType, $stalledManifestBytes, $null, -1L, -1)
+
+        $swDownload = [Diagnostics.Stopwatch]::StartNew()
+        $resDownload = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-stalled-cancel.sjson" -NoDryRun -CancelAfterMs 400 -TimeoutMs 15000
+        $swDownload.Stop()
+        Assert-CliRejected -Invocation $resDownload -AllowedCodes @(1) -AllowedNames @('Cancelled')
+        Assert-Condition ($swDownload.ElapsedMilliseconds -lt 3000) "In-flight stalled download cancel took too long: $($swDownload.ElapsedMilliseconds) ms."
+        Assert-Condition (-not (Test-Path -LiteralPath $launchMarkerPath)) 'Cancelled download unexpectedly launched installer.'
+    }
 }
 catch {
     $tests.Add([pscustomobject][ordered]@{
@@ -1376,7 +1505,8 @@ $requiredTests = @(
     '16-reject-oversized-content-length-over-4gib',
     '17-reject-manifest-missing-required-fields-and-version-revision',
     '18-live-launch-pinned-signed-dummy-and-wait-cleanup',
-    '19-redirect-relative-query-preserves-path'
+    '19-redirect-relative-query-preserves-path',
+    '20-cancel-inflight-slow-manifest-and-stalled-download'
 )
 $testByName = @{}
 foreach ($item in @($tests)) {
