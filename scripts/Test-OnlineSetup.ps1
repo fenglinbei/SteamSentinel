@@ -43,6 +43,8 @@ public sealed class SteamSentinelOnlineSetupRoute
     public int HeaderDelayMs;
     public int BodyChunkDelayMs;
     public int HitCount;
+    public int FirstChunkSentCount;
+    public int FullBodySentCount;
 }
 
 public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
@@ -174,6 +176,8 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
         route.HeaderDelayMs = headerDelayMs;
         route.BodyChunkDelayMs = bodyChunkDelayMs;
         route.HitCount = 0;
+        route.FirstChunkSentCount = 0;
+        route.FullBodySentCount = 0;
         lock (_sync)
         {
             _routes[path] = route;
@@ -188,6 +192,32 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
             if (_routes.TryGetValue(path, out route))
             {
                 return Interlocked.CompareExchange(ref route.HitCount, 0, 0);
+            }
+            return 0;
+        }
+    }
+
+    public int GetFirstChunkSentCount(string path)
+    {
+        lock (_sync)
+        {
+            SteamSentinelOnlineSetupRoute route;
+            if (_routes.TryGetValue(path, out route))
+            {
+                return Interlocked.CompareExchange(ref route.FirstChunkSentCount, 0, 0);
+            }
+            return 0;
+        }
+    }
+
+    public int GetFullBodySentCount(string path)
+    {
+        lock (_sync)
+        {
+            SteamSentinelOnlineSetupRoute route;
+            if (_routes.TryGetValue(path, out route))
+            {
+                return Interlocked.CompareExchange(ref route.FullBodySentCount, 0, 0);
             }
             return 0;
         }
@@ -292,14 +322,6 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                 resp.Headers["Location"] = route.RedirectLocation;
             }
 
-            if (route.HeaderDelayMs > 0)
-            {
-                if (!SleepInterruptible(route.HeaderDelayMs))
-                {
-                    return;
-                }
-            }
-
             byte[] body = route.Body ?? new byte[0];
             if (route.TruncateAfterBytes >= 0)
             {
@@ -336,6 +358,7 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                     int firstLen = Math.Min(4096, body.Length);
                     resp.OutputStream.Write(body, 0, firstLen);
                     resp.OutputStream.Flush();
+                    Interlocked.Increment(ref route.FirstChunkSentCount);
                     if (!SleepInterruptible(route.BodyChunkDelayMs))
                     {
                         try { resp.Abort(); } catch { }
@@ -344,12 +367,19 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                     if (body.Length > firstLen)
                     {
                         resp.OutputStream.Write(body, firstLen, body.Length - firstLen);
+                        resp.OutputStream.Flush();
                     }
+                    Interlocked.Increment(ref route.FullBodySentCount);
                 }
                 else
                 {
                     resp.OutputStream.Write(body, 0, body.Length);
+                    Interlocked.Increment(ref route.FullBodySentCount);
                 }
+            }
+            else
+            {
+                Interlocked.Increment(ref route.FullBodySentCount);
             }
             resp.Close();
         }
@@ -518,6 +548,7 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                     int firstLen = Math.Min(4096, body.Length);
                     stream.Write(body, 0, firstLen);
                     stream.Flush();
+                    Interlocked.Increment(ref route.FirstChunkSentCount);
                     if (!SleepInterruptible(route.BodyChunkDelayMs))
                     {
                         return;
@@ -525,12 +556,19 @@ public sealed class SteamSentinelOnlineSetupLoopbackServer : IDisposable
                     if (body.Length > firstLen)
                     {
                         stream.Write(body, firstLen, body.Length - firstLen);
+                        stream.Flush();
                     }
+                    Interlocked.Increment(ref route.FullBodySentCount);
                 }
                 else
                 {
                     stream.Write(body, 0, body.Length);
+                    Interlocked.Increment(ref route.FullBodySentCount);
                 }
+            }
+            else
+            {
+                Interlocked.Increment(ref route.FullBodySentCount);
             }
             stream.Flush();
         }
@@ -1409,7 +1447,7 @@ try {
         Assert-Condition ($server.GetHitCount('/v1/updates/installers/query-target.exe?hop=1') -eq 1) 'Resolved ?hop=1 target route preserving filename was not hit.'
     }
 
-    # 用例 20：慢清单响应与下载读取停顿期间在途异步取消 → 迅速返回 Cancelled、零残留、绝不启动安装包
+    # 用例 20：慢清单响应与下载读取停顿期间在途异步取消 → 迅速返回 Cancelled、确认在途命中且有余量、零残留、绝不启动安装包
     Run-TestCase '20-cancel-inflight-slow-manifest-and-stalled-download' {
         $goodUrl = "$baseUrl/v1/updates/installers/good-unsigned-setup.exe"
         $slowManifestPayload = New-ManifestPayloadObject -AppDownloadUrls @($goodUrl) -AppInstallerSha256 $unsignedInstallerSha256 -AppVersion $productVersion
@@ -1417,14 +1455,18 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-slow-cancel.sjson', 200, $jsonContentType, $slowManifestBytes, $null, -1L, -1, 8000, 0)
 
         $swManifest = [Diagnostics.Stopwatch]::StartNew()
-        $resManifest = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-slow-cancel.sjson" -SkipAuthenticode -CancelAfterMs 300 -TimeoutMs 15000
+        $resManifest = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-slow-cancel.sjson" -SkipAuthenticode -CancelAfterMs 500 -TimeoutMs 15000
         $swManifest.Stop()
         Assert-CliRejected -Invocation $resManifest -AllowedCodes @(1) -AllowedNames @('Cancelled')
-        Assert-Condition ($swManifest.ElapsedMilliseconds -lt 2500) "In-flight manifest cancel took too long: $($swManifest.ElapsedMilliseconds) ms."
+        Assert-ZeroResidue -Invocation $resManifest
+        Assert-Condition ($swManifest.ElapsedMilliseconds -lt 3000) "In-flight manifest cancel took too long: $($swManifest.ElapsedMilliseconds) ms."
+        Assert-Condition ($server.GetHitCount('/v1/updates/manifest-slow-cancel.sjson') -ge 1) 'Slow manifest route was never hit before cancellation.'
+        Assert-Condition ($server.GetFullBodySentCount('/v1/updates/manifest-slow-cancel.sjson') -eq 0) 'Slow manifest response unexpectedly completed before cancellation.'
 
         if (Test-Path -LiteralPath $launchMarkerPath) {
             Remove-Item -LiteralPath $launchMarkerPath -Force
         }
+        Assert-Condition ($liveDummySignedBytes.Length -gt 4096) "Stalled download fixture must exceed the 4096-byte first chunk (actual=$($liveDummySignedBytes.Length))."
         $server.RegisterRoute('/v1/updates/installers/stalled-live-launch.exe', 200, $binContentType, $liveDummySignedBytes, $null, -1L, -1, 0, 8000)
         $stalledUrl = "$baseUrl/v1/updates/installers/stalled-live-launch.exe"
         $stalledPayload = New-ManifestPayloadObject -AppDownloadUrls @($stalledUrl) -AppInstallerSha256 $liveDummySignedSha256 -AppVersion $productVersion
@@ -1432,10 +1474,15 @@ try {
         $server.RegisterRoute('/v1/updates/manifest-stalled-cancel.sjson', 200, $jsonContentType, $stalledManifestBytes, $null, -1L, -1)
 
         $swDownload = [Diagnostics.Stopwatch]::StartNew()
-        $resDownload = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-stalled-cancel.sjson" -NoDryRun -CancelAfterMs 400 -TimeoutMs 15000
+        $resDownload = Invoke-OnlineSetupCli -ManifestUrl "$baseUrl/v1/updates/manifest-stalled-cancel.sjson" -NoDryRun -CancelAfterMs 600 -TimeoutMs 15000
         $swDownload.Stop()
         Assert-CliRejected -Invocation $resDownload -AllowedCodes @(1) -AllowedNames @('Cancelled')
-        Assert-Condition ($swDownload.ElapsedMilliseconds -lt 3000) "In-flight stalled download cancel took too long: $($swDownload.ElapsedMilliseconds) ms."
+        Assert-ZeroResidue -Invocation $resDownload
+        Assert-Condition ($swDownload.ElapsedMilliseconds -lt 3500) "In-flight stalled download cancel took too long: $($swDownload.ElapsedMilliseconds) ms."
+        Assert-Condition ($server.GetHitCount('/v1/updates/manifest-stalled-cancel.sjson') -eq 1) 'Stalled-download manifest route was not hit exactly once.'
+        Assert-Condition ($server.GetHitCount('/v1/updates/installers/stalled-live-launch.exe') -eq 1) 'Stalled installer route was not hit before cancellation.'
+        Assert-Condition ($server.GetFirstChunkSentCount('/v1/updates/installers/stalled-live-launch.exe') -eq 1) 'Stalled installer did not flush its first 4096-byte chunk before cancellation.'
+        Assert-Condition ($server.GetFullBodySentCount('/v1/updates/installers/stalled-live-launch.exe') -eq 0) 'Stalled installer unexpectedly finished sending full body before cancellation.'
         Assert-Condition (-not (Test-Path -LiteralPath $launchMarkerPath)) 'Cancelled download unexpectedly launched installer.'
     }
 }
